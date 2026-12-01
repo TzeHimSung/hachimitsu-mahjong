@@ -1,0 +1,387 @@
+package bot
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/TzeHimSung/hachimitsu-mahjong/internal/platform"
+	"github.com/TzeHimSung/hachimitsu-mahjong/internal/timing"
+)
+
+type decisionKey struct {
+	round, seat              int
+	phase, tile, lastDiscard string
+	wall                     int
+	river                    [4]int
+	melds                    int
+	hasRivers, hasMelds      bool
+}
+
+func keyFor(s *platform.Snapshot, a platform.Action) decisionKey {
+	k := decisionKey{round: s.RoundNo, seat: s.Seat, phase: s.Phase, tile: a.Tile, lastDiscard: s.LastDiscard, wall: -1}
+	if s.WallRemaining != nil {
+		k.wall = *s.WallRemaining
+	}
+	for i, river := range s.Discards {
+		if i < len(k.river) {
+			k.river[i] = len(river)
+		}
+	}
+	k.hasRivers, k.hasMelds = len(s.Discards) == 4, len(s.Melds) == 4
+	for _, melds := range s.Melds {
+		k.melds += len(melds)
+	}
+	return k
+}
+
+func (k decisionKey) complete() bool { return k.wall >= 0 && k.hasRivers && k.hasMelds }
+
+// Filling in an omitted field is not evidence of a new discard.
+func (k decisionKey) different(other decisionKey) bool {
+	return k.round != other.round || k.seat != other.seat || k.phase != other.phase || k.tile != other.tile ||
+		k.wall >= 0 && other.wall >= 0 && k.wall != other.wall ||
+		k.hasRivers && other.hasRivers && k.river != other.river ||
+		k.hasMelds && other.hasMelds && k.melds != other.melds ||
+		k.lastDiscard != "" && other.lastDiscard != "" && k.lastDiscard != other.lastDiscard
+}
+
+type attempt struct {
+	key                decisionKey
+	submitted, checked int64
+	uncertain          bool
+}
+
+func terminal(s platform.State) bool {
+	return s.Finished || s.Status == "finished" || s.Status == "closed" || s.Snapshot != nil && s.Snapshot.Phase == "finished"
+}
+
+// SSE is a wake-up hint, not a cursor. Periodic full reads also see silent phase/round changes.
+func (r *Runner) notices(ctx context.Context, id string, wake *inbox, finish func()) {
+	delay := 250 * time.Millisecond
+	for nAttempt := 1; ctx.Err() == nil; nAttempt++ {
+		closed := false
+		firstFrame := true
+		attempt := timing.WithAttempt(ctx, nAttempt)
+		err := r.client.Notify(attempt, id, func(n platform.Notice) {
+			closed = n.Closed
+			if closed {
+				finish()
+				return
+			}
+			at := n.ReceivedAt
+			if at.IsZero() {
+				at = time.Now()
+			}
+			queued := wake.offer(n.Seq, at, wake.filter && firstFrame && nAttempt > 1)
+			firstFrame = false
+			if timing.Enabled(attempt) {
+				timing.Emit(attempt, timing.Event{Kind: "notice", Op: "watermark", At: at, Seq: n.Seq})
+				if !queued {
+					timing.Emit(attempt, timing.Event{Kind: "scheduler", Op: "sse.stale", At: at, Seq: n.Seq, Count: 1})
+				}
+			}
+		})
+		if closed || ctx.Err() != nil {
+			return
+		}
+		if e := apiError(err); e != nil && !temporary(err) {
+			return
+		}
+		if timedBackoff(attempt, "notify.reconnect", delayFor(err, delay)) != nil {
+			return
+		}
+		delay = min(2*delay, 8*time.Second)
+	}
+}
+
+func (r *Runner) play(ctx context.Context, id string) error {
+	return r.playConfigured(ctx, id, 0)
+}
+func (r *Runner) playConfigured(ctx context.Context, id string, peng time.Duration) error {
+	ctx = timing.WithPollMode(ctx, r.pollMode)
+	ctx = timing.WithGame(ctx, id)
+	defer timing.GameDone(ctx)
+	ctx, cancel := context.WithCancel(ctx)
+	reads, endReads := context.WithCancel(ctx)
+	wake, stopped := newInbox(), make(chan struct{})
+	adaptive := r.pollMode == "adaptive"
+	wake.filter = adaptive
+	plan := newPollPlan(r.fallback, peng)
+	go func() { defer close(stopped); r.notices(ctx, id, wake, endReads) }()
+	defer func() { cancel(); endReads(); <-stopped }()
+	var last *attempt
+	var carry *continuation
+	source := "startup"
+	missing := 0
+	awaitingValid := false
+	for immediate := true; ; {
+		var batch noticeBatch
+		var readyAt time.Time
+		if !immediate {
+			wait, nextSource := r.fallback, "timer"
+			var deadline time.Time
+			if adaptive {
+				at, why := plan.next()
+				deadline = at
+				wait, nextSource = time.Until(at), why
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-reads.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-wake.signal:
+				source = "sse"
+				batch = wake.take()
+				if batch.force {
+					source = "reconnect"
+					plan.reset()
+				}
+			case at := <-timer.C:
+				source = nextSource
+				readyAt = at
+				if adaptive {
+					readyAt = deadline
+				}
+			}
+			timer.Stop()
+		}
+		immediate = false
+		selected := time.Now()
+		clock := newClock(ctx, source, batch, readyAt, selected)
+		prior := carry
+		carry = nil
+		readCycle, actionCycle := clock.bind(reads), clock.bind(ctx)
+		if clock != nil {
+			timing.Emit(readCycle, timing.Event{Kind: "wake", Op: source, Source: source, At: selected, Count: batch.count, FirstSeq: batch.firstSeq, LastSeq: batch.lastSeq, FirstAt: batch.first, LastAt: batch.last, US: map[string]int64{"schedule": clock.stages["schedule"].Microseconds()}})
+		}
+		clockSource := source
+		source = "resync"
+		st, dispatched, err := r.state(readCycle, id, 0)
+		observed := time.Now()
+		if reads.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			return err
+		}
+		// A pending response may carry an old snapshot; it cannot authorize a
+		// new action (or a snapshot-only terminal) in the adaptive loop.
+		if adaptive && st.Pending && !st.Finished && st.Status != "finished" && st.Status != "closed" {
+			plan.observe(st, dispatched, observed, clockSource)
+			carry = clock.through(prior)
+			continue
+		}
+		if terminal(st) {
+			return nil
+		}
+		if adaptive {
+			why := plan.observe(st, dispatched, observed, clockSource)
+			if why != "" && timing.Enabled(readCycle) {
+				timing.Emit(readCycle, timing.Event{Kind: "scheduler", Op: why, Count: 1, Seq: st.Seq})
+			}
+			if why == "state.regressed" || why == "state.unknown_round" {
+				immediate = !awaitingValid
+				awaitingValid = true
+				carry = clock.through(prior)
+				continue
+			}
+			if st.Snapshot != nil && !st.Pending {
+				awaitingValid = false
+				if n := wake.coverRound(st.Seq, st.Snapshot.RoundNo); n > 0 && timing.Enabled(readCycle) {
+					timing.Emit(readCycle, timing.Event{Kind: "scheduler", Op: "sse.covered", Count: n, Seq: st.Seq})
+				}
+			}
+		}
+		if st.Pending && st.Snapshot == nil {
+			carry = clock.through(prior)
+			continue
+		}
+		s := st.Snapshot
+		if s == nil {
+			return errors.New("full state is missing snapshot")
+		}
+		decisionAt := time.Now()
+		action, err := Decide(*s)
+		addStage(readCycle, "decide", time.Since(decisionAt))
+		if errors.Is(err, errMissingDraw) {
+			key := keyFor(s, platform.Action{Action: "discard"})
+			if prior.matches(key, st.Seq) {
+				carry = clock.through(prior)
+			} else {
+				carry = clock.hold(key, st.Seq, time.Time{}, false)
+			}
+			if missing == 0 {
+				immediate = true
+			} else if missing == 1 {
+				r.log.Warn("drawn_tile missing after refresh; not guessing", "game", id, "round", s.RoundNo, "seq", st.Seq)
+			}
+			missing++
+			continue
+		}
+		missing = 0
+		if err != nil {
+			return err
+		}
+		if action.Action == "" {
+			// A new draw/response opportunity can have the very same tile and phase.
+			// Do not clear on disappearing membership alone: another seat may only have passed.
+			if last != nil && (last.key.round != s.RoundNo || last.key.phase != s.Phase || s.Phase == "draw" && s.Turn != s.Seat) {
+				if !last.uncertain || st.Seq > last.submitted || last.key.round != s.RoundNo {
+					last = nil
+				}
+			}
+			continue
+		}
+		key := keyFor(s, action)
+		firstAt := clock.adopt(prior, key, st.Seq, observed)
+		if clock != nil {
+			timing.Emit(readCycle, timing.Event{Kind: "observe", Op: action.Action, Outcome: "eligible", At: observed, Round: s.RoundNo, Seat: s.Seat, Phase: s.Phase, Seq: st.Seq})
+		}
+		if last != nil && key.round == last.key.round {
+			if last.uncertain && st.Seq <= last.submitted {
+				continue
+			}
+			if !key.different(last.key) {
+				if st.Seq <= last.checked || key.complete() && last.key.complete() {
+					continue
+				}
+				result, err := r.reconcile(readCycle, id, last, st)
+				if reads.Err() != nil {
+					return ctx.Err()
+				}
+				if err != nil {
+					return err
+				}
+				if result == gameClosed {
+					return nil
+				}
+				if result != newDiscard {
+					immediate = result == refresh
+					if immediate || result == inconclusive {
+						carry = clock.hold(key, st.Seq, firstAt, false)
+					}
+					continue
+				}
+			}
+		}
+		if reads.Err() != nil {
+			return ctx.Err()
+		}
+		last = &attempt{key: key, submitted: st.Seq, checked: st.Seq}
+		attrs := []any{"game", id, "round", s.RoundNo, "seat", s.Seat, "seq", st.Seq, "phase", s.Phase, "action", action.Action}
+		if action.Tile != "" {
+			attrs = append(attrs, "tile", action.Tile)
+		}
+		if reads.Err() != nil {
+			return ctx.Err()
+		}
+		attemptNo := 1
+		if clock != nil {
+			attemptNo = clock.attempt
+		}
+		actionCycle = timing.WithRequest(timing.WithAttempt(actionCycle, attemptNo))
+		start := time.Now()
+		err = r.client.Act(actionCycle, id, action)
+		end := time.Now()
+		rtt := end.Sub(start)
+		clock.record(actionCycle, action.Action, key, st.Seq, firstAt, start, end, err)
+		// Write audit logs after dispatch so a slow log sink cannot delay this action.
+		attrs = append(attrs, "sent_at", start)
+		r.log.Info("action sent", attrs...)
+		attrs = append(attrs, "rtt_ms", rtt.Milliseconds())
+		if err == nil {
+			r.log.Info("action acknowledged", attrs...)
+			continue
+		}
+		if reads.Err() != nil {
+			return ctx.Err()
+		}
+		r.log.Warn("action not acknowledged", append(attrs, "err", err)...)
+		e := apiError(err)
+		switch {
+		case e != nil && (e.Code == "INVALID_ACTION" || e.Status == 409 && e.Code == ""):
+			immediate = true
+		case e != nil && e.Status == 429:
+			addStage(readCycle, "prior_action", rtt)
+			d := delayFor(err, 250*time.Millisecond)
+			r.coolReads(d)
+			if err = timedBackoff(timing.WithAttempt(readCycle, attemptNo), "action."+action.Action, d); err != nil {
+				return ctx.Err()
+			}
+			last = nil // explicitly rejected; decide again from a fresh snapshot
+			carry = clock.hold(key, st.Seq, firstAt, true)
+			immediate = true
+		case e == nil || e.Status >= 500:
+			last.uncertain = true
+			if d := delayFor(err, 0); d > 0 {
+				if err = timedBackoff(readCycle, "action."+action.Action, d); err != nil {
+					return ctx.Err()
+				}
+			}
+			immediate = true
+		default:
+			return fmt.Errorf("submit %s: %w", action.Action, err)
+		}
+	}
+}
+
+type historyResult int
+
+const (
+	unchanged historyResult = iota
+	newDiscard
+	refresh
+	gameClosed
+	inconclusive
+)
+
+// A watermark can advance just because another seat passed. For a partial board
+// only a public discard proves that the same-looking window opened again.
+func (r *Runner) reconcile(ctx context.Context, id string, last *attempt, full platform.State) (historyResult, error) {
+	since := max(last.checked, 1) // seq=0 requests another full snapshot, never a delta.
+	if full.Seq <= since {
+		return unchanged, nil
+	}
+	d, _, err := r.state(ctx, id, since)
+	reason := "unchanged"
+	if timing.Enabled(ctx) {
+		defer func() {
+			timing.Emit(ctx, timing.Event{Kind: "recovery", Op: "state.delta", Outcome: reason, SinceSeq: since, Seq: d.Seq, SnapshotSeq: full.Seq})
+		}()
+	}
+	if err != nil {
+		reason = "error"
+		return unchanged, err
+	}
+	if terminal(d) {
+		reason = "terminal"
+		return gameClosed, nil
+	}
+	if d.Seq > full.Seq {
+		reason = "ahead"
+		return refresh, nil
+	}
+	if d.Pending || d.Seq < full.Seq {
+		reason = "short"
+		if d.Pending {
+			reason = "pending"
+		}
+		return inconclusive, nil
+	}
+	if d.Gap {
+		reason = "gap"
+		last.checked = full.Seq
+		return refresh, nil
+	}
+	for _, e := range d.Events {
+		if e.Seq > since && e.Seq <= full.Seq && e.Type == "tile_discarded" {
+			reason = "new_discard"
+			return newDiscard, nil
+		}
+	}
+	last.checked = full.Seq
+	return unchanged, nil
+}
