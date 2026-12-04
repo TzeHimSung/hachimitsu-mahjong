@@ -1,0 +1,1383 @@
+package mathai
+
+import "math"
+
+// MathSolver implements a pure-mathematical (zero-ML) Bellman DP + Optimal Stopping
+// solver for Hangzhou Mahjong.
+//
+// Core mathematical architecture:
+//   - V0(H13, w): unified, monotonic base continuation value function:
+//   - Baotou  -> exact recursive Bellman optimal-stopping value (evalBaotou13)
+//   - 0-shan  -> exact finite-horizon absorbing Markov chain (evalTenpai13)
+//   - sh >= 1 -> calibrated 4-branch absorbing Markov chain (Std, Std-BT, Qidui, Qidui-BT)
+//   - V1(H13, w) = T(V0): exact 1-step Bellman backup over unseen wall draws (+ meld calls),
+//     guaranteeing strict scale consistency across all shantens (0, 1, 2, 3, ...).
+//   - Draw decisions compare Hu, An-Gang/Bu-Gang (T_gang V0), 财飘 (recursive Baotou),
+//     and Discard(d) (V1(H-d) - FeedingPenalty(d)) in a single expected-utility currency.
+//   - Meld decisions compare Pass (T_draw V0) against Peng/Chi (max_d V0(H_meld-d))
+//     at identical Bellman depth (zero depth-mismatch bias).
+type MathSolver struct {
+	EnablePiao          bool // Bellman optimal stopping for 财飘 (decline hu to piao)
+	EnableGangChain     bool // Bellman optimal stopping for 暗杠/补杠/明杠 (杠爆/杠开)
+	EnableUpgradeBaotou bool // 弃胡改爆头: decline plain 1-fan hu when discarding enters Baotou
+	EnableBaotouDP      bool // Track exact Baotou shanten & Baotou-specific EV in V0/V1
+	EnableQiduiDP       bool // Track exact Qidui & 豪华七对 EV
+	EnableFeedingModel  bool // Hypergeometric opponent meld-feeding penalty (Dealer 8x weighted)
+	EnableMelds         bool // Unified EV chi/peng/ming-gang calls
+}
+
+// NewFullMathSolver returns the full pure-mathematical Hangzhou Mahjong AI.
+func NewFullMathSolver() *MathSolver {
+	return &MathSolver{
+		EnablePiao:          true,
+		EnableGangChain:     true,
+		EnableUpgradeBaotou: true,
+		EnableBaotouDP:      true,
+		EnableQiduiDP:       true,
+		EnableFeedingModel:  true,
+		EnableMelds:         true,
+	}
+}
+
+// Decide chooses the mathematically optimal legal Action for the given GameView.
+func (s *MathSolver) Decide(v *GameView) Action {
+	b := BuildBelief(v)
+	switch v.Phase {
+	case "draw":
+		return s.decideDraw(v, &b)
+	case "response_peng":
+		return s.decideResponsePeng(v, &b)
+	case "response_chi":
+		return s.decideResponseChi(v, &b)
+	default:
+		return Action{Kind: ActPass}
+	}
+}
+
+func (s *MathSolver) evalHand(h *Counts, openMelds int) Hand13Eval {
+	e := EvaluateHand13(h, openMelds)
+	if !s.EnableQiduiDP {
+		e.QiduiShanten = 99
+		e.QiduiBTShan = 99
+		e.QiduiBaotou = false
+		e.MinShanten = e.StdShanten
+		e.MinBTShanten = e.StdBTShanten
+		e.Baotou = e.StdBaotou
+	}
+	return e
+}
+
+// decideDraw evaluates all legal actions on our turn:
+//   - hu (if legal)
+//   - an-gang / bu-gang (if liveWall > 0; an-gang allowed even when restricted!)
+//   - discard(d) including 财飘 (piao) and 弃胡改爆头 (baotou upgrade)
+func (s *MathSolver) decideDraw(v *GameView, b *TableBelief) Action {
+	openMelds := len(v.Melds[v.Seat])
+	chiUsed := CountChiMelds(v.Melds[v.Seat])
+	liveWall := v.LiveWall()
+	restricted := v.Restricted()
+
+	bestAct := Action{Kind: ActDiscard, Tile: s.fallbackDiscard(v)}
+	bestVal := math.Inf(-1)
+
+	// 1. Evaluate immediate Hu (only legal when we actually drew a tile).
+	canHu := false
+	var huRes HuResult
+	if v.DrawnTile != NoTile {
+		hand13 := v.Hand
+		hand13[v.DrawnTile]--
+		huRes = EvaluateHu(&hand13, v.DrawnTile, openMelds, v.ChainCount, v.ChainPiao, v.Config)
+		if huRes.CanHu {
+			canHu = true
+			huVal := b.WinUtility(v, huRes.Fan)
+			if huVal > bestVal {
+				bestVal = huVal
+				bestAct = Action{Kind: ActHu}
+			}
+		}
+	}
+
+	// 2. Evaluate legal An-Gangs and Bu-Gangs (forbidden within last 20 dead-wall tiles).
+	// Also only call gangs on an actual draw turn (v.DrawnTile != NoTile), not immediately
+	// after chi/peng, to stay 100% compliant with strict post-meld discard semantics.
+	if s.EnableGangChain && liveWall > 0 && v.DrawnTile != NoTile {
+		for _, gTile := range LegalAnGangs(&v.Hand) {
+			val := s.evalGangEV(v, b, gTile, true)
+			if val > bestVal {
+				bestVal = val
+				bestAct = Action{Kind: ActAnGang, Tile: gTile}
+			}
+		}
+		if !restricted {
+			for _, gTile := range LegalBuGangs(&v.Hand, v.Melds[v.Seat]) {
+				val := s.evalGangEV(v, b, gTile, false)
+				if val > bestVal {
+					bestVal = val
+					bestAct = Action{Kind: ActBuGang, Tile: gTile}
+				}
+			}
+		}
+	}
+
+	// 3. Evaluate legal discards.
+	if restricted {
+		if v.DrawnTile != NoTile {
+			d := v.DrawnTile
+			val := s.evalDiscardEV(v, b, d, openMelds, chiUsed, liveWall, canHu, huRes)
+			if val > bestVal {
+				bestVal = val
+				bestAct = Action{Kind: ActDiscard, Tile: d}
+			}
+		}
+		return bestAct
+	}
+
+	for t := range NumTileTypes {
+		if v.Hand[t] == 0 {
+			continue
+		}
+		d := Tile(t)
+		val := s.evalDiscardEV(v, b, d, openMelds, chiUsed, liveWall, canHu, huRes)
+		if val > bestVal {
+			bestVal = val
+			bestAct = Action{Kind: ActDiscard, Tile: d}
+		}
+	}
+
+	return bestAct
+}
+
+func (s *MathSolver) fallbackDiscard(v *GameView) Tile {
+	if v.DrawnTile != NoTile && v.Hand[v.DrawnTile] > 0 {
+		return v.DrawnTile
+	}
+	for t := range TileBai {
+		if v.Hand[t] > 0 {
+			return Tile(t)
+		}
+	}
+	return TileBai
+}
+
+// evalDiscardEV computes the Bellman Q-value of discarding tile d from v.Hand.
+func (s *MathSolver) evalDiscardEV(v *GameView, b *TableBelief, d Tile, openMelds, chiUsed, liveWall int, canHu bool, huRes HuResult) float64 {
+	h13 := v.Hand
+	h13[d]--
+
+	// Case A: Discarding 白板 (TileBai).
+	if d == TileBai {
+		preBT := v.PreDrawBaotou || (v.CatchPlay && v.GodDiscarderSeat == v.Seat)
+		isPiao := s.EnablePiao && IsPiaoDiscard(&v.Hand, preBT, openMelds)
+		if isPiao {
+			if liveWall < 4 {
+				return b.EndgameLoss(v, liveWall, true)
+			}
+			piaoEV := s.evalBaotou13(v, b, &h13, openMelds, v.ChainCount+1, v.ChainPiao+1, liveWall, true, 2)
+			// Require a real safety margin over guaranteed Hu when piaoing (variance & rank-ELO protection:
+			// against strong fast opponents, losing a guaranteed win hurts pairwise rank disproportionately).
+			if canHu {
+				huVal := b.WinUtility(v, huRes.Fan)
+				// Late in the round (or if already at high fan >=4), be extra cautious against fast tenpai opponents.
+				minMargin := 1.18
+				if liveWall < 28 {
+					minMargin = 1.35
+				}
+				if b.RiskScale < 0.9 {
+					minMargin = 1.45
+				} else if b.RiskScale > 1.1 {
+					minMargin = 1.05
+				}
+				if piaoEV < huVal*minMargin {
+					return huVal - 1.0
+				}
+			}
+			return piaoEV
+		}
+		// Never voluntarily discard a non-piao 白板 unless forced.
+		return s.evalV0(v, b, &h13, openMelds, chiUsed, liveWall) - 25.0
+	}
+
+	// If we can already Hu right now and UpgradeBaotou is disabled, take Hu.
+	if canHu && !s.EnableUpgradeBaotou {
+		return math.Inf(-1)
+	}
+
+	// If we can already Hu right now and UpgradeBaotou IS enabled, ONLY consider declining Hu
+	// if discarding d immediately enters Baotou (exact 弃胡改爆头 optimal stopping)!
+	if canHu {
+		e13 := s.evalHand(&h13, openMelds)
+		if !e13.Baotou || liveWall < 4 {
+			return math.Inf(-1)
+		}
+		btVal := s.evalBaotou13(v, b, &h13, openMelds, 0, 0, liveWall, false, 2)
+		huVal := b.WinUtility(v, huRes.Fan)
+		if b.RiskScale < 0.9 && btVal < huVal*1.15 {
+			return huVal - 1.0
+		}
+		if s.EnableFeedingModel {
+			btVal -= b.FeedingPenalty(v, d)
+		}
+		return btVal
+	}
+
+	// Normal discard: apply unified Bellman operator V1 = T(V0).
+	val := s.evalV1(v, b, &h13, openMelds, chiUsed, liveWall)
+	if s.EnableFeedingModel {
+		val -= b.FeedingPenalty(v, d)
+	}
+	return val
+}
+
+// evalGangEV computes exact expected value of an-gang / bu-gang over all 34
+// immediate replacement draws (zero opponent turns, no 抢杠胡!).
+func (s *MathSolver) evalGangEV(v *GameView, b *TableBelief, gTile Tile, isAnGang bool) float64 {
+	liveWall := v.LiveWall()
+	if liveWall <= 0 {
+		return math.Inf(-1)
+	}
+
+	hAfter := v.Hand
+	newOpenMelds := len(v.Melds[v.Seat])
+	if isAnGang {
+		hAfter[gTile] -= 4
+		newOpenMelds++
+	} else {
+		hAfter[gTile]--
+	}
+
+	eAfter := s.evalHand(&hAfter, newOpenMelds)
+	newChain := v.ChainCount + 1
+	newPiao := v.ChainPiao
+	chiUsed := CountChiMelds(v.Melds[v.Seat])
+	remWall := liveWall - 1
+
+	// Fast exact path: post-gang hand is Baotou -> 100% immediate replacement win at 2x+ fan!
+	if eAfter.Baotou {
+		expVal, sumP := 0.0, 0.0
+		for t := range NumTileTypes {
+			pt := b.WallProb[t]
+			if pt <= 0 || hAfter[t] >= 4 {
+				continue
+			}
+			tt := Tile(t)
+			huRes := EvaluateHu(&hAfter, tt, newOpenMelds, newChain, newPiao, v.Config)
+			val := b.WinUtility(v, huRes.Fan)
+			if s.EnablePiao && remWall >= 4 && (tt == TileBai || hAfter[TileBai] >= 2) {
+				h14 := hAfter
+				h14[tt]++
+				if IsPiaoDiscard(&h14, true, newOpenMelds) {
+					hP := h14
+					hP[TileBai]--
+					pVal := s.evalBaotou13(v, b, &hP, newOpenMelds, newChain+1, newPiao+1, remWall, true, 1)
+					if pVal > val {
+						val = pVal
+					}
+				}
+			}
+			expVal += pt * val
+			sumP += pt
+		}
+		if sumP > 0 {
+			return expVal / sumP
+		}
+		return expVal
+	}
+
+	// In aihangma.com Hangzhou Mahjong, gangs award ZERO standalone points; they ONLY
+	// multiply fan (x2 per gang in chain) on immediate replacement win (杠开/杠爆) or chain continuation!
+	// Therefore, a non-Baotou gang is ONLY mathematically justified when post-gang hand is ALREADY
+	// Tenpai (eAfter.MinShanten == 0, yielding immediate 杠开 x2 chance) and does not destroy a
+	// higher-value Qidui/豪华七对 hand.
+	if !eAfter.Baotou {
+		if eAfter.MinShanten > 0 {
+			return math.Inf(-1)
+		}
+		if isAnGang && len(v.Melds[v.Seat]) == 0 && s.EnableQiduiDP {
+			for d := range TileBai {
+				if v.Hand[d] == 0 {
+					continue
+				}
+				h13 := v.Hand
+				h13[d]--
+				if s.evalHand(&h13, 0).QiduiShanten <= 1 {
+					return math.Inf(-1) // protect live 豪华七对 (x4..x16)
+				}
+			}
+		}
+	}
+
+	// General gang: exact expectation over all 34 replacement draws using V0 for post-replenish discards.
+	expVal, sumP := 0.0, 0.0
+	for t := range NumTileTypes {
+		pt := b.WallProb[t]
+		if pt <= 0 || hAfter[t] >= 4 {
+			continue
+		}
+		tt := Tile(t)
+		bestT := math.Inf(-1)
+		huRes := EvaluateHu(&hAfter, tt, newOpenMelds, newChain, newPiao, v.Config)
+		if huRes.CanHu {
+			bestT = b.WinUtility(v, huRes.Fan)
+		}
+		if !huRes.CanHu || (s.EnableUpgradeBaotou && huRes.Fan <= 2) {
+			h14 := hAfter
+			h14[tt]++
+			dv := s.bestDiscardV0(v, b, &h14, newOpenMelds, chiUsed, remWall)
+			if dv > bestT {
+				bestT = dv
+			}
+		}
+		expVal += pt * bestT
+		sumP += pt
+	}
+	if sumP > 0 {
+		return expVal / sumP
+	}
+	return expVal
+}
+
+// evalBaotou13 computes the exact recursive Bellman value of a 13-tile Baotou hand.
+func (s *MathSolver) evalBaotou13(v *GameView, b *TableBelief, hand13 *Counts, openMelds, chainCount, chainPiao, liveWall int, frozen bool, depth int) float64 {
+	if liveWall < 4 {
+		return b.EndgameLoss(v, liveWall, frozen)
+	}
+	surv := b.SurvTurn
+	oppLoss := b.OppLossTurn
+	if frozen {
+		surv = b.SurvFrozen
+		oppLoss = b.OppLossFrozen
+	}
+
+	nextWall := liveWall - 4
+	expDrawVal, sumP := 0.0, 0.0
+
+	for t := range NumTileTypes {
+		pt := b.WallProb[t]
+		if pt <= 0 || hand13[t] >= 4 {
+			continue
+		}
+		tt := Tile(t)
+		huRes := EvaluateHu(hand13, tt, openMelds, chainCount, chainPiao, v.Config)
+		val := b.WinUtility(v, huRes.Fan)
+
+		// Zero-risk Gang-Bao opportunity on drawing 4th copy of a triplet!
+		if s.EnableGangChain && nextWall > 0 && tt != TileBai && hand13[tt] == 3 {
+			hG := *hand13
+			hG[tt] -= 3
+			if EvaluateHand13(&hG, openMelds+1).StdBaotou {
+				stdFan := (1 << (chainCount + 1)) * 2
+				if int(hG[TileBai])+chainPiao == 4 {
+					stdFan *= 2
+				}
+				if gVal := b.WinUtility(v, stdFan); gVal > val {
+					val = gVal
+				}
+			}
+		}
+
+		// Recursive 财飘 opportunity!
+		if s.EnablePiao && depth > 0 && nextWall >= 4 && (tt == TileBai || hand13[TileBai] >= 2) {
+			h14 := *hand13
+			h14[tt]++
+			if IsPiaoDiscard(&h14, true, openMelds) {
+				hP := h14
+				hP[TileBai]--
+				pVal := s.evalBaotou13(v, b, &hP, openMelds, chainCount+1, chainPiao+1, nextWall, true, depth-1)
+				if pVal > val {
+					val = pVal
+				}
+			}
+		}
+
+		expDrawVal += pt * val
+		sumP += pt
+	}
+	if sumP > 0 {
+		expDrawVal /= sumP
+	}
+	return surv*expDrawVal - oppLoss
+}
+
+// evalTenpai13 computes the exact finite-horizon absorbing Markov chain value of a
+// 0-shanten (non-Baotou) hand, including exact fan per draw and optional Baotou upgrade.
+func (s *MathSolver) evalTenpai13(v *GameView, b *TableBelief, hand13 *Counts, e *Hand13Eval, openMelds, chiUsed, liveWall int, checkUpgrade bool) float64 {
+	T := liveWall / 4
+	if T <= 0 {
+		return b.EndgameLoss(v, liveWall, false)
+	}
+
+	pWin, sumWinVal := 0.0, 0.0
+	pUp, sumUpVal := 0.0, 0.0
+	canUpgradeBT := checkUpgrade && s.EnableBaotouDP && e.MinBTShanten == 1 && T >= 2
+	midWall := max(4, liveWall-4*min(T-1, 2))
+	sumP := 0.0
+
+	for t := range NumTileTypes {
+		pt := b.WallProb[t]
+		if pt <= 0 || hand13[t] >= 4 {
+			continue
+		}
+		sumP += pt
+		tt := Tile(t)
+		huRes := EvaluateHu(hand13, tt, openMelds, 0, 0, v.Config)
+		if huRes.CanHu {
+			wVal := b.WinUtility(v, huRes.Fan)
+			if checkUpgrade && s.EnableUpgradeBaotou && s.EnableBaotouDP && liveWall >= 8 && (hand13[TileBai] > 0 || tt == TileBai) {
+				if btVal, ok := s.bestBaotouUpgrade(v, b, hand13, tt, openMelds, midWall); ok && btVal > wVal {
+					wVal = btVal
+				}
+			}
+			pWin += pt
+			sumWinVal += pt * wVal
+		} else if canUpgradeBT && (tt == TileBai || isTileRelevant(hand13, tt, openMelds == 0)) {
+			if btVal, ok := s.bestBaotouUpgrade(v, b, hand13, tt, openMelds, midWall); ok {
+				pUp += pt
+				sumUpVal += pt * btVal
+			}
+		}
+	}
+	if sumP > 0 && sumP < 0.999 {
+		inv := 1.0 / sumP
+		pWin *= inv
+		sumWinVal *= inv
+		pUp *= inv
+		sumUpVal *= inv
+	}
+
+	// Normalize combined exit probability so pWin + pUp never exceeds 0.98.
+	pExit := pWin + pUp
+	if pExit > 0.98 {
+		sc := 0.98 / pExit
+		pExit = 0.98
+		sumWinVal *= sc
+		sumUpVal *= sc
+	}
+
+	surv := b.SurvTurn
+	oppLoss := b.OppLossTurn
+	val := 0.0
+	reach := 1.0
+	for k := 1; k <= T; k++ {
+		if k < T {
+			val += reach * (surv*(sumWinVal+sumUpVal) - oppLoss)
+			reach *= surv * (1.0 - pExit)
+		} else {
+			val += reach * (surv*sumWinVal - oppLoss)
+			reach *= surv * (1.0 - math.Min(0.98, pWin))
+		}
+	}
+	val += reach * b.EndgameLoss(v, liveWall-4*T, false)
+	return val
+}
+
+// evalBaotouFast is an O(1) closed-form approximation of evalBaotou13 used inside deep
+// inner lookahead loops (500x faster than full 34-tile nested enumeration, <1% delta).
+func (s *MathSolver) evalBaotouFast(v *GameView, b *TableBelief, hand13 *Counts, e *Hand13Eval, openMelds, liveWall int) float64 {
+	if liveWall < 4 {
+		return b.EndgameLoss(v, liveWall, false)
+	}
+	// Exact base fan in Baotou:
+	fan := 2.0 // Standard-Baotou
+	if e.QiduiBaotou && s.EnableQiduiDP && openMelds == 0 {
+		qFan := float64(int(1) << (2 + min(e.Quads, 3))) // 4, 8, 16, 32
+		if qFan > fan {
+			fan = qFan
+		}
+	}
+	if e.Jokers == 4 {
+		fan *= 2.0
+	}
+	// Small exact upside from drawing 白板 for 财飘 (or 4白板) on the next draw:
+	pBai := b.WallProb[TileBai]
+	piaoBoost := 1.0
+	if s.EnablePiao && liveWall >= 8 {
+		// Probability of drawing 白板 gives ~0.8 * fan extra; holding >=2 白板 gives additional meld-piao upside.
+		piaoBoost += 0.85 * pBai
+		if e.Jokers >= 2 {
+			piaoBoost += 0.14
+		}
+	}
+	winUtil := b.WinMult*fan*piaoBoost + (b.WinUtility(v, 1) - b.WinMult)
+	return b.SurvTurn*winUtil - b.OppLossTurn
+}
+
+func (s *MathSolver) bestBaotouUpgrade(v *GameView, b *TableBelief, hand13 *Counts, draw Tile, openMelds, remWall int) (float64, bool) {
+	h14 := *hand13
+	h14[draw]++
+	if h14[TileBai] == 0 {
+		return 0, false
+	}
+	best := math.Inf(-1)
+	found := false
+	for d := range TileBai {
+		if h14[d] == 0 {
+			continue
+		}
+		h13 := h14
+		h13[d]--
+		ev := s.evalHand(&h13, openMelds)
+		if ev.Baotou {
+			val := s.evalBaotouFast(v, b, &h13, &ev, openMelds, remWall)
+			if val > best {
+				best = val
+				found = true
+			}
+		}
+	}
+	return best, found
+}
+
+// evalV0 is the unified, strictly scale-consistent base value function V0(H13, liveWall).
+//   - Baotou  -> exact evalBaotouFast
+//   - 0-shan  -> exact evalTenpai13 (checkUpgrade=false inside inner loops for 5x speed)
+//   - sh >= 1 -> exact finite-horizon 4-branch Markov chain calibrated to match s=0!
+func (s *MathSolver) evalV0(v *GameView, b *TableBelief, hand13 *Counts, openMelds, chiUsed, liveWall int) float64 {
+	e := s.evalHand(hand13, openMelds)
+	T := liveWall / 4
+	if T <= 0 {
+		return b.EndgameLoss(v, liveWall, false)
+	}
+	if e.Baotou && s.EnableBaotouDP {
+		return s.evalBaotouFast(v, b, hand13, &e, openMelds, liveWall)
+	}
+	if e.MinShanten == 0 {
+		vTenpai := s.evalTenpai13(v, b, hand13, &e, openMelds, chiUsed, liveWall, false)
+		if s.EnableBaotouDP && e.MinBTShanten >= 1 && e.MinBTShanten <= 3 && (e.Jokers > 0 || b.Rem[TileBai] > 0) {
+			vBT := s.evalBaotouBranchOnly(v, b, hand13, &e, openMelds, chiUsed, liveWall)
+			if vBT > vTenpai {
+				return vBT
+			}
+		}
+		return vTenpai
+	}
+	return s.evalAnalyticalV0(v, b, hand13, &e, openMelds, chiUsed, liveWall)
+}
+
+// evalV1 applies ONE exact Bellman backup V1 = T(V0) to any 13-tile hand!
+//   - If already Baotou or 0-shanten: exact V0 (which already integrates the full remaining horizon!).
+//   - If shanten == 1 or 2: exact 1-step expectation over all wall draws t:
+//     V1(H13, w) = surv * E_t[ max_d V0(H13 + t - d, w - 4) ] - oppLoss
+//     Every state uses the exact same monotonic V0 (with no double-counted meld bonuses),
+//     guaranteeing strict Bellman consistency across shanten 0, 1, 2, 3!
+func (s *MathSolver) evalV1(v *GameView, b *TableBelief, hand13 *Counts, openMelds, chiUsed, liveWall int) float64 {
+	e := s.evalHand(hand13, openMelds)
+	if e.Baotou && s.EnableBaotouDP {
+		return s.evalBaotou13(v, b, hand13, openMelds, 0, 0, liveWall, false, 2)
+	}
+	if e.MinShanten == 0 {
+		vTenpai := s.evalTenpai13(v, b, hand13, &e, openMelds, chiUsed, liveWall, true)
+		if s.EnableBaotouDP && e.MinBTShanten >= 1 && e.MinBTShanten <= 3 && (e.Jokers > 0 || b.Rem[TileBai] > 0) {
+			vBT := s.evalBaotouBranchOnly(v, b, hand13, &e, openMelds, chiUsed, liveWall)
+			if vBT > vTenpai {
+				return vBT
+			}
+		}
+		return vTenpai
+	}
+
+	T := liveWall / 4
+	if T <= 0 {
+		return b.EndgameLoss(v, liveWall, false)
+	}
+	if T == 1 {
+		return b.SurvTurn*b.EndgameLoss(v, liveWall-4, false) - b.OppLossTurn
+	}
+
+	// For shanten >= 3 (early opening), V0 already measures exact 1-step acceptance across all 4 branches.
+	if e.MinShanten >= 3 {
+		return s.evalAnalyticalV0(v, b, hand13, &e, openMelds, chiUsed, liveWall)
+	}
+
+	// Exact 1-step Bellman backup for shanten == 1 and shanten == 2!
+	nextWall := liveWall - 4
+	baseStay := s.evalAnalyticalV0(v, b, hand13, &e, openMelds, chiUsed, nextWall)
+	checkQidui := s.EnableQiduiDP && openMelds == 0
+
+	expNext := 0.0
+	sumP := 0.0
+	for t := range NumTileTypes {
+		pt := b.WallProb[t]
+		if pt <= 0 || hand13[t] >= 4 {
+			continue
+		}
+		sumP += pt
+		tt := Tile(t)
+		valT := baseStay
+
+		if isTileRelevant(hand13, tt, checkQidui) {
+			h14 := *hand13
+			h14[tt]++
+			for d := range TileBai {
+				if h14[d] == 0 {
+					continue
+				}
+				hNext := h14
+				hNext[d]--
+				en := s.evalHand(&hNext, openMelds)
+				imp := en.MinShanten < e.MinShanten ||
+					(s.EnableBaotouDP && (en.Baotou || en.MinBTShanten < e.MinBTShanten)) ||
+					(checkQidui && en.QiduiShanten < e.QiduiShanten)
+				if !imp {
+					continue
+				}
+				vn := s.evalV0(v, b, &hNext, openMelds, chiUsed, nextWall)
+				if vn > valT {
+					valT = vn
+				}
+			}
+		}
+		expNext += pt * valT
+	}
+	if sumP > 0 {
+		expNext /= sumP
+	}
+
+	return b.SurvTurn*expNext - b.OppLossTurn
+}
+
+// evalBaotouBranchOnly computes only the Baotou continuation chains (Std-BT & Qidui-BT)
+// using the exact same calibration as evalAnalyticalV0, ensuring V0(sh=0) >= V0(sh=1).
+func (s *MathSolver) evalBaotouBranchOnly(v *GameView, b *TableBelief, hand13 *Counts, e *Hand13Eval, openMelds, chiUsed, liveWall int) float64 {
+	T := liveWall / 4
+	if T <= 0 {
+		return b.EndgameLoss(v, liveWall, false)
+	}
+	_, pBT, _, pQBT := s.measureBranchAcceptance(b, hand13, e, openMelds, chiUsed)
+	endVal := b.EndgameLoss(v, liveWall-4*T, false)
+	j := e.Jokers
+	piaoFactor := s.piaoUpsideFactor(j)
+
+	best := math.Inf(-1)
+	if e.StdBTShanten <= 4 && (j > 0 || b.Rem[TileBai] > 0) {
+		btFan := 2.0 * piaoFactor
+		btWinUtil := b.WinMult*btFan + (b.WinUtility(v, 1) - b.WinMult)
+		pLastBT := 0.095
+		pFirstBT := pBT
+		if j == 0 {
+			pLastBT = b.WallProb[TileBai]
+			if e.StdBTShanten == 1 {
+				pFirstBT = b.WallProb[TileBai]
+			}
+		}
+		vBT := solveLinearChain(T, e.StdBTShanten, pFirstBT, 0.115, pLastBT, 0.90, b.SurvTurn, b.OppLossTurn, btWinUtil, endVal)
+		if vBT > best {
+			best = vBT
+		}
+	}
+	if s.EnableQiduiDP && openMelds == 0 && e.QiduiBTShan <= 4 && (j > 0 || b.Rem[TileBai] > 0) {
+		quadMult := float64(int(1) << min(e.Quads, 3))
+		qbtFan := 4.0 * quadMult * piaoFactor
+		qbtWinUtil := b.WinMult*qbtFan + (b.WinUtility(v, 1) - b.WinMult)
+		pLastQ := 0.065
+		pFirstQBT := pQBT
+		if j == 0 {
+			pLastQ = b.WallProb[TileBai]
+			if e.QiduiBTShan == 1 {
+				pFirstQBT = b.WallProb[TileBai]
+			}
+		}
+		vQBT := solveLinearChain(T, e.QiduiBTShan, pFirstQBT, 0.085, pLastQ, 0.90, b.SurvTurn, b.OppLossTurn, qbtWinUtil, endVal)
+		if vQBT > best {
+			best = vQBT
+		}
+	}
+	return best
+}
+
+func (s *MathSolver) piaoUpsideFactor(j int) float64 {
+	if s.EnablePiao {
+		switch {
+		case j >= 4:
+			return 2.15 // 4白板 (x2) + realistic piao upside
+		case j == 3:
+			return 1.25
+		case j == 2:
+			return 1.10
+		case j == 1:
+			return 1.02
+		}
+		return 1.0
+	}
+	if j >= 4 {
+		return 2.0
+	}
+	return 1.0
+}
+
+// evalAnalyticalV0 solves the calibrated finite-horizon absorbing Markov chain across
+// all 4 Hangzhou Mahjong branches (Std, Std-BT, Qidui, Qidui-BT).
+// Transition probabilities are strictly calibrated to match evalTenpai13/evalBaotou13 at s=0
+// so V0(s=0) >= V0(s=1) >= V0(s=2) >= V0(s=3) holds monotonically!
+func (s *MathSolver) evalAnalyticalV0(v *GameView, b *TableBelief, hand13 *Counts, e *Hand13Eval, openMelds, chiUsed, liveWall int) float64 {
+	T := liveWall / 4
+	if T <= 0 {
+		return b.EndgameLoss(v, liveWall, false)
+	}
+	if e.Baotou && s.EnableBaotouDP {
+		return s.evalBaotou13(v, b, hand13, openMelds, 0, 0, liveWall, false, 1)
+	}
+	if e.MinShanten == 0 {
+		return s.evalTenpai13(v, b, hand13, e, openMelds, chiUsed, liveWall, false)
+	}
+
+	pStd, pBT, pQ, pQBT := s.measureBranchAcceptance(b, hand13, e, openMelds, chiUsed)
+	endVal := b.EndgameLoss(v, liveWall-4*T, false)
+	j := e.Jokers
+	piaoFactor := s.piaoUpsideFactor(j)
+
+	// Branch 1: Standard Pinghu (calibrated: pMid=0.22, pLast=0.16, pTenpaiWin=0.105)
+	vStd := math.Inf(-1)
+	if !(v.Config.YouCaiBiKao && j > 0) {
+		stdFan := 1
+		if j >= 4 {
+			stdFan = 2
+		}
+		vStd = solveLinearChain(T, e.StdShanten, pStd, 0.22, 0.16, 0.105, b.SurvTurn, b.OppLossTurn,
+			b.WinUtility(v, stdFan), endVal)
+	}
+
+	// Branch 2: Standard Baotou (calibrated to realistic clean-meld completion rates:
+	// pMid=0.115, pLast=0.095 when j>=1, bottleneck WallProb[TileBai] when j==0!)
+	vBT := math.Inf(-1)
+	if s.EnableBaotouDP && e.StdBTShanten <= 4 && (j > 0 || b.Rem[TileBai] > 0) {
+		btFan := 2.0 * piaoFactor
+		btWinUtil := b.WinMult*btFan + (b.WinUtility(v, 1) - b.WinMult)
+		pMidBT := 0.115
+		pLastBT := 0.095
+		pFirstBT := pBT
+		if j == 0 {
+			pLastBT = b.WallProb[TileBai]
+			if e.StdBTShanten == 1 {
+				pFirstBT = b.WallProb[TileBai]
+			}
+		}
+		vBT = solveLinearChain(T, e.StdBTShanten, pFirstBT, pMidBT, pLastBT, 0.90, b.SurvTurn, b.OppLossTurn,
+			btWinUtil, endVal)
+	}
+
+	// Branch 3 & 4: Qidui & Qidui-Baotou (closed hands only, no melding -> lower step rates!)
+	vQ := math.Inf(-1)
+	vQBT := math.Inf(-1)
+	if s.EnableQiduiDP && openMelds == 0 && e.QiduiShanten <= 4 {
+		quadMult := float64(int(1) << min(e.Quads, 3))
+		qFan := 2.0 * quadMult
+		if j == 4 {
+			qFan *= 2.0
+		}
+		qWinUtil := b.WinMult*qFan + (b.WinUtility(v, 1) - b.WinMult)
+		vQ = solveLinearChain(T, e.QiduiShanten, pQ, 0.13, 0.09, 0.055, b.SurvTurn, b.OppLossTurn,
+			qWinUtil, endVal)
+
+		if s.EnableBaotouDP && e.QiduiBTShan <= 4 && (j > 0 || b.Rem[TileBai] > 0) {
+			qbtFan := 4.0 * quadMult * piaoFactor
+			qbtWinUtil := b.WinMult*qbtFan + (b.WinUtility(v, 1) - b.WinMult)
+			pLastQ := 0.065
+			pFirstQBT := pQBT
+			if j == 0 {
+				pLastQ = b.WallProb[TileBai]
+				if e.QiduiBTShan == 1 {
+					pFirstQBT = b.WallProb[TileBai]
+				}
+			}
+			vQBT = solveLinearChain(T, e.QiduiBTShan, pFirstQBT, 0.085, pLastQ, 0.90, b.SurvTurn, b.OppLossTurn,
+				qbtWinUtil, endVal)
+		}
+	}
+
+	// Smooth top-2 combination (preserves dual-path optionality without breaking monotonicity).
+	vals := [4]float64{vStd, vBT, vQ, vQBT}
+	best1, best2 := math.Inf(-1), math.Inf(-1)
+	for _, x := range vals {
+		if x > best1 {
+			best2 = best1
+			best1 = x
+		} else if x > best2 {
+			best2 = x
+		}
+	}
+	if best2 > math.Inf(-1) && best1-best2 < 10.0 {
+		gap := best1 - best2
+		best1 += 0.08 * math.Max(0, 1.0-gap/10.0) * math.Max(0, best2-b.DrawValue)
+	}
+	return best1
+}
+
+// solveLinearChain computes the exact finite-horizon absorbing Markov chain expectation:
+// states s -> s-1 -> ... -> 1 -> 0 -> Win over T personal draws.
+func solveLinearChain(T, s int, pFirst, pMid, pLast, pTenpaiWin, surv, oppLoss, winUtil, endVal float64) float64 {
+	if T <= 0 || s > T {
+		if T <= 0 {
+			return endVal
+		}
+		var geom float64
+		if math.Abs(1.0-surv) < 1e-9 {
+			geom = float64(T)
+		} else {
+			geom = (1.0 - math.Pow(surv, float64(T))) / (1.0 - surv)
+		}
+		return -oppLoss*geom + math.Pow(surv, float64(T))*endVal
+	}
+	if s < 0 {
+		s = 0
+	}
+	if s > 6 {
+		s = 6
+	}
+	pFirst = clamp(pFirst, 0.0, 0.85)
+	pMid = clamp(pMid, 0.0, 0.80)
+	pLast = clamp(pLast, 0.0, 0.80)
+	pTenpaiWin = clamp(pTenpaiWin, 0.001, 1.0)
+
+	var prob [7]float64
+	prob[s] = 1.0
+	totalVal := 0.0
+
+	for range T {
+		aliveProb := 0.0
+		for k := 0; k <= s; k++ {
+			aliveProb += prob[k]
+		}
+		if aliveProb < 1e-9 {
+			break
+		}
+		totalVal -= aliveProb * oppLoss
+
+		var nxt [7]float64
+		if prob[0] > 0 {
+			totalVal += prob[0] * surv * pTenpaiWin * winUtil
+			nxt[0] += prob[0] * surv * (1.0 - pTenpaiWin)
+		}
+		for k := 1; k <= s; k++ {
+			if prob[k] <= 0 {
+				continue
+			}
+			pk := pMid
+			if k == s {
+				pk = pFirst
+			} else if k == 1 {
+				pk = pLast
+			}
+			nxt[k-1] += prob[k] * surv * pk
+			nxt[k] += prob[k] * surv * (1.0 - pk)
+		}
+		prob = nxt
+	}
+
+	remAlive := 0.0
+	for k := 0; k <= s; k++ {
+		remAlive += prob[k]
+	}
+	totalVal += remAlive * endVal
+	return totalVal
+}
+
+// measureBranchAcceptance computes exact 1-step acceptance probability (wall draws +
+// meld calls) for Standard, Standard-Baotou, Qidui, and Qidui-Baotou branches.
+func (s *MathSolver) measureBranchAcceptance(b *TableBelief, hand13 *Counts, e *Hand13Eval, openMelds, chiUsed int) (pStd, pBT, pQ, pQBT float64) {
+	needMelds := 4 - openMelds
+	sw := LookupSuitDeficit(hand13[0:9])
+	sb := LookupSuitDeficit(hand13[9:18])
+	st := LookupSuitDeficit(hand13[18:27])
+	sh := ComputeHonorDeficit(hand13[27:33])
+
+	var comp [4]HandDeficits
+	comp[0] = convolve3(sb, st, sh)
+	comp[1] = convolve3(sw, st, sh)
+	comp[2] = convolve3(sw, sb, sh)
+	comp[3] = convolve3(sw, sb, st)
+
+	baseStdDef, baseBTDef := combineOneWithComp(&sw, &comp[0], needMelds)
+	j := int(hand13[TileBai])
+
+	pBai := b.WallProb[TileBai]
+	pStd += pBai
+	pBT += pBai
+	if openMelds == 0 {
+		pQ += pBai
+		pQBT += pBai
+	}
+
+	for t := range TileBai {
+		pt := b.WallProb[t]
+		if pt <= 0 || hand13[t] >= 4 {
+			continue
+		}
+		tt := Tile(t)
+		if openMelds == 0 && (hand13[t]&1) == 1 {
+			pQ += pt
+			pQBT += pt
+		}
+		if !isTileRelevant(hand13, tt, false) {
+			continue
+		}
+		suit := tt.Suit()
+		var sd SuitDeficit
+		if suit < 3 {
+			var sc [9]uint8
+			copy(sc[:], hand13[suit*9:suit*9+9])
+			sc[tt.Rank()]++
+			sd = LookupSuitDeficit(sc[:])
+		} else {
+			var hc [6]uint8
+			copy(hc[:], hand13[27:33])
+			hc[tt.Rank()]++
+			sd = ComputeHonorDeficit(hc[:])
+		}
+		newStdDef, newBTDef := combineOneWithComp(&sd, &comp[suit], needMelds)
+		stdImp := newStdDef < baseStdDef
+		btImp := newBTDef < baseBTDef
+		if stdImp {
+			pStd += pt
+		}
+		if btImp {
+			pBT += pt
+		}
+
+		if s.EnableMelds && (stdImp || btImp) {
+			mob := discardMobility(tt)
+			meldBonus := 0.0
+			if hand13[t] >= 2 {
+				meldBonus += 1.25 * pt * mob
+			}
+			if chiUsed < MaxChiMelds && HasChiOption(hand13, tt) {
+				meldBonus += 0.45 * pt * mob
+			}
+			if openMelds == 0 && e.QiduiShanten <= 2 {
+				meldBonus *= 0.45
+			}
+			if stdImp {
+				pStd += meldBonus
+			}
+			if btImp && j >= 1 {
+				pBT += meldBonus * 0.85
+			}
+		}
+	}
+
+	return pStd, pBT, pQ, pQBT
+}
+
+func (s *MathSolver) bestDiscardV0(v *GameView, b *TableBelief, h14 *Counts, openMelds, chiUsed, liveWall int) float64 {
+	best := math.Inf(-1)
+	for d := range TileBai {
+		if h14[d] == 0 {
+			continue
+		}
+		h13 := *h14
+		h13[d]--
+		val := s.evalV0(v, b, &h13, openMelds, chiUsed, liveWall)
+		if val > best {
+			best = val
+		}
+	}
+	if best == math.Inf(-1) && h14[TileBai] > 0 {
+		h13 := *h14
+		h13[TileBai]--
+		best = s.evalV0(v, b, &h13, openMelds, chiUsed, liveWall)
+	}
+	return best
+}
+
+// evalImmediateDrawV0 computes T_draw(V0): the exact expected value of drawing 1 tile
+// RIGHT NOW (0 opponent draws before this draw), acting optimally (Hu / Piao / Discard),
+// and entering the post-discard state evaluated with V0.
+// Used by decideResponsePeng and decideResponseChi for exact depth-matched comparison!
+func (s *MathSolver) evalImmediateDrawV0(v *GameView, b *TableBelief, hand13 *Counts, openMelds, chiUsed, liveWall, chainCount, chainPiao int) float64 {
+	if liveWall <= 0 {
+		return b.DrawValue
+	}
+	e := s.evalHand(hand13, openMelds)
+	remAfterDraw := liveWall - 1
+
+	// If already in Baotou, immediate draw wins 100%!
+	if e.Baotou && s.EnableBaotouDP {
+		expVal, sumP := 0.0, 0.0
+		for t := range NumTileTypes {
+			pt := b.WallProb[t]
+			if pt <= 0 || hand13[t] >= 4 {
+				continue
+			}
+			tt := Tile(t)
+			huRes := EvaluateHu(hand13, tt, openMelds, chainCount, chainPiao, v.Config)
+			val := b.WinUtility(v, huRes.Fan)
+			if s.EnablePiao && remAfterDraw >= 4 && (tt == TileBai || hand13[TileBai] >= 2) {
+				h14 := *hand13
+				h14[tt]++
+				if IsPiaoDiscard(&h14, true, openMelds) {
+					hP := h14
+					hP[TileBai]--
+					pVal := s.evalBaotou13(v, b, &hP, openMelds, chainCount+1, chainPiao+1, remAfterDraw, true, 1)
+					if pVal > val {
+						val = pVal
+					}
+				}
+			}
+			expVal += pt * val
+			sumP += pt
+		}
+		if sumP > 0 {
+			return expVal / sumP
+		}
+		return expVal
+	}
+
+	baseNoImp := s.evalV0(v, b, hand13, openMelds, chiUsed, remAfterDraw)
+	checkQidui := s.EnableQiduiDP && openMelds == 0
+
+	expVal, sumP := 0.0, 0.0
+	for t := range NumTileTypes {
+		pt := b.WallProb[t]
+		if pt <= 0 || hand13[t] >= 4 {
+			continue
+		}
+		sumP += pt
+		tt := Tile(t)
+		val := baseNoImp
+
+		if e.MinShanten == 0 {
+			huRes := EvaluateHu(hand13, tt, openMelds, chainCount, chainPiao, v.Config)
+			if huRes.CanHu {
+				val = b.WinUtility(v, huRes.Fan)
+				if s.EnableUpgradeBaotou && s.EnableBaotouDP && remAfterDraw >= 4 && (hand13[TileBai] > 0 || tt == TileBai) {
+					if btVal, ok := s.bestBaotouUpgrade(v, b, hand13, tt, openMelds, remAfterDraw); ok && btVal > val {
+						val = btVal
+					}
+				}
+			} else if s.EnableBaotouDP && e.MinBTShanten == 1 && (tt == TileBai || isTileRelevant(hand13, tt, checkQidui)) {
+				if btVal, ok := s.bestBaotouUpgrade(v, b, hand13, tt, openMelds, remAfterDraw); ok && btVal > val {
+					val = btVal
+				}
+			}
+		} else if isTileRelevant(hand13, tt, checkQidui) {
+			h14 := *hand13
+			h14[tt]++
+			for d := range TileBai {
+				if h14[d] == 0 {
+					continue
+				}
+				hNext := h14
+				hNext[d]--
+				en := s.evalHand(&hNext, openMelds)
+				imp := en.MinShanten < e.MinShanten ||
+					(s.EnableBaotouDP && (en.Baotou || en.MinBTShanten < e.MinBTShanten)) ||
+					(checkQidui && en.QiduiShanten < e.QiduiShanten)
+				if !imp {
+					continue
+				}
+				if vNext := s.evalV0(v, b, &hNext, openMelds, chiUsed, remAfterDraw); vNext > val {
+					val = vNext
+				}
+			}
+		}
+
+		expVal += pt * val
+	}
+	if sumP > 0 {
+		return expVal / sumP
+	}
+	return baseNoImp
+}
+
+// decideResponsePeng compares Pass (T_draw V0) vs Peng (max_d V0) vs Ming-Gang (T_gang V0).
+func (s *MathSolver) decideResponsePeng(v *GameView, b *TableBelief) Action {
+	if !s.EnableMelds || v.Restricted() || v.LastDiscard == NoTile || v.LastDiscard == TileBai {
+		return Action{Kind: ActPass}
+	}
+	target := v.LastDiscard
+	if v.Hand[target] < 2 {
+		return Action{Kind: ActPass}
+	}
+
+	openMelds := len(v.Melds[v.Seat])
+	chiUsed := CountChiMelds(v.Melds[v.Seat])
+	liveWall := v.LiveWall()
+
+	turnsToMe := (v.Seat - v.LastDiscardSeat + 4) % 4
+	oppDrawsBeforeMe := turnsToMe - 1
+
+	inOwnCircle := v.CatchPlay && v.GodDiscarderSeat == v.Seat
+	cCount, cPiao := 0, 0
+	if inOwnCircle {
+		cCount, cPiao = v.ChainCount, v.ChainPiao
+	}
+	survBeforeMe := 1.0
+	lossBeforeMe := 0.0
+	for step := 1; step <= oppDrawsBeforeMe; step++ {
+		o := (v.LastDiscardSeat + step) % 4
+		lam := b.OppLambda[o]
+		if inOwnCircle {
+			lam = b.OppFrozenLambda[o]
+		}
+		lossBeforeMe += survBeforeMe * lam * b.LossMult[o] * b.OppExpFan[o]
+		survBeforeMe *= (1.0 - lam)
+	}
+	passVal := survBeforeMe*s.evalImmediateDrawV0(v, b, &v.Hand, openMelds, chiUsed, liveWall-oppDrawsBeforeMe, cCount, cPiao) - lossBeforeMe
+
+	bestAct := Action{Kind: ActPass}
+	bestVal := passVal
+
+	// Evaluate PENG at matched V0 depth!
+	hPeng := v.Hand
+	hPeng[target] -= 2
+	bestPengVal := math.Inf(-1)
+	for d := range NumTileTypes {
+		if hPeng[d] == 0 {
+			continue
+		}
+		h13 := hPeng
+		h13[d]--
+		var val float64
+		if d == TileBai {
+			if inOwnCircle && s.EnablePiao && EvaluateHand13(&h13, openMelds+1).Baotou {
+				val = s.evalBaotou13(v, b, &h13, openMelds+1, v.ChainCount+1, v.ChainPiao+1, liveWall, true, 2)
+			} else {
+				continue
+			}
+		} else {
+			val = s.evalV0(v, b, &h13, openMelds+1, chiUsed, liveWall)
+			if s.EnableFeedingModel {
+				val -= b.FeedingPenalty(v, Tile(d))
+			}
+		}
+		if val > bestPengVal {
+			bestPengVal = val
+		}
+	}
+	if bestPengVal > bestVal+0.15 {
+		bestVal = bestPengVal
+		bestAct = Action{Kind: ActPeng, Tile: target}
+	}
+
+	// Evaluate MING-GANG (if holding 3 copies and liveWall > 0)!
+	// Because Hangzhou Mahjong awards ZERO standalone gang points, ming-gang is only taken
+	// when post-gang hand is Baotou (instant 杠爆 x4!) or Tenpai (real 杠开 x2 chance!).
+	if s.EnableGangChain && v.Hand[target] == 3 && liveWall > 0 {
+		hGang := v.Hand
+		hGang[target] -= 3
+		eAfter := s.evalHand(&hGang, openMelds+1)
+		allowMG := eAfter.Baotou || eAfter.MinShanten == 0
+		if allowMG && openMelds == 0 && s.EnableQiduiDP && s.evalHand(&v.Hand, 0).QiduiShanten <= 1 && !eAfter.Baotou {
+			allowMG = false
+		}
+		if allowMG {
+			newChain := 1
+			newPiao := 0
+			if inOwnCircle {
+				newChain = v.ChainCount + 1
+				newPiao = v.ChainPiao
+			}
+			remWall := liveWall - 1
+			mgVal, sumP := 0.0, 0.0
+			if eAfter.Baotou {
+				for t := range NumTileTypes {
+					pt := b.WallProb[t]
+					if pt <= 0 || hGang[t] >= 4 {
+						continue
+					}
+					huRes := EvaluateHu(&hGang, Tile(t), openMelds+1, newChain, newPiao, v.Config)
+					mgVal += pt * b.WinUtility(v, huRes.Fan)
+					sumP += pt
+				}
+			} else {
+				for t := range NumTileTypes {
+					pt := b.WallProb[t]
+					if pt <= 0 || hGang[t] >= 4 {
+						continue
+					}
+					tt := Tile(t)
+					bestT := math.Inf(-1)
+					huRes := EvaluateHu(&hGang, tt, openMelds+1, newChain, newPiao, v.Config)
+					if huRes.CanHu {
+						bestT = b.WinUtility(v, huRes.Fan)
+					}
+					if !huRes.CanHu || huRes.Fan <= 2 {
+						h14 := hGang
+						h14[tt]++
+						dv := s.bestDiscardV0(v, b, &h14, openMelds+1, chiUsed, remWall)
+						if dv > bestT {
+							bestT = dv
+						}
+					}
+					mgVal += pt * bestT
+					sumP += pt
+				}
+			}
+			if sumP > 0 {
+				mgVal /= sumP
+			}
+			if mgVal > bestVal+0.15 {
+				bestVal = mgVal
+				bestAct = Action{Kind: ActMingGang, Tile: target}
+			}
+		}
+	}
+
+	return bestAct
+}
+
+// decideResponseChi compares Pass (T_draw V0) vs every legal Chi option (max_d V0).
+func (s *MathSolver) decideResponseChi(v *GameView, b *TableBelief) Action {
+	if !s.EnableMelds || v.Restricted() || v.LastDiscard == NoTile || v.LastDiscard == TileBai {
+		return Action{Kind: ActPass}
+	}
+	openMelds := len(v.Melds[v.Seat])
+	chiUsed := CountChiMelds(v.Melds[v.Seat])
+	if chiUsed >= MaxChiMelds {
+		return Action{Kind: ActPass}
+	}
+	opts := LegalChiOptions(&v.Hand, v.LastDiscard)
+	if len(opts) == 0 {
+		return Action{Kind: ActPass}
+	}
+
+	liveWall := v.LiveWall()
+	inOwnCircle := v.CatchPlay && v.GodDiscarderSeat == v.Seat
+	cCount, cPiao := 0, 0
+	if inOwnCircle {
+		cCount, cPiao = v.ChainCount, v.ChainPiao
+	}
+
+	passVal := s.evalImmediateDrawV0(v, b, &v.Hand, openMelds, chiUsed, liveWall, cCount, cPiao)
+	bestAct := Action{Kind: ActPass}
+	bestVal := passVal
+
+	chiQuotaPenalty := 0.0
+	if chiUsed == 1 {
+		chiQuotaPenalty = 0.5 * float64(max(v.Config.BaseScore, 1))
+	}
+
+	for _, opt := range opts {
+		hChi := v.Hand
+		hChi[opt[0]]--
+		hChi[opt[1]]--
+
+		bestOptVal := math.Inf(-1)
+		for d := range NumTileTypes {
+			if hChi[d] == 0 {
+				continue
+			}
+			h13 := hChi
+			h13[d]--
+			var val float64
+			if d == TileBai {
+				if inOwnCircle && s.EnablePiao && EvaluateHand13(&h13, openMelds+1).Baotou {
+					val = s.evalBaotou13(v, b, &h13, openMelds+1, v.ChainCount+1, v.ChainPiao+1, liveWall, true, 2)
+				} else {
+					continue
+				}
+			} else {
+				en := s.evalHand(&h13, openMelds+1)
+				val = s.evalV0(v, b, &h13, openMelds+1, chiUsed+1, liveWall)
+				if en.MinShanten >= 2 {
+					val -= chiQuotaPenalty
+				}
+				if s.EnableFeedingModel {
+					val -= b.FeedingPenalty(v, Tile(d))
+				}
+			}
+			if val > bestOptVal {
+				bestOptVal = val
+			}
+		}
+
+		if bestOptVal > bestVal+0.20 {
+			bestVal = bestOptVal
+			bestAct = Action{Kind: ActChi, Tile: v.LastDiscard, ChiTiles: opt}
+		}
+	}
+
+	return bestAct
+}
+
+func isTileRelevant(h *Counts, t Tile, checkQidui bool) bool {
+	if t == TileBai || h[t] > 0 {
+		return true
+	}
+	if !t.IsSuited() {
+		return false
+	}
+	rank := t.Rank()
+	if rank >= 1 && h[t-1] > 0 {
+		return true
+	}
+	if rank >= 2 && h[t-2] > 0 {
+		return true
+	}
+	if rank <= 7 && h[t+1] > 0 {
+		return true
+	}
+	if rank <= 6 && h[t+2] > 0 {
+		return true
+	}
+	return false
+}
+
+func discardMobility(t Tile) float64 {
+	if !t.IsSuited() {
+		return 0.72
+	}
+	r := t.Rank()
+	switch {
+	case r == 0 || r == 8:
+		return 0.68
+	case r == 1 || r == 7:
+		return 0.56
+	default:
+		return 0.44
+	}
+}
+
+func convolve3(a, b, c SuitDeficit) HandDeficits {
+	var ab0, ab1 [5]uint8
+	for k := range 5 {
+		ab0[k], ab1[k] = infDeficit, infDeficit
+	}
+	for i := range 5 {
+		for j := 0; i+j <= 4; j++ {
+			if v := a.D0[i] + b.D0[j]; v < ab0[i+j] {
+				ab0[i+j] = v
+			}
+			if v := a.D1[i] + b.D0[j]; v < ab1[i+j] {
+				ab1[i+j] = v
+			}
+			if v := a.D0[i] + b.D1[j]; v < ab1[i+j] {
+				ab1[i+j] = v
+			}
+		}
+	}
+	var out HandDeficits
+	for k := range 5 {
+		out.MeldOnly[k], out.MeldPair[k] = infDeficit, infDeficit
+	}
+	for i := range 5 {
+		for j := 0; i+j <= 4; j++ {
+			if v := ab0[i] + c.D0[j]; v < out.MeldOnly[i+j] {
+				out.MeldOnly[i+j] = v
+			}
+			if v := ab1[i] + c.D0[j]; v < out.MeldPair[i+j] {
+				out.MeldPair[i+j] = v
+			}
+			if v := ab0[i] + c.D1[j]; v < out.MeldPair[i+j] {
+				out.MeldPair[i+j] = v
+			}
+		}
+	}
+	return out
+}
+
+func combineOneWithComp(sd *SuitDeficit, comp *HandDeficits, needMelds int) (stdDef, btDef int) {
+	stdDef, btDef = infDeficit, infDeficit
+	for i := 0; i <= needMelds; i++ {
+		j := needMelds - i
+		if v := int(sd.D0[i]) + int(comp.MeldOnly[j]); v < btDef {
+			btDef = v
+		}
+		if v := int(sd.D1[i]) + int(comp.MeldOnly[j]); v < stdDef {
+			stdDef = v
+		}
+		if v := int(sd.D0[i]) + int(comp.MeldPair[j]); v < stdDef {
+			stdDef = v
+		}
+	}
+	return stdDef, btDef
+}

@@ -11,9 +11,59 @@ import (
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/timing"
 )
 
+// RoomSummary aggregates official server ranking and per-table action metrics for one room.
+type RoomSummary struct {
+	RoomID          string
+	Status          string
+	HasOfficialRank bool
+	OfficialRank    int
+	OfficialScore   int
+	PlacePoints     float64
+	GodCount        int
+	GamesPlayed     int
+	TablesFinished  int
+	TablesFailed    int
+	ScoredTables    int
+	FirstPlaces     int
+	SumScore        int
+	SumRank         float64
+	Hu              int
+	Gang            int
+	Peng            int
+	Chi             int
+	Piao            int
+	Discard         int
+	Pass            int
+	Rejected        int
+	Fallbacks       int
+}
+
+func (s *RoomSummary) addTable(st TableStats) {
+	s.Hu += st.Hu
+	s.Gang += st.Gang
+	s.Peng += st.Peng
+	s.Chi += st.Chi
+	s.Piao += st.Piao
+	s.Discard += st.Discard
+	s.Pass += st.Pass
+	s.Rejected += st.Rejected
+	s.Fallbacks += st.Fallbacks
+	if st.HasScore {
+		s.ScoredTables++
+		s.SumScore += st.Score
+		s.SumRank += st.Rank
+		if st.Rank <= 1.0001 {
+			s.FirstPlaces++
+		}
+	}
+}
+
 func (r *Runner) Run(ctx context.Context, mode string) error {
+	if mode == "match-once" {
+		return r.RunMatches(ctx, 1)
+	}
 	ctx = timing.WithPollMode(ctx, r.pollMode)
-	if mode != "check" && mode != "test-room" && mode != "match-once" {
+	if mode != "check" && mode != "test-room" {
 		return errors.New("unknown command")
 	}
 	me, err := retryRead(ctx, "me", r.client.Me)
@@ -29,55 +79,207 @@ func (r *Runner) Run(ctx context.Context, mode string) error {
 		r.log.Info("identity verified", "scope", scope, "active_games", len(me.ActiveGames))
 		return nil
 	}
-	private := mode == "test-room"
-	if private != scoped {
-		if private {
-			return errors.New("test-room requires a private seat token, not a global token")
-		}
-		return errors.New("match-once requires a global token, not a scoped seat token")
+	if !scoped {
+		return errors.New("test-room requires a private seat token, not a global token")
 	}
 	id := me.TournamentID
-	var rules platform.Config
-	if private {
-		d, err := r.tournament(ctx, id)
+	d, err := r.tournament(ctx, id)
+	if err != nil {
+		return err
+	}
+	switch d.Kind {
+	case "test":
+	case "":
+		// Formal events also issue scoped tokens. Only test/auto rooms expose this
+		// read-only listing, and auto rooms never issue scoped seat tokens.
+		_, err := retryRead(ctx, "test.games", func(ctx context.Context) (struct{}, error) { return struct{}{}, r.client.CheckTestRoom(ctx, id) })
 		if err != nil {
-			return err
+			return fmt.Errorf("cannot verify private room; did not ready: %w", err)
 		}
-		switch d.Kind {
-		case "test":
-		case "":
-			// Formal events also issue scoped tokens. Only test/auto rooms expose this
-			// read-only listing, and auto rooms never issue scoped seat tokens.
-			_, err := retryRead(ctx, "test.games", func(ctx context.Context) (struct{}, error) { return struct{}{}, r.client.CheckTestRoom(ctx, id) })
-			if err != nil {
-				return fmt.Errorf("cannot verify private room; did not ready: %w", err)
+	default:
+		return errors.New("bound tournament is not a private test room")
+	}
+	if roomEnded(d.Status) {
+		r.log.Info("room already ended; not reopening", "status", d.Status)
+		return nil
+	}
+	cfg, err := retryRead(ctx, "rules", r.client.Rules)
+	if err != nil {
+		return fmt.Errorf("read private rules: %w", err)
+	}
+	r.log.Info("private rules", "tables", cfg.M, "rounds", cfg.Rounds, "base", cfg.BaseScore, "you_cai_bi_kao", cfg.YouCaiBiKao, "peng_s", cfg.PengTimeoutSec, "chi_s", cfg.ChiTimeoutSec, "discard_s", cfg.DiscardTimeoutSec, "strategy", r.strategy)
+	if err = r.warm(ctx, 2*min(max(cfg.M, 1), 16)+1); err != nil {
+		return err
+	}
+	r.log.Info("following one room", "room", id, "mode", mode, "strategy", r.strategy)
+	_, err = r.followRoom(ctx, id, true, cfg, me.UserID)
+	return err
+}
+
+// RunMatches joins and completes `rooms` sequential public auto-match rooms using a global token.
+func (r *Runner) RunMatches(ctx context.Context, rooms int) error {
+	if rooms < 1 {
+		return errors.New("rooms must be >= 1")
+	}
+	ctx = timing.WithPollMode(ctx, r.pollMode)
+	me, err := retryRead(ctx, "me", r.client.Me)
+	if err != nil {
+		return fmt.Errorf("check identity: %w", err)
+	}
+	if me.TournamentID != "" {
+		return errors.New("match-once requires a global token, not a scoped seat token")
+	}
+	if err = r.warm(ctx, 22); err != nil {
+		return err
+	}
+
+	var (
+		completedRooms      int
+		rankedRooms         int
+		rankCounts          [4]int
+		sumOfficialRank     int
+		sumOfficialScore    int
+		sumTablesFinished   int
+		sumTablesFailed     int
+		sumScoredTables     int
+		sumTableRank        float64
+		sumTableScore       int
+		sumTableFirsts      int
+		sumHu, sumGang      int
+		sumPeng, sumChi     int
+		sumPiao, sumDiscard int
+		sumPass, sumRej     int
+		sumFallbacks        int
+		consecutiveFailures int
+	)
+
+	for roomNo := 1; roomNo <= rooms; roomNo++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		id, err := r.match(ctx)
+		if err != nil {
+			if rooms == 1 || fatalRoomError(err) || ctx.Err() != nil {
+				return err
 			}
-		default:
-			return errors.New("bound tournament is not a private test room")
+			consecutiveFailures++
+			r.log.Error("match room failed", "room_no", roomNo, "rooms", rooms, "consecutive_failures", consecutiveFailures, "err", err)
+			if consecutiveFailures >= 3 {
+				return fmt.Errorf("aborting after %d consecutive match failures: %w", consecutiveFailures, err)
+			}
+			if werr := wait(ctx, r.roomPause); werr != nil {
+				return werr
+			}
+			continue
 		}
-		if roomEnded(d.Status) {
-			r.log.Info("room already ended; not reopening", "status", d.Status)
-			return nil
+		r.log.Info("following room", "room_no", roomNo, "rooms", rooms, "room", id, "strategy", r.strategy)
+		summary, followErr := r.followRoom(ctx, id, false, platform.Config{}, me.UserID)
+
+		if summary.Status == "finished" || summary.TablesFinished > 0 || summary.HasOfficialRank {
+			completedRooms++
+			consecutiveFailures = 0
+		} else if followErr != nil {
+			consecutiveFailures++
 		}
-		cfg, err := retryRead(ctx, "rules", r.client.Rules)
-		if err != nil {
-			return fmt.Errorf("read private rules: %w", err)
+
+		sumTablesFinished += summary.TablesFinished
+		sumTablesFailed += summary.TablesFailed
+		sumScoredTables += summary.ScoredTables
+		sumTableRank += summary.SumRank
+		sumTableScore += summary.SumScore
+		sumTableFirsts += summary.FirstPlaces
+		sumHu += summary.Hu
+		sumGang += summary.Gang
+		sumPeng += summary.Peng
+		sumChi += summary.Chi
+		sumPiao += summary.Piao
+		sumDiscard += summary.Discard
+		sumPass += summary.Pass
+		sumRej += summary.Rejected
+		sumFallbacks += summary.Fallbacks
+
+		if summary.HasOfficialRank {
+			rankedRooms++
+			sumOfficialRank += summary.OfficialRank
+			sumOfficialScore += summary.OfficialScore
+			if summary.OfficialRank >= 1 && summary.OfficialRank <= 4 {
+				rankCounts[summary.OfficialRank-1]++
+			}
 		}
-		rules = cfg
-		r.log.Info("private rules", "tables", cfg.M, "rounds", cfg.Rounds, "peng_s", cfg.PengTimeoutSec, "chi_s", cfg.ChiTimeoutSec, "discard_s", cfg.DiscardTimeoutSec)
-		if err = r.warm(ctx, 2*min(max(cfg.M, 1), 16)+1); err != nil {
-			return err
+
+		avgOfficialRank := 0.0
+		if rankedRooms > 0 {
+			avgOfficialRank = float64(sumOfficialRank) / float64(rankedRooms)
 		}
-	} else {
-		if err = r.warm(ctx, 22); err != nil {
-			return err
+		avgTableRank := 0.0
+		if sumScoredTables > 0 {
+			avgTableRank = sumTableRank / float64(sumScoredTables)
 		}
-		if id, err = r.match(ctx); err != nil {
-			return err
+		r.log.Info("batch progress",
+			"room_no", roomNo, "rooms", rooms, "room", id, "status", summary.Status,
+			"official_rank", summary.OfficialRank, "official_score", summary.OfficialScore,
+			"tables_ok", summary.TablesFinished, "tables_err", summary.TablesFailed,
+			"cum_rooms", completedRooms, "cum_ranked", rankedRooms,
+			"cum_avg_rank", fmt.Sprintf("%.2f", avgOfficialRank),
+			"cum_ranks_1_4", fmt.Sprintf("%d/%d/%d/%d", rankCounts[0], rankCounts[1], rankCounts[2], rankCounts[3]),
+			"cum_score", sumOfficialScore,
+			"cum_table_avg_rank", fmt.Sprintf("%.2f", avgTableRank),
+			"cum_hu", sumHu, "cum_gang", sumGang, "cum_peng", sumPeng, "cum_chi", sumChi, "cum_piao", sumPiao,
+			"cum_rej409", sumRej, "cum_fallbacks", sumFallbacks,
+		)
+
+		if followErr != nil {
+			if rooms == 1 || fatalRoomError(followErr) || ctx.Err() != nil {
+				return followErr
+			}
+			r.log.Warn("room completed with errors; continuing batch", "room_no", roomNo, "room", id, "err", followErr)
+			if consecutiveFailures >= 3 {
+				return fmt.Errorf("aborting after %d consecutive failed rooms: %w", consecutiveFailures, followErr)
+			}
+		}
+
+		if roomNo < rooms {
+			pause := r.roomPause
+			if pause > 0 {
+				r.log.Info("pausing before next match room", "next_room", roomNo+1, "pause_s", pause.Seconds())
+				if err := wait(ctx, pause); err != nil {
+					return err
+				}
+			}
 		}
 	}
-	r.log.Info("following one room", "room", id, "mode", mode)
-	return r.followWithRules(ctx, id, private, rules)
+
+	if rooms > 1 {
+		avgOfficialRank := 0.0
+		if rankedRooms > 0 {
+			avgOfficialRank = float64(sumOfficialRank) / float64(rankedRooms)
+		}
+		avgTableRank := 0.0
+		if sumScoredTables > 0 {
+			avgTableRank = sumTableRank / float64(sumScoredTables)
+		}
+		r.log.Info("match batch completed",
+			"strategy", r.strategy,
+			"target_rooms", rooms, "completed_rooms", completedRooms, "ranked_rooms", rankedRooms,
+			"avg_official_rank", fmt.Sprintf("%.3f", avgOfficialRank),
+			"ranks_1_4", fmt.Sprintf("%d/%d/%d/%d", rankCounts[0], rankCounts[1], rankCounts[2], rankCounts[3]),
+			"total_official_score", sumOfficialScore,
+			"tables_finished", sumTablesFinished, "tables_failed", sumTablesFailed,
+			"scored_tables", sumScoredTables, "table_firsts", sumTableFirsts,
+			"avg_table_rank", fmt.Sprintf("%.3f", avgTableRank), "sum_table_score", sumTableScore,
+			"hu", sumHu, "gang", sumGang, "peng", sumPeng, "chi", sumChi, "piao", sumPiao,
+			"discard", sumDiscard, "pass", sumPass, "rej409", sumRej, "fallbacks", sumFallbacks,
+		)
+	}
+	return nil
+}
+
+func fatalRoomError(err error) bool {
+	e := apiError(err)
+	if e == nil {
+		return false
+	}
+	return e.Status == 401 || e.Status == 403 || e.Code == "GLOBAL_TOKEN_REQUIRED" || e.Code == "MATCH_CONFIG_UNSUPPORTED"
 }
 
 func (r *Runner) warm(ctx context.Context, n int) error {
@@ -111,8 +313,13 @@ func (r *Runner) tournament(ctx context.Context, id string) (platform.Tournament
 }
 
 func (r *Runner) match(ctx context.Context) (string, error) {
+	baseDelay := r.matchDelay
+	if baseDelay <= 0 {
+		baseDelay = 6 * time.Second
+	}
+	maxDelay := max(30*time.Second, baseDelay)
 	n := 0
-	for delay := 6 * time.Second; ; delay = min(2*delay, 30*time.Second) {
+	for delay := baseDelay; ; delay = min(2*delay, maxDelay) {
 		n++
 		attempt := timing.WithAttempt(ctx, n)
 		id, err := r.client.Match(attempt)
@@ -120,9 +327,15 @@ func (r *Runner) match(ctx context.Context) (string, error) {
 			return id, nil
 		}
 		e := apiError(err)
-		if e == nil || !(e.Status == 429 || e.Code == "MATCH_BUSY" || e.Code == "MATCH_UNAVAILABLE" || e.Code == "AUTH_UNAVAILABLE" || e.Code == "TRANSPORT_UNAVAILABLE") {
+		retryable := errors.Is(err, platform.ErrTransport) || (e != nil && (e.Status == 429 ||
+			e.Status == 502 || e.Status == 503 || e.Status == 504 ||
+			e.Code == "MATCH_BUSY" || e.Code == "MATCH_LIMIT_REACHED" ||
+			e.Code == "MATCH_UNAVAILABLE" || e.Code == "AUTH_UNAVAILABLE" ||
+			e.Code == "TRANSPORT_UNAVAILABLE"))
+		if !retryable {
 			return "", fmt.Errorf("match not confirmed; not starting another room: %w", err)
 		}
+		r.log.Warn("match request retrying", "attempt", n, "err", err)
 		if err = timedBackoff(attempt, "match", delayFor(err, delay)); err != nil {
 			return "", err
 		}
@@ -131,15 +344,53 @@ func (r *Runner) match(ctx context.Context) (string, error) {
 
 func roomEnded(s string) bool { return s == "finished" || s == "closed" || s == "void" }
 
+func mergeConfig(roomCfg, fallback platform.Config) platform.Config {
+	out := roomCfg
+	if out.Kind == "" {
+		out.Kind = fallback.Kind
+	}
+	if out.M <= 0 {
+		out.M = fallback.M
+	}
+	if out.Rounds <= 0 {
+		out.Rounds = fallback.Rounds
+	}
+	if out.BaseScore <= 0 {
+		out.BaseScore = fallback.BaseScore
+	}
+	if out.PengTimeoutSec <= 0 {
+		out.PengTimeoutSec = fallback.PengTimeoutSec
+	}
+	if out.ChiTimeoutSec <= 0 {
+		out.ChiTimeoutSec = fallback.ChiTimeoutSec
+	}
+	if out.DiscardTimeoutSec <= 0 {
+		out.DiscardTimeoutSec = fallback.DiscardTimeoutSec
+	}
+	if !out.YouCaiBiKao {
+		out.YouCaiBiKao = fallback.YouCaiBiKao
+	}
+	return out
+}
+
 type gameResult struct {
-	id  string
-	err error
+	id    string
+	stats TableStats
+	err   error
 }
 
 func (r *Runner) follow(ctx context.Context, id string, private bool) (result error) {
-	return r.followWithRules(ctx, id, private, platform.Config{})
+	_, err := r.followRoom(ctx, id, private, platform.Config{}, "")
+	return err
 }
+
 func (r *Runner) followWithRules(ctx context.Context, id string, private bool, rules platform.Config) (result error) {
+	_, err := r.followRoom(ctx, id, private, rules, "")
+	return err
+}
+
+func (r *Runner) followRoom(ctx context.Context, id string, private bool, rules platform.Config, myUserID string) (summary RoomSummary, result error) {
+	summary.RoomID = id
 	ctx, cancel := context.WithCancelCause(ctx)
 	var workers sync.WaitGroup
 	defer func() {
@@ -153,45 +404,99 @@ func (r *Runner) followWithRules(ctx context.Context, id string, private bool, r
 	done := make(chan gameResult, 32)
 	discovery := newRoomDiscovery()
 	active := 0
+	sawRunning := false
+	var lastRanking []platform.RankingEntry
 	var failures []error
 	record := func(g gameResult) {
 		active--
+		summary.addTable(g.stats)
 		if g.err != nil {
+			summary.TablesFailed++
 			failures = append(failures, fmt.Errorf("game %s: %w", g.id, g.err))
 			r.log.Error("game stopped", "game", g.id, "err", g.err)
 		} else {
+			summary.TablesFinished++
 			discovery.members[g.id] = ended
-			r.log.Info("game finished", "game", g.id)
+			r.log.Info("game finished", "game", g.id, "rounds", g.stats.Rounds, "score", g.stats.Score, "rank", g.stats.Rank, "hu", g.stats.Hu, "gang", g.stats.Gang, "peng", g.stats.Peng, "chi", g.stats.Chi, "piao", g.stats.Piao, "rej409", g.stats.Rejected)
 		}
 	}
+	applyRanking := func(entries []platform.RankingEntry) {
+		if myUserID == "" {
+			return
+		}
+		for _, entry := range entries {
+			if entry.UserID == myUserID {
+				summary.HasOfficialRank = true
+				summary.OfficialRank = entry.Rank
+				summary.OfficialScore = entry.TotalScore
+				summary.PlacePoints = entry.PlacePoints
+				summary.GodCount = entry.GodCount
+				summary.GamesPlayed = entry.GamesPlayed
+				return
+			}
+		}
+	}
+	logSummary := func() {
+		avgRank := 0.0
+		if summary.ScoredTables > 0 {
+			avgRank = summary.SumRank / float64(summary.ScoredTables)
+		}
+		r.log.Info("room summary",
+			"room", id, "status", summary.Status, "strategy", r.strategy,
+			"official_rank", summary.OfficialRank, "official_score", summary.OfficialScore,
+			"place_points", summary.PlacePoints, "god_count", summary.GodCount, "games_played", summary.GamesPlayed,
+			"tables_finished", summary.TablesFinished, "tables_failed", summary.TablesFailed,
+			"scored_tables", summary.ScoredTables, "table_firsts", summary.FirstPlaces,
+			"avg_table_rank", fmt.Sprintf("%.2f", avgRank), "sum_table_score", summary.SumScore,
+			"hu", summary.Hu, "gang", summary.Gang, "peng", summary.Peng, "chi", summary.Chi, "piao", summary.Piao,
+			"discard", summary.Discard, "pass", summary.Pass, "rej409", summary.Rejected, "fallbacks", summary.Fallbacks,
+		)
+	}
+
 	ready := false
 	admission := time.Now()
 	readyAttempts := 0
 	for {
 		d, err := r.tournament(ctx, id)
 		if err != nil {
-			return errors.Join(append(failures, err)...)
+			if e := apiError(err); e != nil && e.Code == "TOURNAMENT_NOT_FOUND" && sawRunning && active == 0 {
+				summary.Status = "closed"
+				applyRanking(lastRanking)
+				logSummary()
+				return summary, errors.Join(failures...)
+			}
+			return summary, errors.Join(append(failures, err)...)
+		}
+		if len(d.Ranking) > 0 {
+			lastRanking = d.Ranking
 		}
 		m := knownTableCount(d.Config.M, rules.M)
 		switch {
 		case roomEnded(d.Status):
+			summary.Status = d.Status
 			r.log.Info("room ended; not requeueing", "room", id, "status", d.Status)
 			if d.Status == "finished" && active > 0 {
 				// Let outstanding action receipts and final snapshots arrive before closing streams.
-				t := time.NewTimer(3 * time.Second)
+				t := time.NewTimer(5 * time.Second)
 				defer t.Stop()
 				for active > 0 {
 					select {
 					case g := <-done:
 						record(g)
 					case <-ctx.Done():
-						return ctx.Err()
+						applyRanking(lastRanking)
+						logSummary()
+						return summary, ctx.Err()
 					case <-t.C:
-						return errors.Join(failures...)
+						applyRanking(lastRanking)
+						logSummary()
+						return summary, errors.Join(failures...)
 					}
 				}
 			}
-			return errors.Join(failures...)
+			applyRanking(lastRanking)
+			logSummary()
+			return summary, errors.Join(failures...)
 		case d.Status == "registering" && private && !ready:
 			readyAttempts++
 			attempt := timing.WithAttempt(ctx, readyAttempts)
@@ -203,13 +508,14 @@ func (r *Runner) followWithRules(ctx context.Context, id string, private bool, r
 				ready = true
 			} else if temporary(err) {
 				if err = timedBackoff(attempt, "ready", delayFor(err, time.Second)); err != nil {
-					return err
+					return summary, err
 				}
 				continue
 			} else {
-				return fmt.Errorf("ready: %w", err)
+				return summary, fmt.Errorf("ready: %w", err)
 			}
 		case d.Status == "running":
+			sawRunning = true
 			if !admission.IsZero() {
 				if timing.Enabled(ctx) {
 					timing.Emit(ctx, timing.Event{Kind: "lifecycle", Op: "room.admission", Outcome: "running", US: map[string]int64{"wall": time.Since(admission).Microseconds()}})
@@ -218,40 +524,37 @@ func (r *Runner) followWithRules(ctx context.Context, id string, private bool, r
 			}
 			games, err := discovery.resolve(ctx, r, id, d.MyGames, m, time.Now())
 			if err != nil {
-				return err
+				return summary, err
+			}
+			tableCfg := mergeConfig(d.Config, rules)
+			var peng time.Duration
+			if tableCfg.PengTimeoutSec > 0 && int64(tableCfg.PengTimeoutSec) <= int64((1<<63-1)/time.Second) {
+				peng = time.Duration(tableCfg.PengTimeoutSec) * time.Second
 			}
 			for _, game := range games {
 				active++
 				workers.Add(1)
-				sec := d.Config.PengTimeoutSec
-				if sec <= 0 {
-					sec = rules.PengTimeoutSec
-				}
-				var peng time.Duration
-				if sec > 0 && int64(sec) <= int64((1<<63-1)/time.Second) {
-					peng = time.Duration(sec) * time.Second
-				}
-				go func(id string, peng time.Duration) {
+				go func(id string, peng time.Duration, cfg platform.Config) {
 					defer workers.Done()
-					err := r.playConfigured(ctx, id, peng)
+					stats, err := r.playWithConfig(ctx, id, peng, cfg)
 					if e := apiError(err); e != nil && (e.Status == 401 || e.Status == 403) {
 						cancel(err)
 					}
 					select {
-					case done <- gameResult{id, err}:
+					case done <- gameResult{id: id, stats: stats, err: err}:
 					case <-ctx.Done():
 					}
-				}(game, peng)
+				}(game, peng, tableCfg)
 			}
 		case d.Status != "registering":
-			return fmt.Errorf("unexpected room status %q", d.Status)
+			return summary, fmt.Errorf("unexpected room status %q", d.Status)
 		}
 		poll := discovery.interval(r, d.Status, active, m)
 		timer := time.NewTimer(poll)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return ctx.Err()
+			return summary, ctx.Err()
 		case g := <-done:
 			timer.Stop()
 			record(g)
