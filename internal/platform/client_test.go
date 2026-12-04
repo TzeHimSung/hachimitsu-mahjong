@@ -352,11 +352,13 @@ func TestWarmupKeepsConcurrentConnectionsAvailable(t *testing.T) {
 
 func TestHTTP2SharesVerifiedTLSConnection(t *testing.T) {
 	var peers sync.Map
+	var calls atomic.Int32
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.ProtoMajor != 2 {
 			t.Errorf("negotiated %s, not HTTP/2", r.Proto)
 		}
 		peers.Store(r.RemoteAddr, true)
+		calls.Add(1)
 		fmt.Fprint(w, `{"user_id":"local"}`)
 	}))
 	server.EnableHTTP2 = true
@@ -375,7 +377,7 @@ func TestHTTP2SharesVerifiedTLSConnection(t *testing.T) {
 	}
 	var sockets int
 	peers.Range(func(_, _ any) bool { sockets++; return true })
-	if sockets != 1 {
-		t.Fatalf("HTTP/2 used %d physical connections", sockets)
+	if sockets != 1 || calls.Load() != 1 {
+		t.Fatalf("HTTP/2 used %d physical connections and %d requests; initial identity already warmed it", sockets, calls.Load())
 	}
 }

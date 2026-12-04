@@ -39,6 +39,13 @@ type window struct {
 	seq          int64
 	seat         int
 	auto, unsafe bool
+	draw         *serverDraw
+}
+type serverDraw struct {
+	round             *roundIndex
+	seq               int64
+	seat              int
+	previous, discard *window
 }
 type serverPass struct {
 	round *roundIndex
@@ -57,11 +64,13 @@ type roundIndex struct {
 	at                                         map[int64]mark
 	windows                                    []*window
 	current                                    *window
+	draw                                       *serverDraw
 }
 type replayIndex struct {
 	game                                                                           string
 	rounds                                                                         map[int]*roundIndex
 	passes                                                                         []*serverPass
+	drawEvents                                                                     []*serverDraw
 	auto, responseTimers, drawn, draws, won, claims, gaps, unknown, unanchoredAuto int
 }
 
@@ -165,6 +174,10 @@ func (rp *replayIndex) add(r *roundIndex, ev wireEvent) {
 	switch ev.Type {
 	case "tile_discarded":
 		w := &window{round: r, seq: seq, seat: seat}
+		if d := r.draw; d != nil && validSeat(seat) && d.seat == seat && d.discard == nil {
+			w.draw, d.discard = d, w
+		}
+		r.draw = nil
 		r.windows = append(r.windows, w)
 		r.current = w
 	case "pass":
@@ -172,15 +185,11 @@ func (rp *replayIndex) add(r *roundIndex, ev wireEvent) {
 	case "timeout":
 		switch ev.Data.Kind {
 		case "discard":
-			rp.auto++
-			if len(r.windows) > 0 {
-				w := r.windows[len(r.windows)-1]
-				if (seat == -1 || w.seat == seat) && !w.auto {
-					w.auto = true
-				} else {
-					w.unsafe = true
-					rp.unanchoredAuto++
-				}
+			// The only unambiguous evidence is an adjacent discard by this seat.
+			// A late timer after another draw or win is not proof against the last discard.
+			if w := r.current; w != nil && validSeat(seat) && w.seat == seat && seq > w.seq && seq-w.seq == 1 && !r.invalid {
+				w.auto = true
+				rp.auto++
 			} else {
 				rp.unanchoredAuto++
 			}
@@ -196,13 +205,17 @@ func (rp *replayIndex) add(r *roundIndex, ev wireEvent) {
 		}
 	case "tile_drawn":
 		rp.draws++
+		r.draw = &serverDraw{round: r, seq: seq, seat: seat, previous: r.current}
+		rp.drawEvents = append(rp.drawEvents, r.draw)
 		r.current = nil
 		r.turn++
 	case "chi", "peng", "gang", "hu":
 		rp.claims++
+		r.draw = nil
 		r.current = nil
 		r.turn++
 	case "round_ended":
+		r.draw = nil
 		if ev.Data.Draw != nil {
 			if *ev.Data.Draw {
 				rp.drawn++
@@ -213,11 +226,13 @@ func (rp *replayIndex) add(r *roundIndex, ev wireEvent) {
 		r.current = nil
 		r.turn++
 	case "game_started", "round_started", "game_ended":
+		r.draw = nil
 		r.current = nil
 		r.turn++
 	default:
 		// Do not carry a response window through an event whose semantics are unknown.
 		rp.unknown++
+		r.draw = nil
 		r.segment++
 		r.current = nil
 		r.turn++

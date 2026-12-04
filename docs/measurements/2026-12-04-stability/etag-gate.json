@@ -1,0 +1,120 @@
+{
+  "status": "fail",
+  "eligible_for_private_etag": false,
+  "local_profiles": [
+    {
+      "tables": 1,
+      "status": "fail",
+      "assigned_windows": 61,
+      "keys_match": true,
+      "outcomes_match": true,
+      "complete_runs": true,
+      "bodies_reduced": true,
+      "rate_within_limit": true,
+      "saw_304": true,
+      "off_body_bytes": 81864,
+      "etag_body_bytes": 16583,
+      "off_max_admissions_1s": 5,
+      "etag_max_admissions_1s": 5,
+      "windows": [
+        {
+          "phase": "dealer_opening",
+          "statistic": "max",
+          "off_n": 1,
+          "etag_n": 1,
+          "off_ms": 164.625,
+          "etag_ms": 182.291,
+          "allowance_ms": 16.4625,
+          "pass": false
+        },
+        {
+          "phase": "draw",
+          "statistic": "p95",
+          "off_n": 20,
+          "etag_n": 20,
+          "off_ms": 95.322,
+          "etag_ms": 73.106,
+          "allowance_ms": 10,
+          "pass": true
+        },
+        {
+          "phase": "response_peng",
+          "statistic": "p95",
+          "off_n": 20,
+          "etag_n": 20,
+          "off_ms": 103.745,
+          "etag_ms": 71.14,
+          "allowance_ms": 10.3745,
+          "pass": true
+        },
+        {
+          "phase": "response_chi",
+          "statistic": "p95",
+          "off_n": 20,
+          "etag_n": 20,
+          "off_ms": 111.163,
+          "etag_ms": 76.258,
+          "allowance_ms": 11.1163,
+          "pass": true
+        }
+      ]
+    },
+    {
+      "tables": 10,
+      "status": "fail",
+      "assigned_windows": 610,
+      "keys_match": true,
+      "outcomes_match": true,
+      "complete_runs": true,
+      "bodies_reduced": true,
+      "rate_within_limit": true,
+      "saw_304": true,
+      "off_body_bytes": 302569,
+      "etag_body_bytes": 165880,
+      "off_max_admissions_1s": 15,
+      "etag_max_admissions_1s": 15,
+      "windows": [
+        {
+          "phase": "dealer_opening",
+          "statistic": "max",
+          "off_n": 10,
+          "etag_n": 10,
+          "off_ms": 768.511,
+          "etag_ms": 845.528,
+          "allowance_ms": 76.8511,
+          "pass": false
+        },
+        {
+          "phase": "draw",
+          "statistic": "p95",
+          "off_n": 200,
+          "etag_n": 200,
+          "off_ms": 696.382,
+          "etag_ms": 699.641,
+          "allowance_ms": 69.6382,
+          "pass": true
+        },
+        {
+          "phase": "response_peng",
+          "statistic": "p95",
+          "off_n": 200,
+          "etag_n": 200,
+          "off_ms": 702.893,
+          "etag_ms": 699.947,
+          "allowance_ms": 70.2893,
+          "pass": true
+        },
+        {
+          "phase": "response_chi",
+          "statistic": "p95",
+          "off_n": 200,
+          "etag_n": 200,
+          "off_ms": 705.028,
+          "etag_ms": 703.412,
+          "allowance_ms": 70.5028,
+          "pass": true
+        }
+      ]
+    }
+  ]
+}

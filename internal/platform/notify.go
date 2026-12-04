@@ -44,7 +44,7 @@ func (c *Client) Notify(parent context.Context, id string, receive func(Notice))
 		return err
 	}
 	ctx, span := c.beginWire(ctx, http.MethodGet, "notify.open")
-	res, err := c.request(ctx, http.MethodGet, "/api/games/"+url.PathEscape(id)+"/notify", nil, "text/event-stream", span)
+	res, err := c.request(ctx, http.MethodGet, "/api/games/"+url.PathEscape(id)+"/notify", nil, "text/event-stream", span, nil)
 	if err != nil {
 		err = ioErr(err)
 		span.finish(err)
@@ -53,8 +53,8 @@ func (c *Client) Notify(parent context.Context, id string, receive func(Notice))
 	defer res.Body.Close()
 	media, _, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	if err != nil || media != "text/event-stream" {
-		span.finish(errProtocol)
-		return errProtocol
+		span.finish(ErrProtocol)
+		return ErrProtocol
 	}
 	span.finish(nil)
 	heartbeats := 0
@@ -75,7 +75,7 @@ func (c *Client) Notify(parent context.Context, id string, receive func(Notice))
 	r := bufio.NewReaderSize(body, maxNotice)
 	var data []byte
 	firstFrame := true
-	dispatch := func(delimited bool) (bool, error) {
+	dispatch := func() (bool, error) {
 		if len(bytes.TrimSpace(data)) == 0 {
 			data = data[:0]
 			return false, nil
@@ -86,7 +86,7 @@ func (c *Client) Notify(parent context.Context, id string, receive func(Notice))
 		}
 		received := span.now()
 		valid := json.Unmarshal(data, &n) == nil && n.Seq != nil && *n.Seq >= 0
-		if span != nil && firstFrame && delimited {
+		if span != nil && firstFrame {
 			firstFrame = false
 			if valid {
 				span.stream("notify.first_frame", "ok", "first_frame", received, *n.Seq, 0)
@@ -95,7 +95,7 @@ func (c *Client) Notify(parent context.Context, id string, receive func(Notice))
 			}
 		}
 		if !valid {
-			return false, errProtocol
+			return false, ErrProtocol
 		}
 		data = data[:0]
 		receive(Notice{Seq: *n.Seq, Closed: n.Closed, ReceivedAt: received})
@@ -108,7 +108,7 @@ func (c *Client) Notify(parent context.Context, id string, receive func(Notice))
 			return ioErr(nil)
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
-			return errProtocol
+			return ErrProtocol
 		}
 		if len(line) != 0 {
 			timer.Reset(c.streamIdle) // A comment is a heartbeat, not a watermark.
@@ -119,7 +119,7 @@ func (c *Client) Notify(parent context.Context, id string, receive func(Notice))
 			}
 			switch {
 			case len(line) == 0:
-				if closed, e := dispatch(true); closed || e != nil {
+				if closed, e := dispatch(); closed || e != nil {
 					return e
 				}
 			case line[0] == ':':
@@ -127,7 +127,7 @@ func (c *Client) Notify(parent context.Context, id string, receive func(Notice))
 			case bytes.HasPrefix(line, []byte("data:")):
 				value := bytes.TrimPrefix(line[len("data:"):], []byte(" "))
 				if len(data)+len(value)+1 > maxNotice {
-					return errProtocol
+					return ErrProtocol
 				}
 				data = append(data, value...)
 				data = append(data, '\n')
@@ -136,9 +136,6 @@ func (c *Client) Notify(parent context.Context, id string, receive func(Notice))
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
 				return ioErr(readError(ctx, err, span))
-			}
-			if closed, e := dispatch(false); closed || e != nil {
-				return e
 			}
 			return errNotifyEOF
 		}

@@ -1,5 +1,7 @@
 # Hachimitsu 杭州麻将 Bot Code Review 报告
 
+> 本文保留原审查意见，不是最终实施清单。复核后的修复取舍、ETag 验收和各窗口实测余量见[稳定性验收](docs/measurements/2026-12-04-stability/README.md)。特别地，P2-4 所提同序号放行补丁会重放不确定动作，未采用；P3-9a 的正式赛事与牌技扩展不属于此次修复。
+
 - **审查日期**：2026-12-04
 - **代码基线**：`1edc965` (`Merge pull request #1 from TzeHimSung/codex/go-tsumogiri-bot`)
 - **对照规范**：AI杭州麻将官方规则（`https://www.aihangma.com/rules`）、接入指南（`https://www.aihangma.com/portal/guide`）与赛事流程（`https://www.aihangma.com/portal/flow`）

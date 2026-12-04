@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -19,12 +20,24 @@ type Runner struct {
 	nextRead           time.Time // only the holder of gate touches this
 	cooldown           atomic.Int64
 	pollMode           string
+	cacheState         bool
 }
 
 const DefaultPollMode = "adaptive"
+const DefaultStateCache = "off"
+
+var readEpoch = time.Now()
+
+func (r *Runner) SetStateCache(mode string) error {
+	if mode != "off" && mode != "etag" {
+		return errors.New("state-cache must be off or etag")
+	}
+	r.cacheState = mode == "etag"
+	return nil
+}
 
 func NewRunner(c *platform.Client, log *slog.Logger) *Runner {
-	return &Runner{client: c, log: log, fallback: 220 * time.Millisecond, roomPoll: 450 * time.Millisecond, gate: make(chan struct{}, 1), pollMode: DefaultPollMode}
+	return &Runner{client: c, log: log, fallback: 220 * time.Millisecond, roomPoll: 450 * time.Millisecond, gate: make(chan struct{}, 1), pollMode: DefaultPollMode, cacheState: DefaultStateCache == "etag"}
 }
 
 // SetPollMode configures a runner before Run starts; it never changes a live table.
@@ -64,14 +77,15 @@ func (r *Runner) waitForRead(ctx context.Context) (g gateWait, err error) {
 	defer func() { <-r.gate }()
 	for {
 		now := time.Now()
-		cool := time.Unix(0, r.cooldown.Load())
-		d := max(r.nextRead.Sub(now), cool.Sub(now))
+		cool := time.Duration(r.cooldown.Load()) - now.Sub(readEpoch)
+		pace := r.nextRead.Sub(now)
+		d := max(pace, cool)
 		if d <= 0 {
 			break
 		}
 		err := wait(ctx, d)
 		elapsed := time.Since(now)
-		if cool.After(r.nextRead) {
+		if cool > pace {
 			g.cooldown += elapsed
 		} else {
 			g.pace += elapsed
@@ -80,8 +94,11 @@ func (r *Runner) waitForRead(ctx context.Context) (g gateWait, err error) {
 			return g, err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return g, err
+	}
 	r.nextRead = time.Now().Add(67 * time.Millisecond)
-	return g, ctx.Err()
+	return g, nil
 }
 
 func apiError(err error) *platform.APIError {
@@ -106,7 +123,11 @@ func delayFor(err error, base time.Duration) time.Duration {
 }
 
 func (r *Runner) coolReads(d time.Duration) {
-	until := time.Now().Add(d).UnixNano()
+	if d <= 0 {
+		return
+	}
+	now := time.Since(readEpoch)
+	until := int64(now + min(d, time.Duration(math.MaxInt64)-now))
 	for {
 		old := r.cooldown.Load()
 		if old >= until || r.cooldown.CompareAndSwap(old, until) {
@@ -130,13 +151,54 @@ func retryRead[T any](ctx context.Context, op string, read func(context.Context)
 	}
 }
 
-func (r *Runner) state(ctx context.Context, id string, seq int64) (platform.State, time.Time, error) {
+// This cache is owned by a single play loop and can never cross an identity or
+// game. Clearing the tag retains the validation watermark, not the old board.
+type snapshotCache struct {
+	tag         string
+	st          platform.State
+	round, seat int
+	high        int64
+}
+
+func (c *snapshotCache) clear() {
+	if c != nil {
+		c.tag = ""
+		c.st = platform.State{}
+	}
+}
+
+func (c *snapshotCache) remember(st platform.State, tag string) {
+	c.clear()
+	s := st.Snapshot
+	if s == nil || st.Pending || st.Gap || terminal(st) || st.Seq < 0 || s.RoundNo < 1 || s.Seat < 0 || s.Seat > 3 {
+		return
+	}
+	if c.round > 0 && (s.Seat != c.seat || s.RoundNo < c.round || s.RoundNo == c.round && st.Seq < c.high) {
+		return
+	}
+	c.round, c.seat, c.high = s.RoundNo, s.Seat, st.Seq
+	switch s.Phase {
+	case "draw":
+		if s.Turn < 0 || s.Turn > 3 || s.Turn == s.Seat && s.DrawnTile == "" {
+			return
+		}
+	case "deal", "settled", "response_peng", "response_chi":
+	default:
+		return
+	}
+	if tag != "" {
+		c.tag, c.st = tag, st
+	}
+}
+
+func (r *Runner) state(ctx context.Context, id string, seq int64, cache *snapshotCache) (platform.State, time.Time, error) {
 	op, stage := "state.full", "state_full"
 	if seq != 0 {
 		op, stage = "state.delta", "state_delta"
 	}
 	var dispatched time.Time
-	st, err := retryRead(ctx, op, func(ctx context.Context) (platform.State, error) {
+	retryUnconditional := false
+	read := func(ctx context.Context) (platform.State, error) {
 		ctx = timing.WithRequest(ctx)
 		g, err := r.waitForRead(ctx)
 		admitted := time.Now()
@@ -151,7 +213,28 @@ func (r *Runner) state(ctx context.Context, id string, seq int64) (platform.Stat
 		}
 		start := time.Now()
 		dispatched = start
-		s, err := r.client.State(ctx, id, seq)
+		var s platform.State
+		if cache == nil {
+			s, err = r.client.State(ctx, id, seq)
+		} else {
+			requestTag := cache.tag
+			var tag string
+			var hit bool
+			s, tag, hit, err = r.client.StateConditional(ctx, id, requestTag)
+			if err == nil && hit {
+				if requestTag == "" || cache.st.Snapshot == nil {
+					err = platform.ErrUnmatchedValidator
+				} else {
+					s = cache.st
+				}
+			} else if err == nil {
+				cache.remember(s, tag)
+			}
+			if err != nil {
+				retryUnconditional = requestTag != "" && errors.Is(err, platform.ErrUnmatchedValidator)
+				cache.clear()
+			}
+		}
 		addStage(ctx, stage, time.Since(start))
 		if timing.Enabled(ctx) {
 			outcome := resultName(err, false)
@@ -175,6 +258,11 @@ func (r *Runner) state(ctx context.Context, id string, seq int64) (platform.Stat
 			r.coolReads(delayFor(err, time.Second))
 		}
 		return s, err
-	})
+	}
+	st, err := retryRead(ctx, op, read)
+	if retryUnconditional && errors.Is(err, platform.ErrUnmatchedValidator) && ctx.Err() == nil {
+		// The replacement read must also pass through the shared 15/s gate.
+		st, err = retryRead(ctx, op, read)
+	}
 	return st, dispatched, err
 }

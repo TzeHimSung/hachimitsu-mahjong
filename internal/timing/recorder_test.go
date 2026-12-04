@@ -62,6 +62,66 @@ type blockedSink struct {
 	once             sync.Once
 }
 
+type chunkSink struct{ chunks []string }
+
+func (s *chunkSink) Write(p []byte) (int, error) {
+	s.chunks = append(s.chunks, string(p))
+	return len(p), nil
+}
+
+func TestEntireSummaryIsOneWrite(t *testing.T) {
+	var sink chunkSink
+	r, err := Open("", &sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithGame(WithRecorder(t.Context(), r), "test-table")
+	Emit(ctx, Event{Kind: "action", Op: "pass", Outcome: "ok", US: map[string]int64{"action": 1}})
+	GameDone(ctx)
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.chunks) != 2 || !strings.Contains(sink.chunks[0], "Timing for table") || !strings.Contains(sink.chunks[0], "action/pass") || !strings.Contains(sink.chunks[1], "Process timing") {
+		t.Fatalf("tables were not written as complete units: %q", sink.chunks)
+	}
+}
+
+func TestPlayerCodesNotPortalSessionCodes(t *testing.T) {
+	for _, s := range strings.Fields("GAME_NOT_FINISHED METHOD_NOT_ALLOWED OPERATION_UNCONFIRMED TOURNAMENT_CLOSED TOURNAMENT_REGISTRATION_CLOSED NOT_QUALIFIED PORTAL_BINDING_REQUIRED AUTO_MATCH_ONLY") {
+		if SafeCode(s) != s {
+			t.Errorf("allowed player code %s was removed", s)
+		}
+	}
+	for _, s := range []string{"PRIVATE_ROOM_123", "SESSION_REVOKED"} {
+		if SafeCode(s) != "" {
+			t.Errorf("unexpected upstream code %s", s)
+		}
+	}
+}
+
+func TestNonPositiveDetailCapacity(t *testing.T) {
+	for _, n := range []int{0, -1} {
+		done := make(chan error, 1)
+		go func() {
+			r := newRecorder(&discardDetail{}, nil, n)
+			done <- r.Close()
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatalf("startRecorder blocked with capacity %d", n)
+		}
+	}
+}
+
+type discardDetail struct{}
+
+func (*discardDetail) Write(p []byte) (int, error) { return len(p), nil }
+func (*discardDetail) Close() error                { return nil }
+
 func (s *blockedSink) Write(p []byte) (int, error) {
 	s.once.Do(func() { close(s.entered) })
 	<-s.release

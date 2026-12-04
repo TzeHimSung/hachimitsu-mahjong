@@ -6,7 +6,6 @@ import (
 	"math"
 	"slices"
 	"sort"
-	"time"
 
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/timing"
 )
@@ -34,12 +33,16 @@ type runRound struct {
 	round, seat int
 }
 type joinIndex struct {
-	found         bool
-	actor         map[*window][]*trial
-	passer        map[*serverPass][]*trial
-	ambiguous     map[*serverPass]bool
-	observations  map[slot][]*trial
-	multipleSeats map[*trace]bool
+	found                                 bool
+	actor                                 map[*window][]*trial
+	passer                                map[*serverPass][]*trial
+	ambiguous                             map[*serverPass]bool
+	observations                          map[slot][]*trial
+	multipleSeats                         map[*trace]bool
+	seats                                 map[*trace]int
+	owners                                [4]int
+	attempts                              map[slot][]*trial
+	unmappedObservations, unmappedActions int
 }
 
 func response(phase string) bool { return phase == "response_peng" || phase == "response_chi" }
@@ -52,7 +55,7 @@ func possibleMutation(status string) bool {
 
 func indexTraces(rp *replayIndex, runs []*trace) *joinIndex {
 	idx := &joinIndex{actor: map[*window][]*trial{}, passer: map[*serverPass][]*trial{},
-		ambiguous: map[*serverPass]bool{}, observations: map[slot][]*trial{}, multipleSeats: map[*trace]bool{}}
+		ambiguous: map[*serverPass]bool{}, observations: map[slot][]*trial{}, multipleSeats: map[*trace]bool{}, seats: map[*trace]int{}, attempts: map[slot][]*trial{}}
 	group := map[runRound][]*trial{}
 	slots := map[slot][]*trial{}
 	firstChi := map[localOpportunity]int64{}
@@ -63,33 +66,62 @@ func indexTraces(rp *replayIndex, runs []*trace) *joinIndex {
 	}
 	for _, r := range runs {
 		seat := -1
+		seenSeat := [4]bool{}
 		for _, e := range r.detail {
 			if e.Game != rp.game {
 				continue
 			}
 			idx.found = true
 			if !validSeat(e.Seat) {
+				if e.Kind == "observe" {
+					idx.unmappedObservations++
+				} else {
+					idx.unmappedActions++
+				}
 				continue
 			}
 			if seat != -1 && seat != e.Seat {
 				idx.multipleSeats[r] = true
 			}
 			seat = e.Seat
+			idx.seats[r] = seat
+			if !seenSeat[seat] {
+				idx.owners[seat]++
+				seenSeat[seat] = true
+			}
 			round := rp.rounds[e.Round]
 			if round == nil || round.invalid || e.Cycle == 0 {
+				if e.Kind == "observe" {
+					idx.unmappedObservations++
+				} else {
+					idx.unmappedActions++
+				}
 				continue
 			}
 			t := &trial{r, e, math.MaxInt64}
+			var w *window
+			switch {
+			case e.Op == "discard" && e.Phase == "draw":
+				w = round.nextDiscard(e.Seq, e.Seat)
+			case e.Op == "pass" && response(e.Phase):
+				w = round.at[e.Seq].w
+				if w != nil && !round.continuous(w.seq, e.Seq) {
+					w = nil
+				}
+			}
 			if e.Kind == "action" {
+				if w == nil {
+					idx.unmappedActions++
+				} else {
+					s := slot{w, e.Seat, e.Phase}
+					idx.attempts[s] = append(idx.attempts[s], t)
+				}
 				key := runRound{r, e.Round, e.Seat}
 				group[key] = append(group[key], t)
 				continue
 			}
-			if e.Op != "pass" || e.Outcome != "eligible" || !response(e.Phase) {
-				continue
-			}
-			w := round.at[e.Seq].w
-			if w == nil || !round.continuous(w.seq, e.Seq) {
+			if w == nil || e.Outcome != "eligible" {
+				idx.unmappedObservations++
 				continue
 			}
 			s := slot{w, e.Seat, e.Phase}
@@ -161,6 +193,7 @@ type paired struct {
 	p     *serverPass
 	phase string
 	us    [4]int64
+	first *trial
 }
 
 var crossStages = []string{"discard_submit_to_observe", "observe_to_pass_submit", "pass_submit_to_ack", "discard_submit_to_pass_ack"}
@@ -227,7 +260,7 @@ func (idx *joinIndex) pair(p *serverPass) (paired, string) {
 			return paired{}, why
 		}
 	}
-	var first time.Time
+	var first *trial
 	cycleObservations := 0
 	for _, o := range idx.observations[slot{w, p.seat, b.e.Phase}] {
 		e := o.e
@@ -240,27 +273,26 @@ func (idx *joinIndex) pair(p *serverPass) (paired, string) {
 				return paired{}, "negative or invalid ordering"
 			}
 		}
-		if !e.At.After(b.e.SubmittedAt) && (first.IsZero() || e.At.Before(first)) {
-			first = e.At
+		if !e.At.After(b.e.SubmittedAt) && (first == nil || e.At.Before(first.e.At)) {
+			first = o
 		}
 	}
 	if cycleObservations > 1 {
 		return paired{}, "ambiguous eligible observation"
 	}
-	if cycleObservations == 0 || first.IsZero() {
+	if cycleObservations == 0 || first == nil {
 		return paired{}, "missing eligible observation"
 	}
-	if first.Before(a.e.SubmittedAt) || first.Before(b.run.start) {
+	if first.e.At.Before(a.e.SubmittedAt) || first.e.At.Before(b.run.start) {
 		return paired{}, "negative or invalid ordering"
 	}
 	return paired{p, b.e.Phase, [4]int64{
-		first.Sub(a.e.SubmittedAt).Microseconds(), b.e.SubmittedAt.Sub(first).Microseconds(),
+		first.e.At.Sub(a.e.SubmittedAt).Microseconds(), b.e.SubmittedAt.Sub(first.e.At).Microseconds(),
 		b.e.At.Sub(b.e.SubmittedAt).Microseconds(), b.e.At.Sub(a.e.SubmittedAt).Microseconds(),
-	}}, ""
+	}, first}, ""
 }
 
-func crossReport(w io.Writer, rp *replayIndex, runs []*trace) {
-	idx := indexTraces(rp, runs)
+func crossReport(w io.Writer, rp *replayIndex, idx *joinIndex) {
 	var rows []paired
 	why := map[string]int{}
 	var perSeat [4][4]timing.Stats
