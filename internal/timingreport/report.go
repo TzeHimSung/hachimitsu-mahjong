@@ -47,6 +47,7 @@ type trace struct {
 	hasEnd, malformed, unstable, duplicate bool
 	dropped                                uint64
 	detail                                 []timing.Event // Only actions and eligible observations are needed for a cross-seat join.
+	ready                                  []timing.Event
 }
 
 func (r *trace) complete() bool {
@@ -78,6 +79,8 @@ type localData struct {
 	routes, modes                               map[string]bool
 	state                                       map[timing.Group]int
 	notices, coalesced, observations, retryHTTP int
+	fullGET, conditional, notModified, bodies   int
+	responseBytes                               int64
 }
 
 func newLocal() *localData {
@@ -97,7 +100,7 @@ func (d *localData) add(r *trace, e timing.Event) {
 	}
 	if e.Kind == "scheduler" {
 		switch e.Op {
-		case "sse.stale", "sse.covered", "probe.armed", "probe.merged":
+		case "sse.stale", "sse.covered", "probe.armed", "probe.merged", "state.regressed", "state.unknown_round":
 			if e.Count > 0 {
 				d.scheduler[e.Op] += e.Count
 			}
@@ -202,6 +205,11 @@ func readTrace(path string, n int, seen map[string]*trace, data *localData) *tra
 	s := bufio.NewScanner(f)
 	s.Buffer(make([]byte, 4096), 1<<20)
 	wakeAt := map[uint64]workerWake{}
+	type stateEvidence struct {
+		cycle uint64
+		valid bool
+	}
+	lastFull := map[string]stateEvidence{}
 	line := 0
 	for s.Scan() {
 		line++
@@ -258,9 +266,33 @@ func readTrace(path string, n int, seen map[string]*trace, data *localData) *tra
 			continue
 		} // A copied run must not double-weight local distributions.
 		data.add(r, e)
+		if e.Kind == "http" && e.Op == "state.full" {
+			data.fullGET++
+			if e.Conditional {
+				data.conditional++
+			}
+			if e.Status == 304 {
+				data.notModified++
+			}
+			if e.ResponseBodyBytes != nil && *e.ResponseBodyBytes >= 0 {
+				data.bodies++
+				data.responseBytes += *e.ResponseBodyBytes
+			}
+		}
+		if e.Kind == "http" && e.Op == "ready" {
+			r.ready = append(r.ready, e)
+		}
 		if e.Kind == "wake" && e.Cycle != 0 {
 			_, duplicate := wakeAt[e.Cycle]
 			wakeAt[e.Cycle] = workerWake{e.Game, e.At, e.MonoUS, duplicate}
+		}
+		if e.Kind == "state" && e.Op == "state.full" {
+			lastFull[e.Game] = stateEvidence{e.Cycle, e.Outcome == "snapshot"}
+		}
+		if st, known := lastFull[e.Game]; e.Kind == "observe" && known && st.cycle == e.Cycle && !st.valid {
+			// Some older workers emitted eligibility for a pending snapshot.
+			// Keep the real action attempt, but never use this as opening evidence.
+			continue
 		}
 		if e.Kind == "action" || e.Kind == "observe" {
 			r.detail = append(r.detail, e)
@@ -296,6 +328,24 @@ func readTrace(path string, n int, seen map[string]*trace, data *localData) *tra
 // Write renders version 1 client traces. An absent replay is not an error:
 // local monotonic stage measurements do not require server evidence.
 func Write(w io.Writer, dir, replayPath string) error {
+	return WriteWithOptions(w, dir, Options{ReplayPath: replayPath})
+}
+
+// Options selects replay evidence and optional observed window-budget output.
+type Options struct {
+	ReplayPath, ReplayDir, BudgetConfig, BudgetCSV string
+}
+
+// WriteWithOptions keeps the original trace and replay report, optionally aggregating
+// multiple tables and deriving reproducible timing lower bounds from room rules.
+func WriteWithOptions(w io.Writer, dir string, opt Options) error {
+	if opt.ReplayPath != "" && opt.ReplayDir != "" || opt.BudgetCSV != "" && opt.BudgetConfig == "" {
+		return errors.New("select one replay source; budget CSV requires a room config")
+	}
+	cfg, err := readBudgetConfig(opt.BudgetConfig)
+	if err != nil {
+		return err
+	}
 	files, err := paths(dir)
 	if err != nil {
 		return err
@@ -309,14 +359,45 @@ func Write(w io.Writer, dir, replayPath string) error {
 	out := bufio.NewWriter(w)
 	localReport(out, runs, d)
 	fmt.Fprintln(out, "\n## Cross-seat response timing")
-	rp, err := loadReplay(replayPath)
+	replays, err := loadReplays(opt)
 	switch {
 	case err != nil:
 		fmt.Fprintln(out, "\nInvalid replay; no cross-seat timings were calculated.")
-	case rp == nil:
+	case len(replays) == 0:
 		fmt.Fprintln(out, "\nNo replay available. Explicit server passes and cross-seat latency cannot be verified.")
+		if cfg != nil {
+			err = errors.New("window budgets require replay evidence")
+		}
 	default:
-		crossReport(out, rp, runs)
+		var rows []budgetRow
+		covered := 0
+		for _, rp := range replays {
+			if d.games[rp.game] != 0 {
+				covered++
+			}
+		}
+		if cfg != nil {
+			fmt.Fprintf(out, "\nTrace-only tables: %d; replay-only tables: %d.\n", len(d.games)-covered, len(replays)-covered)
+		}
+		for i, rp := range replays {
+			if len(replays) > 1 {
+				fmt.Fprintf(out, "\n### Table %d\n", i+1)
+			}
+			idx := indexTraces(rp, runs)
+			crossReport(out, rp, idx)
+			if cfg != nil {
+				fmt.Fprintf(out, "\nTable %d unmapped local events: eligible observations %d; action attempts %d. These are events, not unique windows.\n", i+1, idx.unmappedObservations, idx.unmappedActions)
+			}
+			if cfg != nil {
+				rows = append(rows, tableBudgets(i+1, rp, idx, runs, *cfg, covered == cfg.Tables && len(replays) == cfg.Tables && len(d.games) == cfg.Tables)...)
+			}
+		}
+		if cfg != nil {
+			windowReport(out, rows, runs, len(replays), cfg.Tables)
+			if opt.BudgetCSV != "" {
+				err = writeBudgetCSV(opt.BudgetCSV, rows)
+			}
+		}
 	}
 	if out.Flush() != nil {
 		return errors.New("cannot write timing report")
@@ -365,6 +446,14 @@ func localReport(w io.Writer, runs []*trace, d *localData) {
 			return strings.Join(a, ", ")
 		}
 		fmt.Fprintf(w, "Routing: %s; polling: %s. Suppressed watermarks: stale %d, covered in flight %d. Window hints armed %d, merged with ordinary reads %d; boundary checks %d, second checks %d, reconnect wakes %d. Hints schedule reads only.\n\n", names(d.routes), names(d.modes), d.scheduler["sse.stale"], d.scheduler["sse.covered"], d.scheduler["probe.armed"], d.scheduler["probe.merged"], d.wakes["phase_probe"], d.wakes["phase_retry"], d.wakes["reconnect"])
+		fmt.Fprintf(w, "State anomalies: regressed %d, unknown round %d.\n\n", d.scheduler["state.regressed"], d.scheduler["state.unknown_round"])
+	}
+	if d.fullGET > 0 {
+		body := "N/A"
+		if d.bodies > 0 {
+			body = fmt.Sprint(d.responseBytes)
+		}
+		fmt.Fprintf(w, "Full-state requests: %d; conditional requests: %d; HTTP 304: %d; measured response-body bytes before decompression: %s (%d/%d requests instrumented). Bytes exclude headers and TLS.\n\n", d.fullGET, d.conditional, d.notModified, body, d.bodies, d.fullGET)
 	}
 	if len(d.state) != 0 {
 		fmt.Fprint(w, "| Semantic record | Operation | Outcome | Count |\n|---|---|---|---:|\n")

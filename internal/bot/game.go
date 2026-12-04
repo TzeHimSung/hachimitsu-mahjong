@@ -54,13 +54,34 @@ type attempt struct {
 }
 
 func terminal(s platform.State) bool {
-	return s.Finished || s.Status == "finished" || s.Status == "closed" || s.Snapshot != nil && s.Snapshot.Phase == "finished"
+	return s.Finished || s.Status == "finished" || s.Status == "closed" || !s.Pending && s.Snapshot != nil && s.Snapshot.Phase == "finished"
+}
+
+type streamHealth struct {
+	first    time.Time
+	initial  int64
+	progress bool
+}
+
+func (h *streamHealth) frame(seq int64, at time.Time) {
+	if h.first.IsZero() {
+		h.first, h.initial = at, seq
+	} else if seq > h.initial {
+		h.progress = true
+	}
+}
+
+func (h streamHealth) stable(end time.Time) bool {
+	return h.progress || !h.first.IsZero() && end.Sub(h.first) >= 30*time.Second
 }
 
 // SSE is a wake-up hint, not a cursor. Periodic full reads also see silent phase/round changes.
 func (r *Runner) notices(ctx context.Context, id string, wake *inbox, finish func()) {
-	delay := 250 * time.Millisecond
+	const initialDelay = 250 * time.Millisecond
+	delay := initialDelay
+	protocolErrors := 0
 	for nAttempt := 1; ctx.Err() == nil; nAttempt++ {
+		var health streamHealth
 		closed := false
 		firstFrame := true
 		attempt := timing.WithAttempt(ctx, nAttempt)
@@ -74,7 +95,8 @@ func (r *Runner) notices(ctx context.Context, id string, wake *inbox, finish fun
 			if at.IsZero() {
 				at = time.Now()
 			}
-			queued := wake.offer(n.Seq, at, wake.filter && firstFrame && nAttempt > 1)
+			health.frame(n.Seq, at)
+			queued := wake.offer(n.Seq, at, (wake.filter || r.cacheState) && firstFrame && nAttempt > 1)
 			firstFrame = false
 			if timing.Enabled(attempt) {
 				timing.Emit(attempt, timing.Event{Kind: "notice", Op: "watermark", At: at, Seq: n.Seq})
@@ -87,7 +109,20 @@ func (r *Runner) notices(ctx context.Context, id string, wake *inbox, finish fun
 			return
 		}
 		if e := apiError(err); e != nil && !temporary(err) {
+			r.log.Warn("notify stream stopped; continuing state polling", "game_tag", timing.GameTag(id), "status", e.Status)
 			return
+		}
+		if errors.Is(err, platform.ErrProtocol) {
+			protocolErrors++
+			if protocolErrors >= 3 {
+				r.log.Warn("notify stream protocol errors; continuing state polling", "game_tag", timing.GameTag(id), "consecutive", protocolErrors)
+				return
+			}
+		} else {
+			protocolErrors = 0
+		}
+		if health.stable(time.Now()) {
+			delay = initialDelay
 		}
 		if timedBackoff(attempt, "notify.reconnect", delayFor(err, delay)) != nil {
 			return
@@ -116,6 +151,10 @@ func (r *Runner) playConfigured(ctx context.Context, id string, peng time.Durati
 	source := "startup"
 	missing := 0
 	awaitingValid := false
+	var cache *snapshotCache
+	if r.cacheState {
+		cache = &snapshotCache{}
+	}
 	for immediate := true; ; {
 		var batch noticeBatch
 		var readyAt time.Time
@@ -159,7 +198,10 @@ func (r *Runner) playConfigured(ctx context.Context, id string, peng time.Durati
 		}
 		clockSource := source
 		source = "resync"
-		st, dispatched, err := r.state(readCycle, id, 0)
+		if clockSource == "resync" || clockSource == "reconnect" {
+			cache.clear()
+		}
+		st, dispatched, err := r.state(readCycle, id, 0, cache)
 		observed := time.Now()
 		if reads.Err() != nil {
 			return ctx.Err()
@@ -167,15 +209,16 @@ func (r *Runner) playConfigured(ctx context.Context, id string, peng time.Durati
 		if err != nil {
 			return err
 		}
-		// A pending response may carry an old snapshot; it cannot authorize a
-		// new action (or a snapshot-only terminal) in the adaptive loop.
-		if adaptive && st.Pending && !st.Finished && st.Status != "finished" && st.Status != "closed" {
-			plan.observe(st, dispatched, observed, clockSource)
-			carry = clock.through(prior)
-			continue
-		}
 		if terminal(st) {
 			return nil
+		}
+		// Even a populated pending snapshot may belong to an earlier window.
+		if st.Pending {
+			if adaptive {
+				plan.observe(st, dispatched, observed, clockSource)
+			}
+			carry = clock.through(prior)
+			continue
 		}
 		if adaptive {
 			why := plan.observe(st, dispatched, observed, clockSource)
@@ -194,10 +237,6 @@ func (r *Runner) playConfigured(ctx context.Context, id string, peng time.Durati
 					timing.Emit(readCycle, timing.Event{Kind: "scheduler", Op: "sse.covered", Count: n, Seq: st.Seq})
 				}
 			}
-		}
-		if st.Pending && st.Snapshot == nil {
-			carry = clock.through(prior)
-			continue
 		}
 		s := st.Snapshot
 		if s == nil {
@@ -248,6 +287,7 @@ func (r *Runner) playConfigured(ctx context.Context, id string, peng time.Durati
 				if st.Seq <= last.checked || key.complete() && last.key.complete() {
 					continue
 				}
+				cache.clear()
 				result, err := r.reconcile(readCycle, id, last, st)
 				if reads.Err() != nil {
 					return ctx.Err()
@@ -345,7 +385,7 @@ func (r *Runner) reconcile(ctx context.Context, id string, last *attempt, full p
 	if full.Seq <= since {
 		return unchanged, nil
 	}
-	d, _, err := r.state(ctx, id, since)
+	d, _, err := r.state(ctx, id, since, nil)
 	reason := "unchanged"
 	if timing.Enabled(ctx) {
 		defer func() {
@@ -360,15 +400,16 @@ func (r *Runner) reconcile(ctx context.Context, id string, last *attempt, full p
 		reason = "terminal"
 		return gameClosed, nil
 	}
+	if d.Pending {
+		reason = "pending"
+		return inconclusive, nil
+	}
 	if d.Seq > full.Seq {
 		reason = "ahead"
 		return refresh, nil
 	}
-	if d.Pending || d.Seq < full.Seq {
+	if d.Seq < full.Seq {
 		reason = "short"
-		if d.Pending {
-			reason = "pending"
-		}
 		return inconclusive, nil
 	}
 	if d.Gap {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 	"time"
 
@@ -82,8 +81,25 @@ func (r *Runner) Run(ctx context.Context, mode string) error {
 }
 
 func (r *Runner) warm(ctx context.Context, n int) error {
+	if r.client.IdentityUsesHTTP2() {
+		return nil
+	}
 	start := time.Now()
-	_, err := retryRead(ctx, "warmup", func(ctx context.Context) (struct{}, error) { return struct{}{}, r.client.Warmup(ctx, n) })
+	pending := n
+	_, err := retryRead(ctx, "warmup", func(ctx context.Context) (struct{}, error) {
+		failed := r.client.WarmupFailures(ctx, pending)
+		pending = len(failed)
+		var longest error
+		for _, err := range failed {
+			if !temporary(err) {
+				return struct{}{}, err
+			}
+			if longest == nil || delayFor(err, 0) > delayFor(longest, 0) {
+				longest = err
+			}
+		}
+		return struct{}{}, longest
+	})
 	if timing.Enabled(ctx) {
 		timing.Emit(ctx, timing.Event{Kind: "lifecycle", Op: "warmup", Outcome: resultName(err, false), Count: n, US: map[string]int64{"wall": time.Since(start).Microseconds()}})
 	}
@@ -123,27 +139,6 @@ type gameResult struct {
 func (r *Runner) follow(ctx context.Context, id string, private bool) (result error) {
 	return r.followWithRules(ctx, id, private, platform.Config{})
 }
-func (r *Runner) roomInterval(status string, active, seen, tableM, rulesM int) time.Duration {
-	fast := min(r.roomPoll, 150*time.Millisecond)
-	if status == "registering" {
-		return fast
-	}
-	if status == "running" {
-		if r.pollMode == "adaptive" {
-			if tableM <= 0 {
-				tableM = rulesM
-			}
-			if tableM > 0 && active == tableM {
-				return 2 * time.Second
-			}
-			return fast
-		}
-		if active == 0 || seen < tableM {
-			return fast
-		}
-	}
-	return r.roomPoll
-}
 func (r *Runner) followWithRules(ctx context.Context, id string, private bool, rules platform.Config) (result error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	var workers sync.WaitGroup
@@ -156,7 +151,7 @@ func (r *Runner) followWithRules(ctx context.Context, id string, private bool, r
 		}
 	}()
 	done := make(chan gameResult, 32)
-	seen := map[string]bool{}
+	discovery := newRoomDiscovery()
 	active := 0
 	var failures []error
 	record := func(g gameResult) {
@@ -165,6 +160,7 @@ func (r *Runner) followWithRules(ctx context.Context, id string, private bool, r
 			failures = append(failures, fmt.Errorf("game %s: %w", g.id, g.err))
 			r.log.Error("game stopped", "game", g.id, "err", g.err)
 		} else {
+			discovery.members[g.id] = ended
 			r.log.Info("game finished", "game", g.id)
 		}
 	}
@@ -176,6 +172,7 @@ func (r *Runner) followWithRules(ctx context.Context, id string, private bool, r
 		if err != nil {
 			return errors.Join(append(failures, err)...)
 		}
+		m := knownTableCount(d.Config.M, rules.M)
 		switch {
 		case roomEnded(d.Status):
 			r.log.Info("room ended; not requeueing", "room", id, "status", d.Status)
@@ -219,19 +216,11 @@ func (r *Runner) followWithRules(ctx context.Context, id string, private bool, r
 				}
 				admission = time.Time{}
 			}
-			var activeGames []platform.Game
-			if slices.ContainsFunc(d.MyGames, func(g platform.Game) bool { return g.Status == "" && !seen[g.GameID] }) {
-				me, err := retryRead(ctx, "me", r.client.Me)
-				if err != nil {
-					return err
-				}
-				activeGames = me.ActiveGames
+			games, err := discovery.resolve(ctx, r, id, d.MyGames, m, time.Now())
+			if err != nil {
+				return err
 			}
-			for _, g := range d.MyGames {
-				if g.GameID == "" || seen[g.GameID] || !(g.Status == "running" || g.Status == "" && slices.ContainsFunc(activeGames, func(a platform.Game) bool { return a.GameID == g.GameID })) {
-					continue
-				}
-				seen[g.GameID] = true
+			for _, game := range games {
 				active++
 				workers.Add(1)
 				sec := d.Config.PengTimeoutSec
@@ -252,12 +241,12 @@ func (r *Runner) followWithRules(ctx context.Context, id string, private bool, r
 					case done <- gameResult{id, err}:
 					case <-ctx.Done():
 					}
-				}(g.GameID, peng)
+				}(game, peng)
 			}
 		case d.Status != "registering":
 			return fmt.Errorf("unexpected room status %q", d.Status)
 		}
-		poll := r.roomInterval(d.Status, active, len(seen), d.Config.M, rules.M)
+		poll := discovery.interval(r, d.Status, active, m)
 		timer := time.NewTimer(poll)
 		select {
 		case <-ctx.Done():

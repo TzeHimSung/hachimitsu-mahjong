@@ -2,6 +2,7 @@
 package timing
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -19,43 +20,45 @@ import (
 
 // US is a map of stage name to elapsed microseconds. Missing is different from zero.
 type Event struct {
-	Version       int              `json:"v"`
-	Run           string           `json:"run"`
-	Host          string           `json:"host,omitempty"`
-	At            time.Time        `json:"at"`
-	MonoUS        int64            `json:"mono_us"`
-	Kind          string           `json:"kind"`
-	Op            string           `json:"op,omitempty"`
-	Outcome       string           `json:"outcome,omitempty"`
-	Game          string           `json:"game,omitempty"`
-	Cycle         uint64           `json:"cycle,omitempty"`
-	RootCycle     uint64           `json:"root_cycle,omitempty"`
-	PreviousCycle uint64           `json:"previous_cycle,omitempty"`
-	SinceSeq      int64            `json:"since_seq,omitempty"`
-	SnapshotSeq   int64            `json:"snapshot_seq,omitempty"`
-	RequestID     uint64           `json:"request_id,omitempty"`
-	Attempt       int              `json:"attempt,omitempty"`
-	Method        string           `json:"method,omitempty"`
-	Code          string           `json:"code,omitempty"`
-	Status        int              `json:"status,omitempty"`
-	Proto         string           `json:"proto,omitempty"`
-	Reused        *bool            `json:"reused,omitempty"`
-	Source        string           `json:"source,omitempty"`
-	Route         string           `json:"route,omitempty"`
-	PollMode      string           `json:"poll_mode,omitempty"`
-	Round         int              `json:"round,omitempty"`
-	Seat          int              `json:"seat"`
-	Phase         string           `json:"phase,omitempty"`
-	Seq           int64            `json:"seq,omitempty"`
-	Count         int              `json:"count,omitempty"`
-	FirstSeq      int64            `json:"first_seq,omitempty"`
-	LastSeq       int64            `json:"last_seq,omitempty"`
-	FirstAt       time.Time        `json:"first_at,omitzero"`
-	LastAt        time.Time        `json:"last_at,omitzero"`
-	ObservedAt    time.Time        `json:"observed_at,omitzero"`
-	SubmittedAt   time.Time        `json:"submitted_at,omitzero"`
-	US            map[string]int64 `json:"us,omitempty"`
-	Dropped       uint64           `json:"dropped,omitempty"`
+	Version           int              `json:"v"`
+	Run               string           `json:"run"`
+	Host              string           `json:"host,omitempty"`
+	At                time.Time        `json:"at"`
+	MonoUS            int64            `json:"mono_us"`
+	Kind              string           `json:"kind"`
+	Op                string           `json:"op,omitempty"`
+	Outcome           string           `json:"outcome,omitempty"`
+	Game              string           `json:"game,omitempty"`
+	Cycle             uint64           `json:"cycle,omitempty"`
+	RootCycle         uint64           `json:"root_cycle,omitempty"`
+	PreviousCycle     uint64           `json:"previous_cycle,omitempty"`
+	SinceSeq          int64            `json:"since_seq,omitempty"`
+	SnapshotSeq       int64            `json:"snapshot_seq,omitempty"`
+	RequestID         uint64           `json:"request_id,omitempty"`
+	ResponseBodyBytes *int64           `json:"response_body_bytes,omitempty"`
+	Conditional       bool             `json:"conditional,omitempty"`
+	Attempt           int              `json:"attempt,omitempty"`
+	Method            string           `json:"method,omitempty"`
+	Code              string           `json:"code,omitempty"`
+	Status            int              `json:"status,omitempty"`
+	Proto             string           `json:"proto,omitempty"`
+	Reused            *bool            `json:"reused,omitempty"`
+	Source            string           `json:"source,omitempty"`
+	Route             string           `json:"route,omitempty"`
+	PollMode          string           `json:"poll_mode,omitempty"`
+	Round             int              `json:"round,omitempty"`
+	Seat              int              `json:"seat"`
+	Phase             string           `json:"phase,omitempty"`
+	Seq               int64            `json:"seq,omitempty"`
+	Count             int              `json:"count,omitempty"`
+	FirstSeq          int64            `json:"first_seq,omitempty"`
+	LastSeq           int64            `json:"last_seq,omitempty"`
+	FirstAt           time.Time        `json:"first_at,omitzero"`
+	LastAt            time.Time        `json:"last_at,omitzero"`
+	ObservedAt        time.Time        `json:"observed_at,omitzero"`
+	SubmittedAt       time.Time        `json:"submitted_at,omitzero"`
+	US                map[string]int64 `json:"us,omitempty"`
+	Dropped           uint64           `json:"dropped,omitempty"`
 }
 
 func tag(domain, s string) string {
@@ -186,7 +189,7 @@ func startRecorder(run string, detail io.WriteCloser, summary io.Writer, capacit
 	r := &Recorder{run: run, origin: time.Now(), output: summary, all: Summary{}, games: map[string]Summary{}}
 	if detail != nil {
 		r.host = hostTag()
-		r.queue = make(chan Event, capacity)
+		r.queue = make(chan Event, max(1, capacity))
 		r.done = make(chan struct{})
 		r.queue <- r.stamp(Event{Kind: "start", At: r.origin})
 		go r.write(detail)
@@ -212,6 +215,8 @@ func (r *Recorder) stamp(e Event) Event {
 func SafeCode(code string) string {
 	switch code {
 	case "INVALID_ACTION", "RATE_LIMITED", "NEW_CONNECTION_LIMIT", "TOURNAMENT_STARTED", "MATCH_BUSY", "MATCH_UNAVAILABLE", "AUTH_UNAVAILABLE", "TRANSPORT_UNAVAILABLE", "INTERNAL", "ACTION_UNCONFIRMED", "GAME_UNAVAILABLE", "GAME_CRASHED", "GAME_NOT_FOUND", "UNAUTHORIZED", "FORBIDDEN", "TIMEOUT", "FEATURE_DISABLED", "BAD_REQUEST", "GZIP_REQUIRED", "TOURNAMENT_NOT_FOUND", "TOKEN_NOT_SCOPED", "GLOBAL_TOKEN_REQUIRED", "NOT_REGISTERED", "MATCH_CONFIG_UNSUPPORTED", "MATCH_LIMIT_REACHED", "PROTOCOL_ERROR", "TOURNAMENT_UNAVAILABLE":
+		return code
+	case "GAME_NOT_FINISHED", "METHOD_NOT_ALLOWED", "OPERATION_UNCONFIRMED", "TOURNAMENT_CLOSED", "TOURNAMENT_REGISTRATION_CLOSED", "NOT_QUALIFIED", "PORTAL_BINDING_REQUIRED", "AUTO_MATCH_ONLY":
 		return code
 	}
 	return ""
@@ -283,11 +288,17 @@ func GameDone(ctx context.Context) {
 	delete(r.games, s.game)
 	r.mu.Unlock()
 	if len(g) > 0 {
-		r.printMu.Lock()
-		fmt.Fprintf(r.output, "Timing for table %s (actions only)\n", s.game)
-		g.Write(r.output)
-		r.printMu.Unlock()
+		r.printTable(g, fmt.Sprintf("Timing for table %s (actions only)", s.game))
 	}
+}
+
+func (r *Recorder) printTable(s Summary, heading string) {
+	var table bytes.Buffer
+	fmt.Fprintln(&table, heading)
+	s.Write(&table)
+	r.printMu.Lock()
+	defer r.printMu.Unlock()
+	_, _ = r.output.Write(table.Bytes())
 }
 
 func (r *Recorder) Dropped() uint64 { return r.dropped.Load() }
@@ -302,10 +313,7 @@ func (r *Recorder) Close() error {
 		if r.done != nil {
 			<-r.done
 		}
-		r.printMu.Lock()
-		defer r.printMu.Unlock()
-		fmt.Fprintf(r.output, "Process timing (ms); detail_dropped=%d\n", r.Dropped())
-		r.all.Write(r.output)
+		r.printTable(r.all, fmt.Sprintf("Process timing (ms); detail_dropped=%d", r.Dropped()))
 	})
 	return r.err
 }

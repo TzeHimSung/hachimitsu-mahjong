@@ -3,9 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/timing"
@@ -67,10 +75,113 @@ func TestSpeedFlagsDoNotAdmitByAccident(t *testing.T) {
 		{[]string{"match-once", "--compare-routes"}, false}, {[]string{"test-room", "--route", "secret-address"}, false},
 		{[]string{"check", "--compare-routes", "--route", "direct"}, false}, {[]string{"check", "--poll-mode", "adaptive"}, false},
 		{[]string{"match-once", "--poll-mode", "secret-mode"}, false},
+		{[]string{"test-room", "--state-cache", "etag"}, true}, {[]string{"match-once", "--state-cache", "off"}, true},
+		{[]string{"check", "--state-cache", "etag"}, false}, {[]string{"test-room", "--state-cache", "unknown"}, false},
 	} {
 		var out bytes.Buffer
 		if code := run(context.Background(), tc.args, "", &out); code != 2 || strings.Contains(out.String(), "secret-") || strings.Contains(out.String(), "not set") != tc.valid {
 			t.Fatalf("%v code=%d: %s", tc.args, code, out.String())
 		}
+	}
+}
+
+func TestCheckAndCompareLocalExitCodes(t *testing.T) {
+	for _, tc := range []struct {
+		status  int
+		compare bool
+		want    int
+	}{
+		{200, false, 0}, {401, false, 1}, {200, true, 0}, {401, true, 1}, {429, true, 1},
+	} {
+		var calls atomic.Int32
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if r.URL.Path != "/api/me" || r.Method != "GET" {
+				t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			}
+			w.WriteHeader(tc.status)
+			fmt.Fprint(w, `{"user_id":"local"}`)
+		}))
+		args := []string{"check"}
+		if tc.compare {
+			args = append(args, "--compare-routes")
+		}
+		var out, logs bytes.Buffer
+		code := runWithOrigin(t.Context(), s.URL, args, "local-token", &out, &logs)
+		s.Close()
+		if code != tc.want || calls.Load() != 1 || tc.compare && !json.Valid(out.Bytes()) || !tc.compare && tc.status == 200 && !strings.Contains(logs.String(), "identity verified") {
+			t.Errorf("%+v: code=%d calls=%d stdout=%s stderr=%s", tc, code, calls.Load(), &out, &logs)
+		}
+	}
+}
+
+func TestPrivateCLIWithLocalOrigin(t *testing.T) {
+	var ready atomic.Bool
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/me":
+			fmt.Fprint(w, `{"user_id":"local","tournament_id":"private"}`)
+		case "/api/tournaments/private":
+			status := "registering"
+			if ready.Load() {
+				status = "finished"
+			}
+			fmt.Fprintf(w, `{"kind":"test","status":"%s"}`, status)
+		case "/api/tournaments/me/rules":
+			fmt.Fprint(w, `{"config":{"M":1}}`)
+		case "/api/tournaments/me/ready":
+			if r.Method != "POST" || ready.Swap(true) {
+				t.Error("invalid ready")
+			}
+		default:
+			t.Errorf("unexpected %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer s.Close()
+	var logs bytes.Buffer
+	if c := runWithOrigin(t.Context(), s.URL, []string{"test-room", "--state-cache", "etag"}, "local-token", io.Discard, &logs); c != 0 || !ready.Load() {
+		t.Fatalf("exit=%d %s", c, &logs)
+	}
+}
+
+func TestTablesAndLogsShareOneWriter(t *testing.T) {
+	var dst bytes.Buffer
+	w := &lockedWriter{w: &dst}
+	log := slog.New(slog.NewTextHandler(w, nil))
+	rec, err := timing.Open("", w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := timing.WithRecorder(t.Context(), rec)
+	var workers sync.WaitGroup
+	for n := range 8 {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			game := timing.WithGame(ctx, fmt.Sprint(n))
+			for range 15 {
+				timing.Emit(game, timing.Event{Kind: "action", Op: "pass", Outcome: "ok", US: map[string]int64{"action": 1}})
+				log.Info("sent")
+				timing.GameDone(game)
+			}
+		}()
+	}
+	workers.Wait()
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(dst.String(), "\n")
+	count := 0
+	for i, l := range lines {
+		if strings.HasPrefix(l, "Timing for table") {
+			count++
+			if i+2 >= len(lines) || !strings.HasPrefix(lines[i+1], "kind/op") || !strings.HasPrefix(lines[i+2], "action/pass") {
+				t.Fatalf("interleaved table at line %d", i)
+			}
+		}
+	}
+	if count != 8*15 {
+		t.Fatalf("lost %d tables", 8*15-count)
 	}
 }

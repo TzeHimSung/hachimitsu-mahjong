@@ -36,6 +36,55 @@ func TestTruncatedUnauthorizedStopsAfterOneRead(t *testing.T) {
 	}
 }
 
+func TestH1WarmupRetriesOnlyFailedRequests(t *testing.T) {
+	var calls atomic.Int32
+	r := testRunner(t, func(w http.ResponseWriter, q *http.Request) {
+		if q.Method != "GET" || q.URL.Path != "/api/me" {
+			t.Errorf("unexpected warmup request")
+		}
+		if calls.Add(1) == 3 {
+			w.WriteHeader(503)
+			jsonOut(w, map[string]string{"code": "AUTH_UNAVAILABLE"})
+			return
+		}
+		jsonOut(w, map[string]string{"user_id": "local"})
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := r.warm(ctx, 3); err != nil || calls.Load() != 4 {
+		t.Fatalf("calls=%d err=%v, expected three initial reads then one retry", calls.Load(), err)
+	}
+}
+
+func TestH1WarmupAuthFailureInterruptsSibling(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			var calls atomic.Int32
+			sibling := make(chan struct{})
+			r := testRunner(t, func(w http.ResponseWriter, q *http.Request) {
+				switch calls.Add(1) {
+				case 1:
+					close(sibling)
+					<-q.Context().Done()
+				case 2:
+					<-sibling
+					w.WriteHeader(status)
+					jsonOut(w, map[string]string{"code": "FORBIDDEN"})
+				default:
+					t.Error("permanent warmup failure was retried")
+				}
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			err := r.warm(ctx, 2)
+			e := apiError(err)
+			if ctx.Err() != nil || e == nil || e.Status != status || calls.Load() != 2 {
+				t.Fatalf("auth did not promptly cancel outstanding preflight: ctx=%v err=%v calls=%d", ctx.Err(), err, calls.Load())
+			}
+		})
+	}
+}
+
 func TestFourScopedSeatsPlayOnePrivateHand(t *testing.T) {
 	var mu sync.Mutex
 	ready := map[int]bool{}

@@ -25,18 +25,20 @@ import (
 )
 
 type observation struct {
-	Kind      string
-	Op        string
-	Route     string
-	Outcome   string
-	Code      string
-	RequestID uint64 `json:"request_id"`
-	Status    int
-	Method    string
-	Proto     string
-	Reused    *bool
-	US        map[string]int64
-	Count     int
+	Kind              string
+	Op                string
+	Route             string
+	Outcome           string
+	Code              string
+	RequestID         uint64 `json:"request_id"`
+	Status            int
+	Method            string
+	Proto             string
+	Reused            *bool
+	US                map[string]int64
+	Count             int
+	ResponseBodyBytes *int64 `json:"response_body_bytes"`
+	Conditional       bool
 }
 
 func recordCalls(t *testing.T, run func(context.Context)) ([]observation, string) {
@@ -202,7 +204,7 @@ func TestHTTPFailuresAreTimedWithoutExposingErrorText(t *testing.T) {
 		if _, err := c.Match(ctx); err == nil {
 			t.Fatal("wanted rejection")
 		}
-		if _, err := c.Me(ctx); !errors.Is(err, errProtocol) {
+		if _, err := c.Me(ctx); !errors.Is(err, ErrProtocol) {
 			t.Fatalf("wanted identity validation error: %v", err)
 		}
 		if err := c.Act(ctx, "raw-game", Action{Action: "discard", Tile: "SECRET_TILE"}); !errors.Is(err, ErrTransport) {

@@ -143,18 +143,28 @@ func TestAdaptiveRoomPollTracksAttachedNotHistoricalTables(t *testing.T) {
 		want                         time.Duration
 	}{
 		{"registering", 0, 0, 10, 0, 150 * time.Millisecond},
-		{"running", 9, 10, 10, 0, 150 * time.Millisecond},
-		{"running", 9, 10, 0, 10, 150 * time.Millisecond},
+		{"running", 9, 10, 10, 0, 2 * time.Second},
+		{"running", 9, 10, 0, 10, 2 * time.Second},
+		{"running", 0, 10, 10, 0, 450 * time.Millisecond},
 		{"running", 10, 10, 0, 10, 2 * time.Second},
 		{"running", 10, 10, 0, 0, 150 * time.Millisecond},
 		{"running", 10, 10, 10, 0, 2 * time.Second},
 	} {
-		if got := r.roomInterval(tc.status, tc.active, tc.seen, tc.tableM, tc.rulesM); got != tc.want {
+		d := newRoomDiscovery()
+		var roster []platform.Game
+		for i := range tc.seen {
+			roster = append(roster, platform.Game{GameID: fmt.Sprint(i), Status: "running"})
+		}
+		m := knownTableCount(tc.tableM, tc.rulesM)
+		if _, err := d.resolve(t.Context(), r, "room", roster, m, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if got := d.interval(r, tc.status, tc.active, m); got != tc.want {
 			t.Errorf("%+v got %v", tc, got)
 		}
 	}
 	r.pollMode = "legacy"
-	if got := r.roomInterval("running", 9, 10, 10, 0); got != 450*time.Millisecond {
+	if got := (&roomDiscovery{started: 10, complete: true}).interval(r, "running", 9, 10); got != 450*time.Millisecond {
 		t.Fatal(got)
 	}
 }

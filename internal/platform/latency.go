@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -56,6 +57,11 @@ func (s *wireTiming) headers(res *http.Response) {
 	}
 	s.headersAt = time.Now()
 	s.event.Status = res.StatusCode
+	if s.event.Op == "state.full" {
+		counter := &countedBody{ReadCloser: res.Body}
+		res.Body = counter
+		s.event.ResponseBodyBytes = &counter.n
+	}
 	// Derive the label from parsed numbers rather than copying a wire string.
 	switch {
 	case res.ProtoMajor == 2 && res.ProtoMinor == 0:
@@ -65,6 +71,19 @@ func (s *wireTiming) headers(res *http.Response) {
 	case res.ProtoMajor == 1 && res.ProtoMinor == 0:
 		s.event.Proto = "HTTP/1.0"
 	}
+}
+
+// Count the actual HTTP entity before gzip decoding, not Content-Length (which
+// may be absent or describe a 304's corresponding 200 response).
+type countedBody struct {
+	io.ReadCloser
+	n int64
+}
+
+func (b *countedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.n += int64(n)
+	return n, err
 }
 
 func (s *wireTiming) finish(err error) {
@@ -126,7 +145,7 @@ func (s *wireTiming) outcome(err error) (string, string) {
 	case errors.Is(err, context.DeadlineExceeded) || s.timedOut:
 		return "deadline", code
 	case s.event.Method == http.MethodPost && (api != nil && api.Status >= 500 ||
-		api == nil && (errors.Is(err, ErrTransport) || errors.Is(err, errProtocol))):
+		api == nil && (errors.Is(err, ErrTransport) || errors.Is(err, ErrProtocol))):
 		return "uncertain", code
 	case api != nil && api.Status == http.StatusTooManyRequests:
 		return "limited", code
@@ -134,7 +153,7 @@ func (s *wireTiming) outcome(err error) (string, string) {
 		return "api", code
 	case errors.Is(err, ErrTransport):
 		return "transport", code
-	case errors.Is(err, errProtocol):
+	case errors.Is(err, ErrProtocol):
 		return "protocol", code
 	default:
 		return "invalid", code
