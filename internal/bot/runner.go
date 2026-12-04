@@ -21,6 +21,9 @@ type Runner struct {
 	cooldown           atomic.Int64
 	pollMode           string
 	cacheState         bool
+	strategy           string
+	roomPause          time.Duration
+	matchDelay         time.Duration
 }
 
 const DefaultPollMode = "adaptive"
@@ -36,8 +39,28 @@ func (r *Runner) SetStateCache(mode string) error {
 	return nil
 }
 
+// SetStrategy selects the decision policy ("math" or "tsumogiri") before Run starts.
+func (r *Runner) SetStrategy(strategy string) error {
+	if strategy != StrategyMath && strategy != StrategyTsumogiri {
+		return errors.New("strategy must be math or tsumogiri")
+	}
+	r.strategy = strategy
+	return nil
+}
+
 func NewRunner(c *platform.Client, log *slog.Logger) *Runner {
-	return &Runner{client: c, log: log, fallback: 220 * time.Millisecond, roomPoll: 450 * time.Millisecond, gate: make(chan struct{}, 1), pollMode: DefaultPollMode, cacheState: DefaultStateCache == "etag"}
+	return &Runner{
+		client:     c,
+		log:        log,
+		fallback:   220 * time.Millisecond,
+		roomPoll:   450 * time.Millisecond,
+		gate:       make(chan struct{}, 1),
+		pollMode:   DefaultPollMode,
+		cacheState: DefaultStateCache == "etag",
+		strategy:   StrategyTsumogiri,
+		roomPause:  7 * time.Second,
+		matchDelay: 6 * time.Second,
+	}
 }
 
 // SetPollMode configures a runner before Run starts; it never changes a live table.

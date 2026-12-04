@@ -11,16 +11,20 @@ import (
 )
 
 type decisionKey struct {
-	round, seat              int
-	phase, tile, lastDiscard string
-	wall                     int
-	river                    [4]int
-	melds                    int
-	hasRivers, hasMelds      bool
+	round, seat                   int
+	phase, act, tile, lastDiscard string
+	wall, handLen, meldTiles      int
+	river                         [4]int
+	melds                         int
+	hasRivers, hasMelds           bool
 }
 
 func keyFor(s *platform.Snapshot, a platform.Action) decisionKey {
-	k := decisionKey{round: s.RoundNo, seat: s.Seat, phase: s.Phase, tile: a.Tile, lastDiscard: s.LastDiscard, wall: -1}
+	k := decisionKey{
+		round: s.RoundNo, seat: s.Seat, phase: s.Phase,
+		act: a.Action, tile: a.Tile, lastDiscard: s.LastDiscard,
+		wall: -1, handLen: len(s.MyHand), meldTiles: -1,
+	}
 	if s.WallRemaining != nil {
 		k.wall = *s.WallRemaining
 	}
@@ -33,6 +37,11 @@ func keyFor(s *platform.Snapshot, a platform.Action) decisionKey {
 	for _, melds := range s.Melds {
 		k.melds += len(melds)
 	}
+	if k.hasMelds {
+		if _, totalTiles, ok := parsePlatformMelds(s.Melds); ok {
+			k.meldTiles = totalTiles
+		}
+	}
 	return k
 }
 
@@ -40,10 +49,12 @@ func (k decisionKey) complete() bool { return k.wall >= 0 && k.hasRivers && k.ha
 
 // Filling in an omitted field is not evidence of a new discard.
 func (k decisionKey) different(other decisionKey) bool {
-	return k.round != other.round || k.seat != other.seat || k.phase != other.phase || k.tile != other.tile ||
+	return k.round != other.round || k.seat != other.seat || k.phase != other.phase ||
+		k.act != other.act || k.tile != other.tile ||
+		k.handLen > 0 && other.handLen > 0 && k.handLen != other.handLen ||
 		k.wall >= 0 && other.wall >= 0 && k.wall != other.wall ||
 		k.hasRivers && other.hasRivers && k.river != other.river ||
-		k.hasMelds && other.hasMelds && k.melds != other.melds ||
+		k.hasMelds && other.hasMelds && (k.melds != other.melds || k.meldTiles >= 0 && other.meldTiles >= 0 && k.meldTiles != other.meldTiles) ||
 		k.lastDiscard != "" && other.lastDiscard != "" && k.lastDiscard != other.lastDiscard
 }
 
@@ -132,9 +143,16 @@ func (r *Runner) notices(ctx context.Context, id string, wake *inbox, finish fun
 }
 
 func (r *Runner) play(ctx context.Context, id string) error {
-	return r.playConfigured(ctx, id, 0)
+	_, err := r.playWithConfig(ctx, id, 0, platform.Config{})
+	return err
 }
+
 func (r *Runner) playConfigured(ctx context.Context, id string, peng time.Duration) error {
+	_, err := r.playWithConfig(ctx, id, peng, platform.Config{})
+	return err
+}
+
+func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Duration, cfg platform.Config) (TableStats, error) {
 	ctx = timing.WithPollMode(ctx, r.pollMode)
 	ctx = timing.WithGame(ctx, id)
 	defer timing.GameDone(ctx)
@@ -144,6 +162,7 @@ func (r *Runner) playConfigured(ctx context.Context, id string, peng time.Durati
 	adaptive := r.pollMode == "adaptive"
 	wake.filter = adaptive
 	plan := newPollPlan(r.fallback, peng)
+	policy := newTablePolicy(r.strategy, cfg)
 	go func() { defer close(stopped); r.notices(ctx, id, wake, endReads) }()
 	defer func() { cancel(); endReads(); <-stopped }()
 	var last *attempt
@@ -170,7 +189,7 @@ func (r *Runner) playConfigured(ctx context.Context, id string, peng time.Durati
 			select {
 			case <-reads.Done():
 				timer.Stop()
-				return ctx.Err()
+				return policy.stats, ctx.Err()
 			case <-wake.signal:
 				source = "sse"
 				batch = wake.take()
@@ -204,13 +223,20 @@ func (r *Runner) playConfigured(ctx context.Context, id string, peng time.Durati
 		st, dispatched, err := r.state(readCycle, id, 0, cache)
 		observed := time.Now()
 		if reads.Err() != nil {
-			return ctx.Err()
+			return policy.stats, ctx.Err()
 		}
 		if err != nil {
-			return err
+			if e := apiError(err); e != nil && (e.Code == "GAME_NOT_FOUND" || e.Code == "GAME_CRASHED") {
+				r.log.Warn("game ended remotely", "game", id, "code", e.Code)
+				return policy.stats, nil
+			}
+			return policy.stats, err
 		}
 		if terminal(st) {
-			return nil
+			if st.Snapshot != nil {
+				policy.observe(st.Snapshot)
+			}
+			return policy.stats, nil
 		}
 		// Even a populated pending snapshot may belong to an earlier window.
 		if st.Pending {
@@ -240,10 +266,11 @@ func (r *Runner) playConfigured(ctx context.Context, id string, peng time.Durati
 		}
 		s := st.Snapshot
 		if s == nil {
-			return errors.New("full state is missing snapshot")
+			return policy.stats, errors.New("full state is missing snapshot")
 		}
+		policy.observe(s)
 		decisionAt := time.Now()
-		action, err := Decide(*s)
+		action, err := policy.decide(s, st.Seq, missing)
 		addStage(readCycle, "decide", time.Since(decisionAt))
 		if errors.Is(err, errMissingDraw) {
 			key := keyFor(s, platform.Action{Action: "discard"})
@@ -262,7 +289,7 @@ func (r *Runner) playConfigured(ctx context.Context, id string, peng time.Durati
 		}
 		missing = 0
 		if err != nil {
-			return err
+			return policy.stats, err
 		}
 		if action.Action == "" {
 			// A new draw/response opportunity can have the very same tile and phase.
@@ -290,13 +317,13 @@ func (r *Runner) playConfigured(ctx context.Context, id string, peng time.Durati
 				cache.clear()
 				result, err := r.reconcile(readCycle, id, last, st)
 				if reads.Err() != nil {
-					return ctx.Err()
+					return policy.stats, ctx.Err()
 				}
 				if err != nil {
-					return err
+					return policy.stats, err
 				}
 				if result == gameClosed {
-					return nil
+					return policy.stats, nil
 				}
 				if result != newDiscard {
 					immediate = result == refresh
@@ -308,15 +335,18 @@ func (r *Runner) playConfigured(ctx context.Context, id string, peng time.Durati
 			}
 		}
 		if reads.Err() != nil {
-			return ctx.Err()
+			return policy.stats, ctx.Err()
 		}
 		last = &attempt{key: key, submitted: st.Seq, checked: st.Seq}
 		attrs := []any{"game", id, "round", s.RoundNo, "seat", s.Seat, "seq", st.Seq, "phase", s.Phase, "action", action.Action}
 		if action.Tile != "" {
 			attrs = append(attrs, "tile", action.Tile)
 		}
+		if action.Tiles[0] != "" && action.Tiles[1] != "" {
+			attrs = append(attrs, "tiles", action.Tiles)
+		}
 		if reads.Err() != nil {
-			return ctx.Err()
+			return policy.stats, ctx.Err()
 		}
 		attemptNo := 1
 		if clock != nil {
@@ -333,23 +363,31 @@ func (r *Runner) playConfigured(ctx context.Context, id string, peng time.Durati
 		r.log.Info("action sent", attrs...)
 		attrs = append(attrs, "rtt_ms", rtt.Milliseconds())
 		if err == nil {
+			policy.noteAck(s, action)
 			r.log.Info("action acknowledged", attrs...)
 			continue
 		}
 		if reads.Err() != nil {
-			return ctx.Err()
+			return policy.stats, ctx.Err()
 		}
 		r.log.Warn("action not acknowledged", append(attrs, "err", err)...)
 		e := apiError(err)
 		switch {
+		case e != nil && (e.Code == "GAME_NOT_FOUND" || e.Code == "GAME_CRASHED"):
+			return policy.stats, nil
 		case e != nil && (e.Code == "INVALID_ACTION" || e.Status == 409 && e.Code == ""):
+			if r.strategy == StrategyMath {
+				policy.noteRejected(s.RoundNo, st.Seq, s.Phase, action)
+				last = nil
+				cache.clear()
+			}
 			immediate = true
 		case e != nil && e.Status == 429:
 			addStage(readCycle, "prior_action", rtt)
 			d := delayFor(err, 250*time.Millisecond)
 			r.coolReads(d)
 			if err = timedBackoff(timing.WithAttempt(readCycle, attemptNo), "action."+action.Action, d); err != nil {
-				return ctx.Err()
+				return policy.stats, ctx.Err()
 			}
 			last = nil // explicitly rejected; decide again from a fresh snapshot
 			carry = clock.hold(key, st.Seq, firstAt, true)
@@ -358,12 +396,12 @@ func (r *Runner) playConfigured(ctx context.Context, id string, peng time.Durati
 			last.uncertain = true
 			if d := delayFor(err, 0); d > 0 {
 				if err = timedBackoff(readCycle, "action."+action.Action, d); err != nil {
-					return ctx.Err()
+					return policy.stats, ctx.Err()
 				}
 			}
 			immediate = true
 		default:
-			return fmt.Errorf("submit %s: %w", action.Action, err)
+			return policy.stats, fmt.Errorf("submit %s: %w", action.Action, err)
 		}
 	}
 }
