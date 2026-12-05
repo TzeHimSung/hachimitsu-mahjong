@@ -104,6 +104,7 @@ type tablePolicy struct {
 	lastDiscardSeat int
 	chainPiao       int
 	justMelded      bool // true after our chi/peng was acked until we discard
+	preMeldBaotou   bool // true if our hand was already Baotou before calling chi/peng (enables Meld-to-Piao)
 
 	rejRound   int
 	rejSeq     int64
@@ -168,12 +169,14 @@ func (p *tablePolicy) observe(s *platform.Snapshot) {
 		p.lastDiscardSeat = -1
 		p.chainPiao = 0
 		p.justMelded = false
+		p.preMeldBaotou = false
 	}
 	if s.God == nil || s.God.ChainCount == 0 {
 		p.chainPiao = 0
 	}
 	if s.Phase == "draw" && s.Turn != s.Seat {
 		p.justMelded = false
+		p.preMeldBaotou = false
 	}
 	if len(s.Discards) == 4 {
 		grewSeat := -1
@@ -343,6 +346,9 @@ func (p *tablePolicy) decide(s *platform.Snapshot, seq int64, missingCount int) 
 		h13[drawn]--
 		view.PreDrawBaotou = mathai.EvaluateHand13(&h13, openMelds).Baotou
 	}
+	if s.Phase == "draw" && drawn == mathai.NoTile && p.justMelded && p.preMeldBaotou {
+		view.PreDrawBaotou = true
+	}
 
 	act := p.solver.Decide(&view)
 	return toPlatformAction(act, s), nil
@@ -443,22 +449,29 @@ func (p *tablePolicy) noteAck(s *platform.Snapshot, a platform.Action) {
 	case "hu":
 		p.stats.Hu++
 		p.justMelded = false
+		p.preMeldBaotou = false
 	case "gang":
 		p.stats.Gang++
 		p.justMelded = false
+		p.preMeldBaotou = false
 	case "peng":
 		p.stats.Peng++
 		p.justMelded = true
+		p.preMeldBaotou = snapshotIsBaotou(s)
 	case "chi":
 		p.stats.Chi++
 		p.justMelded = true
+		p.preMeldBaotou = snapshotIsBaotou(s)
 	case "pass":
 		p.stats.Pass++
 	case "discard":
 		p.stats.Discard++
+		wasPreMeldBT := p.justMelded && p.preMeldBaotou
 		p.justMelded = false
+		p.preMeldBaotou = false
 		inOwnCircle := s.God != nil && s.God.CatchPlay && s.God.GodDiscarderSeat == s.Seat
-		if a.Tile == "白" && s.God != nil && (s.God.Baotou || inOwnCircle) {
+		preBT := wasPreMeldBT || inOwnCircle || (s.God != nil && s.God.Baotou)
+		if a.Tile == "白" && preBT {
 			if hand, err := mathai.ParseCounts(s.MyHand); err == nil {
 				melds, _, _ := parsePlatformMelds(s.Melds)
 				if mathai.IsPiaoDiscard(&hand, true, len(melds[s.Seat])) {
@@ -474,4 +487,19 @@ func (p *tablePolicy) noteAck(s *platform.Snapshot, a platform.Action) {
 			p.chainPiao = 0
 		}
 	}
+}
+
+func snapshotIsBaotou(s *platform.Snapshot) bool {
+	if s == nil {
+		return false
+	}
+	if s.God != nil && s.God.Baotou {
+		return true
+	}
+	hand, err := mathai.ParseCounts(s.MyHand)
+	if err != nil {
+		return false
+	}
+	melds, _, _ := parsePlatformMelds(s.Melds)
+	return mathai.EvaluateHand13(&hand, len(melds[s.Seat])).Baotou
 }

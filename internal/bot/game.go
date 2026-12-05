@@ -185,6 +185,7 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 	var last *attempt
 	var carry *continuation
 	source := "startup"
+	lastPhase := ""
 	missing := 0
 	awaitingValid := false
 	var cache *snapshotCache
@@ -244,8 +245,18 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 			cache.clear()
 		}
 		prio := readUrgent
-		if clockSource == "timer" {
+		switch clockSource {
+		case "timer":
 			prio = readBackground
+		case "phase_probe", "phase_retry":
+			prio = readResponse
+		case "sse":
+			// In adaptive mode (where stale/echo notices are filtered), an SSE wake from
+			// a draw state marks a fresh discard opening a 1.0s response_peng window;
+			// never elevate echo SSEs from response_peng so other tables are never starved.
+			if adaptive && lastPhase == "draw" {
+				prio = readResponse
+			}
 		}
 		st, dispatched, err := r.stateWithPriority(readCycle, id, 0, cache, prio)
 		observed := time.Now()
@@ -297,6 +308,7 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 		if s == nil {
 			return policy.stats, errors.New("full state is missing snapshot")
 		}
+		lastPhase = s.Phase
 		policy.observe(s)
 		decisionAt := time.Now()
 		action, err := policy.decide(s, st.Seq, missing)

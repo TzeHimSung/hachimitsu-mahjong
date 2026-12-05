@@ -765,6 +765,125 @@ func presetParams(name string) (mathai.SolverParams, bool) {
 		return p, true
 	case "v3":
 		return mathai.V3SolverParams(), true
+	case "live_style":
+		// Empirically modeled live aihangma.com 1600+ opponent profile (from 240 live open-hand rounds):
+		// ~74% peng rate, ~38% chi rate, meld-to-piao enabled, fast open-hand tenpai at Turn ~6.5.
+		p := mathai.V3SolverParams()
+		p.EnableMeldToPiao = true
+		p.UseEmpiricalLiveHazard = true
+		p.PengCallMargin = -1.6
+		p.ChiCallMargin = 0.05
+		p.OpenBaotouBoost = 0.025
+		return p, true
+	case "v4_piao":
+		// V4-A only: Meld-to-Piao (Peng/Chi -> discard 白板 -> 财飘爆头 x4)
+		p := mathai.V3SolverParams()
+		p.EnableMeldToPiao = true
+		return p, true
+	case "v4_v1meld":
+		// V4-B only: Depth-matched exact evalV1 inside decideResponsePeng/Chi
+		p := mathai.V3SolverParams()
+		p.EnableV1MeldDecision = true
+		return p, true
+	case "v4_openbt":
+		// V4-B2 only: Open-hand Baotou transition acceleration calibration (openMelds>=1 && j>=1)
+		p := mathai.V3SolverParams()
+		p.OpenBaotouBoost = 0.028
+		return p, true
+	case "v4_peng_fast":
+		// V4-B3: OpenBaotouBoost + 0-margin Peng/Chi + EnableV1MeldDecision
+		p := mathai.V3SolverParams()
+		p.EnableV1MeldDecision = true
+		p.OpenBaotouBoost = 0.028
+		p.PengCallMargin = -0.35
+		p.ChiCallMargin = 0.05
+		return p, true
+	case "v4_depth2_sh1":
+		// V4-C1: Exact Depth-2 Top-K Bellman DP at shanten == 1 only (fast, Qidui/Gang-safe!)
+		p := mathai.V3SolverParams()
+		p.Depth2TopK = 3
+		p.Depth2MaxSh = 1
+		p.Depth2Margin = 2.2
+		return p, true
+	case "v4_depth2":
+		// V4-C2: Exact Depth-2 Top-K Bellman DP at shanten 1..2 (Qidui/Gang-safe!)
+		p := mathai.V3SolverParams()
+		p.Depth2TopK = 3
+		p.Depth2MaxSh = 2
+		p.Depth2Margin = 2.2
+		return p, true
+	case "v4_livehaz":
+		// V4-D only: Empirical 240-round live opponent pTenpai/condWin hazard calibration
+		p := mathai.V3SolverParams()
+		p.UseEmpiricalLiveHazard = true
+		return p, true
+	case "v4_dyndef":
+		// V4-E only: Dynamic self-win-prob-weighted meld-denial defense + suit-activity river posterior
+		p := mathai.V3SolverParams()
+		p.DynamicDefenseFeed = true
+		p.DefenseFeedScale = 1.8
+		p.EnableRiverReading = true
+		p.ZeroMeanRiver = true
+		p.RiverTenpaiWeight = 0.0
+		p.RiverSuitFeedWeight = 0.35
+		return p, true
+	case "v4_fast_core":
+		// V4-A (Meld-to-Piao) + V4-D (Empirical Live Hazard) + V4-E (Dynamic 0-Joker Defense + Suit River)
+		p := mathai.V3SolverParams()
+		p.EnableMeldToPiao = true
+		p.UseEmpiricalLiveHazard = true
+		p.DynamicDefenseFeed = true
+		p.DefenseFeedScale = 1.8
+		p.EnableRiverReading = true
+		p.ZeroMeanRiver = true
+		p.RiverTenpaiWeight = 0.0
+		p.RiverSuitFeedWeight = 0.35
+		return p, true
+	case "v4_fast_v1meld":
+		// v4_fast_core + V4-B (Depth-matched exact evalV1 meld decisions)
+		p, _ := presetParams("v4_fast_core")
+		p.EnableV1MeldDecision = true
+		return p, true
+	case "v4_d2sh1_full":
+		// v4_fast_v1meld + V4-C1 (Depth-2 Top-K @ sh=1, Qidui/Gang-safe)
+		p, _ := presetParams("v4_fast_v1meld")
+		p.Depth2TopK = 3
+		p.Depth2MaxSh = 1
+		p.Depth2Margin = 2.2
+		return p, true
+	case "v4_d2sh12_full":
+		// v4_fast_v1meld + V4-C2 (Depth-2 Top-K @ sh=1..2, Qidui/Gang-safe)
+		p, _ := presetParams("v4_fast_v1meld")
+		p.Depth2TopK = 3
+		p.Depth2MaxSh = 2
+		p.Depth2Margin = 2.2
+		return p, true
+	case "v4_core_s100":
+		p, _ := presetParams("v4_fast_core")
+		p.LiveHazProgShift = 10.0
+		return p, true
+	case "v4_core_s112":
+		p, _ := presetParams("v4_fast_core")
+		p.LiveHazProgShift = 11.2
+		return p, true
+	case "v4_v1m_s100":
+		p, _ := presetParams("v4_fast_v1meld")
+		p.LiveHazProgShift = 10.0
+		return p, true
+	case "v4_v1m_s112":
+		p, _ := presetParams("v4_fast_v1meld")
+		p.LiveHazProgShift = 11.2
+		return p, true
+	case "v4_v1m_s92":
+		p, _ := presetParams("v4_fast_v1meld")
+		p.LiveHazProgShift = 9.2
+		return p, true
+	case "v4_v1m_s84":
+		p, _ := presetParams("v4_fast_v1meld")
+		p.LiveHazProgShift = 8.4
+		return p, true
+	case "v4":
+		return mathai.V4SolverParams(), true
 	default:
 		return mathai.SolverParams{}, false
 	}
@@ -862,6 +981,76 @@ func main() {
 				candPlayer, basePlayer, cfg, seedCount, *seed, *workers)
 			print2v2Summary(res)
 		}
+
+	case "v4_ablation":
+		// Dual-track V4 component ablation: test every architectural upgrade against BOTH
+		// frozen V3 AND empirically calibrated LiveStyleBot!
+		presets := []string{"v4_piao", "v4_v1meld", "v4_openbt", "v4_peng_fast", "v4_depth2_sh1", "v4_depth2", "v4_livehaz", "v4_dyndef"}
+		liveP, _ := presetParams("live_style")
+		liveBot := mathai.NewMathPlayer("LiveStyle", mathai.NewMathSolverWithParams(liveP))
+		for idx, name := range presets {
+			candP, _ := presetParams(name)
+			candPlayer := mathai.NewMathPlayer(name, mathai.NewMathSolverWithParams(candP))
+			r1 := run2v2Duplicate(fmt.Sprintf("V4-Abl [%d/%d] vs frozen %s: %s", idx+1, len(presets), *baseline, name),
+				candPlayer, basePlayer, cfg, seedCount, *seed, *workers)
+			print2v2Summary(r1)
+			r2 := run2v2Duplicate(fmt.Sprintf("V4-Abl [%d/%d] vs LiveStyle: %s", idx+1, len(presets), name),
+				candPlayer, liveBot, cfg, seedCount, *seed+50000, *workers)
+			print2v2Summary(r2)
+		}
+
+	case "v4_stage2":
+		presets := []string{"v4_fast_core", "v4_fast_v1meld", "v4_d2sh1_full", "v4_d2sh12_full"}
+		liveP, _ := presetParams("live_style")
+		liveBot := mathai.NewMathPlayer("LiveStyle", mathai.NewMathSolverWithParams(liveP))
+		for idx, name := range presets {
+			candP, _ := presetParams(name)
+			candPlayer := mathai.NewMathPlayer(name, mathai.NewMathSolverWithParams(candP))
+			r1 := run2v2Duplicate(fmt.Sprintf("V4-S2 [%d/%d] vs frozen %s: %s", idx+1, len(presets), *baseline, name),
+				candPlayer, basePlayer, cfg, seedCount, *seed, *workers)
+			print2v2Summary(r1)
+			r2 := run2v2Duplicate(fmt.Sprintf("V4-S2 [%d/%d] vs LiveStyle: %s", idx+1, len(presets), name),
+				candPlayer, liveBot, cfg, seedCount, *seed+50000, *workers)
+			print2v2Summary(r2)
+		}
+
+	case "v4_stage3":
+		// 1) Direct head-to-head: v4_fast_v1meld vs v4_fast_core
+		pCore, _ := presetParams("v4_fast_core")
+		pV1M, _ := presetParams("v4_fast_v1meld")
+		cCore := mathai.NewMathPlayer("v4_fast_core", mathai.NewMathSolverWithParams(pCore))
+		cV1M := mathai.NewMathPlayer("v4_fast_v1meld", mathai.NewMathSolverWithParams(pV1M))
+		print2v2Summary(run2v2Duplicate("V4-S3 H2H: v4_fast_v1meld vs v4_fast_core", cV1M, cCore, cfg, seedCount, *seed, *workers))
+		// 2) Hazard midpoint sensitivity vs frozen V3
+		for idx, name := range []string{"v4_core_s100", "v4_fast_core", "v4_core_s112", "v4_v1m_s100", "v4_v1m_s112"} {
+			cp, _ := presetParams(name)
+			pl := mathai.NewMathPlayer(name, mathai.NewMathSolverWithParams(cp))
+			print2v2Summary(run2v2Duplicate(fmt.Sprintf("V4-S3 [%d/5] vs frozen %s: %s", idx+1, *baseline, name), pl, basePlayer, cfg, seedCount, *seed+10000, *workers))
+		}
+
+	case "v4_peak":
+		for idx, name := range []string{"v4_v1m_s92", "v4_v1m_s84"} {
+			cp, _ := presetParams(name)
+			pl := mathai.NewMathPlayer(name, mathai.NewMathSolverWithParams(cp))
+			print2v2Summary(run2v2Duplicate(fmt.Sprintf("V4-Peak [%d/2] vs frozen %s: %s", idx+1, *baseline, name), pl, basePlayer, cfg, seedCount, *seed+10000, *workers))
+		}
+
+	case "v4_final":
+		// Independent unseen-seed final verification suite for V4 champion:
+		// 1) 100,000 rounds (or -rounds) V4 vs frozen V3
+		// 2) 32,000 rounds V4 vs LiveStyleBot
+		// 3) 16,000 rounds V4 vs frozen V3 under YouCaiBiKao=true
+		// 4) 16,000 rounds V4 vs StandardEVBot
+		v4Player := mathai.NewMathPlayer("V4_Final", mathai.NewFullMathSolver())
+		v3Player := mathai.NewMathPlayer("Frozen_V3", mathai.NewV3MathSolver())
+		liveP, _ := presetParams("live_style")
+		liveBot := mathai.NewMathPlayer("LiveStyle", mathai.NewMathSolverWithParams(liveP))
+		print2v2Summary(run2v2Duplicate("V4 Final [1/4]: V4 vs Frozen V3 (YCBK=false)", v4Player, v3Player, cfg, seedCount, *seed, *workers))
+		print2v2Summary(run2v2Duplicate("V4 Final [2/4]: V4 vs LiveStyleBot (YCBK=false)", v4Player, liveBot, cfg, max(1, 32000/(2*cfg.Rounds)), *seed+200000, *workers))
+		cfgY := cfg
+		cfgY.YouCaiBiKao = true
+		print2v2Summary(run2v2Duplicate("V4 Final [3/4]: V4 vs Frozen V3 (YouCaiBiKao=true)", v4Player, v3Player, cfgY, max(1, 16000/(2*cfg.Rounds)), *seed+300000, *workers))
+		print2v2Summary(run2v2Duplicate("V4 Final [4/4]: V4 vs StandardEVBot", v4Player, mathai.StandardEVBot{}, cfg, max(1, 16000/(2*cfg.Rounds)), *seed+400000, *workers))
 
 	case "cross":
 		candP, ok := presetParams(*candidate)

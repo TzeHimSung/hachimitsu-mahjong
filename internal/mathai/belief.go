@@ -387,20 +387,43 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 			if progShift <= 0 {
 				progShift = 12.5
 			}
-			effProg := float64(dCnt) + 2.4*float64(mCnt) + 1.1*perOppJokers + riverSignal
-			pTenpai := 1.0 / (1.0 + math.Exp(-(effProg-progShift)/3.0))
+			meldProgWeight := 2.4
+			progTemp := 3.0
+			if p.UseEmpiricalLiveHazard {
+				// Fitted directly to 240 real live open-hand rounds on aihangma.com:
+				// d=4..7 m=0 -> tp 21%, d=8..11 m=0 -> tp 56.5%, d=4..7 m=2 -> tp 58.1%, d=8..11 m=3 -> tp 85.2%.
+				progShift = 10.6
+				if p.LiveHazProgShift > 0 {
+					progShift = p.LiveHazProgShift
+				}
+				meldProgWeight = 2.75
+				progTemp = 2.7
+			}
+			effProg := float64(dCnt) + meldProgWeight*float64(mCnt) + 1.1*perOppJokers + riverSignal
+			pTenpai := 1.0 / (1.0 + math.Exp(-(effProg-progShift)/progTemp))
 			if mCnt >= 4 {
-				pTenpai = math.Max(pTenpai, 0.78)
+				pTenpai = math.Max(pTenpai, 0.80)
 			} else if mCnt == 3 {
-				pTenpai = math.Max(pTenpai, 0.35+0.035*float64(dCnt))
-				if pTenpai > 0.85 {
-					pTenpai = 0.85
+				pTenpai = math.Max(pTenpai, 0.40+0.040*float64(dCnt))
+				if pTenpai > 0.88 {
+					pTenpai = 0.88
 				}
 			}
 			// Conditional single-draw zimo probability given tenpai:
 			// Normal tenpai wait (~5.5 live tiles / 60 unseen ≈ 0.09) plus baotou mixture.
 			pBaotouGivenTenpai := math.Min(0.32, 0.14*perOppJokers)
 			condWin := (1.0-pBaotouGivenTenpai)*0.095 + pBaotouGivenTenpai*0.85
+			if p.UseEmpiricalLiveHazard {
+				// Empirical win|tenpai rises modestly with melds (more Baotou & wide waits on fast hands)
+				// while remaining smoothly bounded to avoid Dealer panic.
+				baseCond := 0.105
+				if mCnt == 2 {
+					baseCond = 0.125
+				} else if mCnt >= 3 {
+					baseCond = 0.165
+				}
+				condWin = (1.0-pBaotouGivenTenpai)*baseCond + pBaotouGivenTenpai*0.85
+			}
 			if mCnt >= 4 {
 				pHoldBai := math.Min(0.55, perOppJokers*0.30)
 				condWin = pHoldBai*0.90 + (1.0-pHoldBai)*0.055
@@ -524,11 +547,16 @@ func (b *TableBelief) EndgameLoss(v *GameView, remOppDraws int, frozen bool) flo
 // FeedingPenalty computes the exact Hypergeometric expected cost of discarding tile d
 // due to opponents penging, ming-ganging, or (for 下家) chi-ing it.
 func (b *TableBelief) FeedingPenalty(v *GameView, d Tile) float64 {
-	if d == TileBai || d < 0 || int(d) >= NumTileTypes {
+	return b.FeedingPenaltyDynamic(v, d, 1.0)
+}
+
+// FeedingPenaltyDynamic scales meld-feeding risk by selfDefenseMult (higher when our own hand
+// is slow / 0-joker, lower when we are tenpai/strong) and optionally amplifies the high-hazard
+// m=1->2 and m=2->3 opponent meld transitions observed in live play.
+func (b *TableBelief) FeedingPenaltyDynamic(v *GameView, d Tile, selfDefenseMult float64) float64 {
+	if d == TileBai || d < 0 || int(d) >= NumTileTypes || selfDefenseMult <= 0 {
 		return 0
 	}
-	// If my own 抓打圈 is active? No, normal discard breaks 抓打圈; if ANOTHER seat's
-	// 抓打圈 is active, opponents (other than god_discarder) cannot claim anyway.
 	U := float64(b.TotalUnseen)
 	if U < 3 {
 		return 0
@@ -552,21 +580,26 @@ func (b *TableBelief) FeedingPenalty(v *GameView, d Tile) float64 {
 		// Asymmetric impact weight for accelerating opponent o.
 		// Feeding Dealer costs 8x more than feeding another non-dealer!
 		baseThreat := b.LossMult[o] * b.OppExpFan[o]
-		// If I am non-dealer and o is another non-dealer while Dealer is already scary,
-		// accelerating o slightly reduces Dealer threat.
 		if v.Seat != v.Dealer && o != v.Dealer {
 			baseThreat *= 0.85
 		}
 
 		// Open-hand factor: opponents with melds are more eager to call peng/chi;
-		// completely closed opponents with 0 melds might decline calls for Qidui.
+		// in DynamicDefenseFeed mode, emphasize the steep m=2 -> m=3 hazard jump.
+		mCnt := len(v.Melds[o])
 		meldEagerness := 0.72
-		if len(v.Melds[o]) > 0 {
-			meldEagerness = 1.0 + 0.18*float64(len(v.Melds[o]))
+		if mCnt > 0 {
+			meldEagerness = 1.0 + 0.18*float64(mCnt)
+			if b.params.DynamicDefenseFeed {
+				if mCnt == 2 {
+					meldEagerness *= 1.35
+				} else if mCnt >= 3 {
+					meldEagerness *= 1.65
+				}
+			}
 		}
 
 		// 1) Peng / Ming-Gang probability via exact Hypergeometric formula:
-		// P(opponent o holds >= 2 copies of d among h tiles drawn from U unseen tiles).
 		pPeng := 0.0
 		if rd >= 2 && h >= 2 && U >= float64(rd) {
 			switch rd {
@@ -578,7 +611,6 @@ func (b *TableBelief) FeedingPenalty(v *GameView, d Tile) float64 {
 				if h >= 3 {
 					p3 = h * (h - 1) * (h - 2) / (U * (U - 1) * (U - 2))
 				}
-				// Ming-gang (rd=3 held) is extra dangerous (gang-kai x2 + immediate draw!)
 				pPeng = p2 + 1.8*p3
 			case 4:
 				denom := U * (U - 1) * (U - 2) * (U - 3)
@@ -592,10 +624,8 @@ func (b *TableBelief) FeedingPenalty(v *GameView, d Tile) float64 {
 				}
 			}
 			if b.OppDiscardedTile[o][d] {
-				pPeng *= 0.15 // unlikely to hold a pair of a tile they already discarded
+				pPeng *= 0.15
 			}
-			// In no-deal-in (禁点炮) Hangzhou Mahjong, feeding a meld only accelerates an opponent's
-			// race slightly (and delaying a useless discard often still feeds it later).
 			pengScale := b.params.FeedPengScale
 			if pengScale <= 0 {
 				pengScale = 0.014
@@ -614,7 +644,6 @@ func (b *TableBelief) FeedingPenalty(v *GameView, d Tile) float64 {
 				if r1 == 0 || r2 == 0 {
 					return
 				}
-				// Approximate P(o holds >=1 of t1 and >=1 of t2)
 				p1 := 1.0 - math.Pow(math.Max(0, (U-h)/U), r1)
 				p2 := 1.0 - math.Pow(math.Max(0, (U-h)/U), r2)
 				pPair := p1 * p2
@@ -645,7 +674,7 @@ func (b *TableBelief) FeedingPenalty(v *GameView, d Tile) float64 {
 		}
 	}
 
-	return totalPenalty
+	return totalPenalty * selfDefenseMult
 }
 
 func clamp(x, lo, hi float64) float64 {

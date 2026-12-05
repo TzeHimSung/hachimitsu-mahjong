@@ -199,3 +199,34 @@ func TestArchiveRoomReplaysSavesValidTimingReportCompatibleJSON(t *testing.T) {
 		t.Fatalf("timingreport with archived replayDir failed: %v", err)
 	}
 }
+
+func TestArchiveRoomReplaysResolvesQueueRoomPrefix(t *testing.T) {
+	replayDir := t.TempDir()
+	r := testRunner(t, func(w http.ResponseWriter, q *http.Request) {
+		switch q.URL.Path {
+		case "/api/test-rooms/a_real1234/games":
+			jsonOut(w, []map[string]any{
+				{"batch": 0, "game_id": "a_real1234_r1_b0_t0", "status": "finished"},
+			})
+		case "/api/test-rooms/a_real1234/games/0/events":
+			jsonOut(w, map[string]any{"batch": 0, "blocks": []any{}})
+		default:
+			w.WriteHeader(404)
+		}
+	})
+	r.SetReplayDir(replayDir)
+	r.roomPause = time.Millisecond
+
+	// Queue room ID a_q999999 differs from actual game prefix a_real1234.
+	r.archiveRoomReplays(context.Background(), "a_q999999", map[string]bool{
+		"a_real1234_r1_b0_t0": true,
+	})
+
+	entries, err := os.ReadDir(replayDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 archived replay via prefix resolution, got entries=%v err=%v", entries, err)
+	}
+	if !strings.HasPrefix(entries[0].Name(), "a_real1234_b00_") {
+		t.Fatalf("unexpected filename %q", entries[0].Name())
+	}
+}

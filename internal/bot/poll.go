@@ -97,18 +97,18 @@ func (p *pollPlan) observeContext(st platform.State, start, end time.Time, sourc
 		interval := p.fallback
 		switch s.Phase {
 		case "settled":
-			interval = max(p.fallback, time.Second)
+			interval = max(p.fallback, 2500*time.Millisecond)
 		case "draw":
 			if s.Turn >= 0 && s.Turn <= 3 && s.Turn != s.Seat {
-				interval = max(p.fallback, 750*time.Millisecond)
+				interval = max(p.fallback, 2000*time.Millisecond)
 			}
 		case "response_peng":
-			if acted && !p.probeAt.IsZero() {
-				interval = max(p.fallback, 900*time.Millisecond)
+			if acted {
+				interval = max(p.fallback, 1050*time.Millisecond)
 			}
 		case "response_chi":
 			if acted {
-				interval = max(p.fallback, 750*time.Millisecond)
+				interval = max(p.fallback, 1500*time.Millisecond)
 			}
 		}
 		p.watchdog = end.Add(interval)
@@ -120,7 +120,13 @@ func (p *pollPlan) observeContext(st platform.State, start, end time.Time, sourc
 		return ""
 	}
 	k := keyFor(st.Snapshot, platform.Action{})
-	fresh := !p.lastSeen.IsZero() && st.Seq > p.seq && start.Sub(p.lastSeen) <= 2*p.fallback
+	maxGap := 2 * p.fallback
+	if sseHealthy && source == "sse" {
+		// With SSE-healthy idle watchdogs relaxed to 1.5–2.5s, allow SSE-driven reads
+		// (where oneNewDiscard strictly proves exact +1 river delta) to arm phase_probe.
+		maxGap = max(maxGap, 3*time.Second)
+	}
+	fresh := !p.lastSeen.IsZero() && st.Seq > p.seq && start.Sub(p.lastSeen) <= maxGap
 	newDiscard := fresh && oneNewDiscard(p.prior, k)
 	p.prior, p.seq, p.lastSeen = k, st.Seq, end
 	if k.phase != "response_peng" || !k.complete() || p.peng <= 0 {
@@ -177,12 +183,11 @@ func (p *pollPlan) noteActed(phase, action string, sseHealthy bool, now time.Tim
 	var interval time.Duration
 	switch phase {
 	case "response_peng":
-		if p.probeAt.IsZero() {
-			return
-		}
-		interval = max(p.fallback, 900*time.Millisecond)
-	case "response_chi", "draw":
-		interval = max(p.fallback, 750*time.Millisecond)
+		interval = max(p.fallback, 1050*time.Millisecond)
+	case "response_chi":
+		interval = max(p.fallback, 1500*time.Millisecond)
+	case "draw":
+		interval = max(p.fallback, 2000*time.Millisecond)
 	default:
 		return
 	}
