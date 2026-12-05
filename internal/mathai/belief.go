@@ -50,6 +50,7 @@ type TableBelief struct {
 	OppExpFan        [4]float64  // expected winning fan per opponent
 	OppHandSize      [4]int      // closed tile count per opponent
 	OppDiscardedTile [4][34]bool // whether seat o has already discarded tile t
+	OppSuitWeight    [4][4]float64
 	WinMult          float64     // score gained per fan when I win (24*base or 10*base)
 	LossMult         [4]float64  // score lost per fan when opponent o wins (8*base or 1*base)
 	DealerKeepBonus  float64     // continuation value of keeping/gaining dealer seat
@@ -59,12 +60,30 @@ type TableBelief struct {
 	OppLossTurn      float64     // expected score loss to opponents during 1 normal turn
 	OppLossFrozen    float64     // expected score loss to opponents during 1 抓打圈 turn
 	RiskScale        float64     // >1 risk-seeking (trailing late), <1 risk-averse (leading late)
+	params           SolverParams
 }
 
 // BuildBelief computes exact remaining counts, Bayesian joker wall survival,
-// competing-risks opponent hazard rates, and exact asymmetric payoff weights.
+// competing-risks opponent hazard rates, and exact asymmetric payoff weights
+// using V2 default parameters (preserving existing test compatibility).
 func BuildBelief(v *GameView) TableBelief {
+	p := V2SolverParams()
+	return BuildBeliefWithParams(v, &p)
+}
+
+// BuildBeliefWithParams computes TableBelief parameterized by SolverParams.
+func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 	var b TableBelief
+	if p == nil {
+		dp := V2SolverParams()
+		p = &dp
+	}
+	b.params = *p
+	for s := range 4 {
+		for su := range 4 {
+			b.OppSuitWeight[s][su] = 1.0
+		}
+	}
 
 	// 1. Exact unseen tile counts (4 - hand - all melds - all discards).
 	for t := range NumTileTypes {
@@ -204,7 +223,11 @@ func BuildBelief(v *GameView) TableBelief {
 	}
 	// Dealer seat holds 2.4x EV leverage (24 vs 10) for a stronger player and stays on win/draw.
 	// Modest analytical continuation bonus prevents distortions while capturing renchan value.
-	b.DealerKeepBonus = 3.5 * base * math.Min(1.0, float64(remRounds)/2.0)
+	dealerBase := p.DealerKeepBonusBase
+	if dealerBase <= 0 {
+		dealerBase = 3.5
+	}
+	b.DealerKeepBonus = dealerBase * base * math.Min(1.0, float64(remRounds)/2.0)
 	if v.Seat == v.Dealer {
 		b.DrawValue = b.DealerKeepBonus
 	} else {
@@ -253,12 +276,101 @@ func BuildBelief(v *GameView) TableBelief {
 		}
 		mCnt := len(v.Melds[s])
 		gCnt := 0
+		chiCnt := 0
+		var suitMelds [4]int
 		for _, m := range v.Melds[s] {
 			if m.Kind.IsGang() {
 				gCnt++
 			}
+			if m.Kind == MeldChi {
+				chiCnt++
+			}
+			if m.Len > 0 && m.Tiles[0] >= 0 && int(m.Tiles[0]) < NumTileTypes {
+				suitMelds[m.Tiles[0].Suit()]++
+			}
 		}
 		dCnt := len(v.Discards[s])
+
+		// Optional Bayesian river-reading features (Problem 3: zero-ML public river inference).
+		riverSignal := 0.0
+		var lateMidCuts int
+		if p.EnableRiverReading && dCnt > 0 {
+			var suitDisc [4]int
+			suitedDiscTotal := 0
+			earlyHonorTerm := 0
+			recentStart := max(0, dCnt-3)
+			for idx, dt := range v.Discards[s] {
+				if dt < 0 || int(dt) >= NumTileTypes {
+					continue
+				}
+				su := dt.Suit()
+				suitDisc[su]++
+				if su < 3 {
+					suitedDiscTotal++
+					rk := dt.Rank()
+					if idx < 4 && (rk == 0 || rk == 8) {
+						earlyHonorTerm++
+					}
+					if idx >= recentStart && rk >= 2 && rk <= 6 {
+						lateMidCuts++
+					}
+				} else if idx < 4 {
+					earlyHonorTerm++
+				}
+			}
+			// Suit activity posterior for FeedingPenalty:
+			// discarding heavily from suit su lowers posterior concentration in su;
+			// melding in suit su raises posterior concentration in su.
+			if p.RiverSuitFeedWeight > 0 {
+				denom := float64(suitedDiscTotal) + 4.5
+				for su := range 3 {
+					frac := (float64(suitDisc[su]) + 1.5) / denom
+					w := 1.0 + p.RiverSuitFeedWeight*1.8*(1.0/3.0-frac) + p.RiverSuitFeedWeight*0.30*float64(suitMelds[su])
+					b.OppSuitWeight[s][su] = clamp(w, 0.65, 1.40)
+				}
+				// Honor activity: opponents who already dumped >=3 honors and opened melds hold fewer honor pairs.
+				hw := 1.0
+				if suitDisc[3] >= 3 && mCnt >= 1 {
+					hw -= 0.22 * p.RiverSuitFeedWeight
+				} else if dCnt >= 6 && suitDisc[3] == 0 {
+					hw += 0.15 * p.RiverSuitFeedWeight
+				}
+				b.OppSuitWeight[s][3] = clamp(hw, 0.70, 1.30)
+			}
+			// Hand-progression log-odds shift from river discards:
+			if p.RiverTenpaiWeight > 0 {
+				if p.ZeroMeanRiver {
+					// Zero-centered relative signal: negative when opponent is still dumping
+					// honors/terminals late (slow hand), positive when cutting middle tiles late.
+					if dCnt >= 5 {
+						if lateMidCuts >= 2 {
+							riverSignal += 0.50 * p.RiverTenpaiWeight * float64(lateMidCuts-1)
+						} else if lateMidCuts == 0 && mCnt == 0 {
+							riverSignal -= 0.65 * p.RiverTenpaiWeight
+						}
+					}
+					if chiCnt >= MaxChiMelds && mCnt == 2 {
+						riverSignal -= 0.45 * p.RiverTenpaiWeight
+					}
+					if gCnt > 0 {
+						riverSignal += 0.35 * p.RiverTenpaiWeight
+					}
+				} else {
+					if dCnt >= 5 && lateMidCuts >= 2 {
+						riverSignal += 0.65 * p.RiverTenpaiWeight * float64(lateMidCuts)
+					}
+					if dCnt >= 5 && earlyHonorTerm >= 3 && lateMidCuts >= 1 {
+						riverSignal += 0.55 * p.RiverTenpaiWeight
+					}
+					if chiCnt >= MaxChiMelds && mCnt == 2 {
+						riverSignal -= 0.40 * p.RiverTenpaiWeight
+					}
+					if gCnt > 0 {
+						riverSignal += 0.45 * p.RiverTenpaiWeight
+					}
+				}
+			}
+		}
 
 		var lam, lamF, fan float64
 		if v.CatchPlay && v.GodDiscarderSeat == s {
@@ -271,8 +383,12 @@ func BuildBelief(v *GameView) TableBelief {
 			// Analytical competing-risks progression calibrated to 136-tile Hangzhou Mahjong:
 			// Average opening shanten ~3.1; each draw advances ~0.26 shanten, each open meld ~0.85.
 			// Average per-opponent single-turn zimo hazard ranges from ~0.005 (early) to ~0.12 (late/3-melds).
-			effProg := float64(dCnt) + 2.4*float64(mCnt) + 1.1*perOppJokers
-			pTenpai := 1.0 / (1.0 + math.Exp(-(effProg-12.5)/3.0))
+			progShift := p.OppProgShift
+			if progShift <= 0 {
+				progShift = 12.5
+			}
+			effProg := float64(dCnt) + 2.4*float64(mCnt) + 1.1*perOppJokers + riverSignal
+			pTenpai := 1.0 / (1.0 + math.Exp(-(effProg-progShift)/3.0))
 			if mCnt >= 4 {
 				pTenpai = math.Max(pTenpai, 0.78)
 			} else if mCnt == 3 {
@@ -289,15 +405,41 @@ func BuildBelief(v *GameView) TableBelief {
 				pHoldBai := math.Min(0.55, perOppJokers*0.30)
 				condWin = pHoldBai*0.90 + (1.0-pHoldBai)*0.055
 			}
-			lam = clamp(pTenpai*condWin, 0.002, 0.32)
-			// During MY 抓打圈, an opponent who is ALREADY tenpai still zimos at full rate;
-			// freezing only prevents melding from 1-shanten, so frozen hazard is ~0.92*lam.
-			lamF = lam * 0.92
+			hazScale := p.OppHazardScale
+			if hazScale <= 0 {
+				hazScale = 1.0
+			}
+			lam = clamp(pTenpai*condWin*hazScale, 0.002, 0.32)
+
+			// Frozen-circle hazard during MY 抓打圈:
+			frozenRatio := p.FrozenHazardRatio
+			if frozenRatio <= 0 {
+				frozenRatio = 0.92
+			}
+			if p.DynamicFrozenHazard {
+				// Non-tenpai opponents are completely blocked from melding or improving during 抓打圈,
+				// whereas already-tenpai opponents can still zimo on 1 draw (without gang-kai or wait switch).
+				freezeMult := clamp(frozenRatio+(1.0-frozenRatio)*pTenpai*0.65, frozenRatio, 0.94)
+				lamF = lam * freezeMult
+			} else {
+				lamF = lam * frozenRatio
+			}
 
 			// Expected winning fan: base pinghu/baotou mix + jokers + gang chains + closed qidui.
-			fan = (1.25 + 0.65*perOppJokers) * (1.0 + 0.45*float64(gCnt))
+			fanBase := p.OppFanBase
+			if fanBase <= 0 {
+				fanBase = 1.25
+			}
+			fanPerJ := p.OppFanPerJoker
+			if fanPerJ <= 0 {
+				fanPerJ = 0.65
+			}
+			fan = (fanBase + fanPerJ*perOppJokers) * (1.0 + 0.45*float64(gCnt))
 			if mCnt == 0 {
 				fan += 0.20 // closed hand can hit Qidui (x2+)
+				if p.EnableRiverReading && !p.ZeroMeanRiver && dCnt >= 7 && lateMidCuts >= 2 {
+					fan += 0.18 // closed hand cutting middle tiles late carries elevated Qidui/Baotou threat
+				}
 			}
 			if oppBaiDiscards[s] > 0 {
 				// Previously piao'd; still likely dangerous.
@@ -453,10 +595,13 @@ func (b *TableBelief) FeedingPenalty(v *GameView, d Tile) float64 {
 				pPeng *= 0.15 // unlikely to hold a pair of a tile they already discarded
 			}
 			// In no-deal-in (禁点炮) Hangzhou Mahjong, feeding a meld only accelerates an opponent's
-			// race slightly (and delaying a useless discard often still feeds it later). Calibrated
-			// by 3,200-round ablation as a precision Dealer-8x-weighted tie-breaker that never overrides
-			// genuine hand efficiency.
-			totalPenalty += pPeng * meldEagerness * 0.014 * baseThreat
+			// race slightly (and delaying a useless discard often still feeds it later).
+			pengScale := b.params.FeedPengScale
+			if pengScale <= 0 {
+				pengScale = 0.014
+			}
+			suitW := b.OppSuitWeight[o][d.Suit()]
+			totalPenalty += pPeng * meldEagerness * suitW * pengScale * baseThreat
 		}
 
 		// 2) Chi probability (only for 下家, only suited tiles, only if chi count < 2).
@@ -491,7 +636,12 @@ func (b *TableBelief) FeedingPenalty(v *GameView, d Tile) float64 {
 			if b.OppDiscardedTile[o][d] {
 				pChi *= 0.25
 			}
-			totalPenalty += pChi * meldEagerness * 0.009 * baseThreat
+			chiScale := b.params.FeedChiScale
+			if chiScale <= 0 {
+				chiScale = 0.009
+			}
+			suitW := b.OppSuitWeight[o][d.Suit()]
+			totalPenalty += pChi * meldEagerness * suitW * chiScale * baseThreat
 		}
 	}
 

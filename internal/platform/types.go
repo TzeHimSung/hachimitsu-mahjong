@@ -13,6 +13,7 @@ type Me struct {
 }
 
 type Game struct {
+	Batch  int    `json:"batch,omitempty"`
 	GameID string `json:"game_id"`
 	Status string `json:"status"`
 }

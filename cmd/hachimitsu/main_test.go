@@ -82,6 +82,8 @@ func TestSpeedFlagsDoNotAdmitByAccident(t *testing.T) {
 		{[]string{"check", "--strategy", "math"}, false}, {[]string{"test-room", "--strategy", "secret-strat"}, false},
 		{[]string{"match-once", "--rooms", "0"}, false}, {[]string{"match-once", "--rooms", "-2"}, false},
 		{[]string{"test-room", "--rooms", "2"}, false}, {[]string{"check", "--rooms", "2"}, false},
+		{[]string{"test-room", "--replay-dir", "replays"}, true}, {[]string{"match-once", "--replay-dir", "replays"}, true},
+		{[]string{"check", "--replay-dir", "replays"}, false},
 	} {
 		var out bytes.Buffer
 		if code := run(context.Background(), tc.args, "", &out); code != 2 || strings.Contains(out.String(), "secret-") || strings.Contains(out.String(), "not set") != tc.valid {

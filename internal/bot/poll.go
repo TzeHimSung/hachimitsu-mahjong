@@ -58,6 +58,10 @@ func (p *pollPlan) next() (time.Time, string) {
 }
 
 func (p *pollPlan) observe(st platform.State, start, end time.Time, source string) string {
+	return p.observeContext(st, start, end, source, false, false)
+}
+
+func (p *pollPlan) observeContext(st platform.State, start, end time.Time, source string, sseHealthy, acted bool) string {
 	p.watchdog = end.Add(p.fallback)
 	if source == "phase_retry" {
 		p.credit = 0
@@ -81,8 +85,38 @@ func (p *pollPlan) observe(st platform.State, start, end time.Time, source strin
 		p.reset()
 	}
 	p.round, p.high = round, st.Seq
+
+	// Apply SSE-aware adaptive watchdog relief on idle/settled phases only when
+	// the live SSE stream is verified healthy; on SSE outage or silent streams,
+	// watchdog strictly remains at p.fallback (220ms).
+	relaxWatchdog := func() {
+		if !sseHealthy {
+			return
+		}
+		s := st.Snapshot
+		interval := p.fallback
+		switch s.Phase {
+		case "settled":
+			interval = max(p.fallback, time.Second)
+		case "draw":
+			if s.Turn >= 0 && s.Turn <= 3 && s.Turn != s.Seat {
+				interval = max(p.fallback, 750*time.Millisecond)
+			}
+		case "response_peng":
+			if acted && !p.probeAt.IsZero() {
+				interval = max(p.fallback, 900*time.Millisecond)
+			}
+		case "response_chi":
+			if acted {
+				interval = max(p.fallback, 750*time.Millisecond)
+			}
+		}
+		p.watchdog = end.Add(interval)
+	}
+
 	if st.Gap || source == "resync" || source == "reconnect" || start.IsZero() || end.Sub(start) > p.fallback {
 		p.reset()
+		relaxWatchdog()
 		return ""
 	}
 	k := keyFor(st.Snapshot, platform.Action{})
@@ -97,6 +131,7 @@ func (p *pollPlan) observe(st platform.State, start, end time.Time, source strin
 			fulfilled = same == p.anchor
 		}
 		p.probeAt = time.Time{}
+		relaxWatchdog()
 		if fulfilled {
 			return "probe.merged"
 		}
@@ -104,14 +139,17 @@ func (p *pollPlan) observe(st platform.State, start, end time.Time, source strin
 	}
 	if newDiscard {
 		p.anchor, p.probeAt, p.retry = k, start.Add(p.peng), false
+		relaxWatchdog()
 		return "probe.armed"
 	}
 	if p.probeAt.IsZero() || p.anchor != k {
 		p.probeAt = time.Time{}
+		relaxWatchdog()
 		return ""
 	}
 	// An ordinary read overlapping the target also paid for the check.
 	if end.Before(p.probeAt) {
+		relaxWatchdog()
 		return ""
 	}
 	if p.retry {
@@ -120,8 +158,35 @@ func (p *pollPlan) observe(st platform.State, start, end time.Time, source strin
 		p.retry = true
 		p.probeAt = end.Add(80 * time.Millisecond)
 	}
+	relaxWatchdog()
 	if source != "phase_probe" && source != "phase_retry" {
 		return "probe.merged"
 	}
 	return ""
+}
+
+// noteActed relaxes the immediate watchdog after a confirmed discard or pass when SSE is live,
+// preventing a wasted 220ms poll right after completing our turn or passing a response window.
+func (p *pollPlan) noteActed(phase, action string, sseHealthy bool, now time.Time) {
+	if !sseHealthy {
+		return
+	}
+	if action != "discard" && action != "pass" {
+		return
+	}
+	var interval time.Duration
+	switch phase {
+	case "response_peng":
+		if p.probeAt.IsZero() {
+			return
+		}
+		interval = max(p.fallback, 900*time.Millisecond)
+	case "response_chi", "draw":
+		interval = max(p.fallback, 750*time.Millisecond)
+	default:
+		return
+	}
+	if target := now.Add(interval); target.After(p.watchdog) {
+		p.watchdog = target
+	}
 }

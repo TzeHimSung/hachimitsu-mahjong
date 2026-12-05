@@ -19,7 +19,7 @@ import (
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/timingreport"
 )
 
-const usage = "Usage: hachimitsu check [--route env|direct | --compare-routes] [--trace-dir DIR]\n       hachimitsu test-room [--strategy math|tsumogiri] [--poll-mode legacy|adaptive] [--state-cache off|etag] [--route env|direct] [--trace-dir DIR]\n       hachimitsu match-once [--strategy math|tsumogiri] [--rooms N] [--poll-mode legacy|adaptive] [--state-cache off|etag] [--route env|direct] [--trace-dir DIR]\n       hachimitsu timing-report --trace-dir DIR [--replay FILE | --replay-dir DIR] [--budget-config FILE] [--budget-csv FILE]\nDefaults: strategy=" + bot.DefaultStrategy + ", rooms=1, route=env, poll-mode=" + bot.DefaultPollMode + ", state-cache=" + bot.DefaultStateCache + ". Set MAJIANG_TOKEN for player commands only. Only match-once enters public matchmaking."
+const usage = "Usage: hachimitsu check [--route env|direct | --compare-routes] [--trace-dir DIR]\n       hachimitsu test-room [--strategy math|tsumogiri] [--poll-mode legacy|adaptive] [--state-cache off|etag] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu match-once [--strategy math|tsumogiri] [--rooms N] [--poll-mode legacy|adaptive] [--state-cache off|etag] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu timing-report --trace-dir DIR [--replay FILE | --replay-dir DIR] [--budget-config FILE] [--budget-csv FILE]\nDefaults: strategy=" + bot.DefaultStrategy + ", rooms=1, route=env, poll-mode=" + bot.DefaultPollMode + ", state-cache=" + bot.DefaultStateCache + ". Set MAJIANG_TOKEN for player commands only. Only match-once enters public matchmaking."
 
 const origin = "https://www.aihangma.com"
 
@@ -57,6 +57,7 @@ func runWithOrigin(ctx context.Context, endpoint string, args []string, token st
 	route, poll := "env", bot.DefaultPollMode
 	cache := bot.DefaultStateCache
 	strategy := bot.DefaultStrategy
+	replayDir := ""
 	rooms := 1
 	compare := false
 	if args[0] == "timing-report" {
@@ -72,6 +73,7 @@ func runWithOrigin(ctx context.Context, endpoint string, args []string, token st
 			fs.StringVar(&strategy, "strategy", bot.DefaultStrategy, "decision strategy (math or tsumogiri)")
 			fs.StringVar(&poll, "poll-mode", bot.DefaultPollMode, "state scheduling mode")
 			fs.StringVar(&cache, "state-cache", bot.DefaultStateCache, "full-state validation mode")
+			fs.StringVar(&replayDir, "replay-dir", "", "save post-room replay event logs into directory")
 			if args[0] == "match-once" {
 				fs.IntVar(&rooms, "rooms", 1, "number of sequential public match rooms to play")
 			}
@@ -142,6 +144,7 @@ func runWithOrigin(ctx context.Context, endpoint string, args []string, token st
 	}
 	if err == nil && (args[0] == "test-room" || args[0] == "match-once") {
 		err = runner.SetStrategy(strategy)
+		runner.SetReplayDir(replayDir)
 	}
 	if err == nil {
 		runCtx := timing.WithRoute(ctx, route)

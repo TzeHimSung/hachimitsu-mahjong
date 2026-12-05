@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/platform"
@@ -88,9 +89,18 @@ func (h streamHealth) stable(end time.Time) bool {
 
 // SSE is a wake-up hint, not a cursor. Periodic full reads also see silent phase/round changes.
 func (r *Runner) notices(ctx context.Context, id string, wake *inbox, finish func()) {
+	r.noticesTracked(ctx, id, wake, nil, nil, finish)
+}
+
+func (r *Runner) noticesTracked(ctx context.Context, id string, wake *inbox, sseHealthy, sseClosed *atomic.Bool, finish func()) {
 	const initialDelay = 250 * time.Millisecond
 	delay := initialDelay
 	protocolErrors := 0
+	setHealthy := func(v bool) {
+		if sseHealthy != nil {
+			sseHealthy.Store(v)
+		}
+	}
 	for nAttempt := 1; ctx.Err() == nil; nAttempt++ {
 		var health streamHealth
 		closed := false
@@ -99,9 +109,14 @@ func (r *Runner) notices(ctx context.Context, id string, wake *inbox, finish fun
 		err := r.client.Notify(attempt, id, func(n platform.Notice) {
 			closed = n.Closed
 			if closed {
+				setHealthy(false)
+				if sseClosed != nil {
+					sseClosed.Store(true)
+				}
 				finish()
 				return
 			}
+			setHealthy(true)
 			at := n.ReceivedAt
 			if at.IsZero() {
 				at = time.Now()
@@ -116,6 +131,7 @@ func (r *Runner) notices(ctx context.Context, id string, wake *inbox, finish fun
 				}
 			}
 		})
+		setHealthy(false)
 		if closed || ctx.Err() != nil {
 			return
 		}
@@ -163,7 +179,8 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 	wake.filter = adaptive
 	plan := newPollPlan(r.fallback, peng)
 	policy := newTablePolicy(r.strategy, cfg)
-	go func() { defer close(stopped); r.notices(ctx, id, wake, endReads) }()
+	var sseHealthy, sseClosed atomic.Bool
+	go func() { defer close(stopped); r.noticesTracked(ctx, id, wake, &sseHealthy, &sseClosed, endReads) }()
 	defer func() { cancel(); endReads(); <-stopped }()
 	var last *attempt
 	var carry *continuation
@@ -173,6 +190,12 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 	var cache *snapshotCache
 	if r.cacheState {
 		cache = &snapshotCache{}
+	}
+	finishOnClosed := func() (TableStats, error) {
+		if ctx.Err() == nil && sseClosed.Load() {
+			r.captureFinalSnapshot(ctx, id, policy)
+		}
+		return policy.stats, ctx.Err()
 	}
 	for immediate := true; ; {
 		var batch noticeBatch
@@ -189,7 +212,7 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 			select {
 			case <-reads.Done():
 				timer.Stop()
-				return policy.stats, ctx.Err()
+				return finishOnClosed()
 			case <-wake.signal:
 				source = "sse"
 				batch = wake.take()
@@ -220,10 +243,14 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 		if clockSource == "resync" || clockSource == "reconnect" {
 			cache.clear()
 		}
-		st, dispatched, err := r.state(readCycle, id, 0, cache)
+		prio := readUrgent
+		if clockSource == "timer" {
+			prio = readBackground
+		}
+		st, dispatched, err := r.stateWithPriority(readCycle, id, 0, cache, prio)
 		observed := time.Now()
 		if reads.Err() != nil {
-			return policy.stats, ctx.Err()
+			return finishOnClosed()
 		}
 		if err != nil {
 			if e := apiError(err); e != nil && (e.Code == "GAME_NOT_FOUND" || e.Code == "GAME_CRASHED") {
@@ -241,13 +268,15 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 		// Even a populated pending snapshot may belong to an earlier window.
 		if st.Pending {
 			if adaptive {
-				plan.observe(st, dispatched, observed, clockSource)
+				plan.observeContext(st, dispatched, observed, clockSource, sseHealthy.Load(), false)
 			}
 			carry = clock.through(prior)
 			continue
 		}
 		if adaptive {
-			why := plan.observe(st, dispatched, observed, clockSource)
+			actedOnWindow := last != nil && st.Snapshot != nil &&
+				last.key.round == st.Snapshot.RoundNo && last.key.phase == st.Snapshot.Phase && !last.uncertain
+			why := plan.observeContext(st, dispatched, observed, clockSource, sseHealthy.Load(), actedOnWindow)
 			if why != "" && timing.Enabled(readCycle) {
 				timing.Emit(readCycle, timing.Event{Kind: "scheduler", Op: why, Count: 1, Seq: st.Seq})
 			}
@@ -364,11 +393,14 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 		attrs = append(attrs, "rtt_ms", rtt.Milliseconds())
 		if err == nil {
 			policy.noteAck(s, action)
+			if adaptive {
+				plan.noteActed(s.Phase, action.Action, sseHealthy.Load(), end)
+			}
 			r.log.Info("action acknowledged", attrs...)
 			continue
 		}
 		if reads.Err() != nil {
-			return policy.stats, ctx.Err()
+			return finishOnClosed()
 		}
 		r.log.Warn("action not acknowledged", append(attrs, "err", err)...)
 		e := apiError(err)
@@ -403,6 +435,22 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 		default:
 			return policy.stats, fmt.Errorf("submit %s: %w", action.Action, err)
 		}
+	}
+}
+
+// captureFinalSnapshot performs one bounded read after SSE closed:true so per-table
+// score/rank stats capture the final round's settlement without blocking on rate-limit cooldowns.
+func (r *Runner) captureFinalSnapshot(ctx context.Context, id string, policy *tablePolicy) {
+	if !policy.stats.HasScore {
+		return
+	}
+	if time.Duration(r.cooldown.Load())-time.Since(readEpoch) > 0 {
+		return
+	}
+	finalCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	if st, err := r.client.State(finalCtx, id, 0); err == nil && st.Snapshot != nil {
+		policy.observe(st.Snapshot)
 	}
 }
 
