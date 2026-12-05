@@ -327,6 +327,7 @@ func (sim *Simulator) PlayRoundWithWall(players [4]Player, wall [136]Tile, deale
 					break
 				}
 				if ra.Kind == ActPeng {
+					wasBaotou := EvaluateHand13(&hands[s], len(melds[s])).Baotou
 					discards[turn] = discards[turn][:len(discards[turn])-1]
 					hands[s][d] -= 2
 					melds[s] = append(melds[s], Meld{
@@ -338,10 +339,10 @@ func (sim *Simulator) PlayRoundWithWall(players [4]Player, wall [136]Tile, deale
 					if !(catchPlay && godDiscarder == s) {
 						chainCount[s] = 0
 						chainPiao[s] = 0
-						preDrawBaotou[s] = false
+						// Live aihangma.com rule (verified in replays): melding from a Baotou hand
+						// and discarding 白板 while remaining in Baotou starts 财飘 (x4) + 抓打圈!
+						preDrawBaotou[s] = wasBaotou
 					}
-					// If catchPlay && godDiscarder == s, preserve preDrawBaotou & chain so
-					// discarding 白板 immediately after peng continues 财飘 chain (§1.1)!
 					turn = s
 					drawn = NoTile
 					claimed = true
@@ -358,6 +359,7 @@ func (sim *Simulator) PlayRoundWithWall(players [4]Player, wall [136]Tile, deale
 						rv := makeView(next, "response_chi", NoTile, d, turn)
 						ra := players[next].Decide(&rv)
 						if ra.Kind == ActChi {
+							wasBaotou := EvaluateHand13(&hands[next], len(melds[next])).Baotou
 							chosen, ok := matchChiOption(opts, ra.ChiTiles)
 							if !ok {
 								chosen = opts[0]
@@ -374,7 +376,7 @@ func (sim *Simulator) PlayRoundWithWall(players [4]Player, wall [136]Tile, deale
 							if !(catchPlay && godDiscarder == next) {
 								chainCount[next] = 0
 								chainPiao[next] = 0
-								preDrawBaotou[next] = false
+								preDrawBaotou[next] = wasBaotou
 							}
 							turn = next
 							drawn = NoTile

@@ -27,11 +27,23 @@ func (r *Runner) archiveRoomReplays(ctx context.Context, roomID string, roomGame
 	arcCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
-	games, err := retryRead(arcCtx, "test.games", func(ctx context.Context) ([]platform.Game, error) {
-		return r.client.TestRoomGames(ctx, roomID)
-	})
+	// Auto-match queue rooms return a queue ID (e.g. a_q...) while actual games are registered
+	// under the tournament prefix of gameID (e.g. a_3386c53843dc from a_3386c53843dc_r1_b0_t0).
+	candidates := replayRoomCandidates(roomID, roomGames)
+	effectiveRoomID := roomID
+	var games []platform.Game
+	var err error
+	for _, cand := range candidates {
+		games, err = retryRead(arcCtx, "test.games", func(ctx context.Context) ([]platform.Game, error) {
+			return r.client.TestRoomGames(ctx, cand)
+		})
+		if err == nil {
+			effectiveRoomID = cand
+			break
+		}
+	}
 	if err != nil {
-		r.log.Warn("replay archive list failed", "room", roomID, "err", err)
+		r.log.Warn("replay archive list failed", "room", roomID, "tried", candidates, "err", err)
 		return
 	}
 
@@ -69,15 +81,15 @@ func (r *Runner) archiveRoomReplays(ctx context.Context, roomID string, roomGame
 			batch = i
 		}
 		raw, err := retryRead(arcCtx, "test.events", func(ctx context.Context) ([]byte, error) {
-			return r.client.TestRoomGameEvents(ctx, roomID, batch)
+			return r.client.TestRoomGameEvents(ctx, effectiveRoomID, batch)
 		})
 		if err != nil {
 			failed++
-			r.log.Warn("replay download failed", "room", roomID, "batch", batch, "game", g.GameID, "err", err)
+			r.log.Warn("replay download failed", "room", effectiveRoomID, "batch", batch, "game", g.GameID, "err", err)
 			continue
 		}
 		outBytes := ensureReplayGameID(raw, g.GameID)
-		name := fmt.Sprintf("%s_b%02d_%s.json", sanitizeFileSegment(roomID), batch, sanitizeFileSegment(g.GameID))
+		name := fmt.Sprintf("%s_b%02d_%s.json", sanitizeFileSegment(effectiveRoomID), batch, sanitizeFileSegment(g.GameID))
 		dst := filepath.Join(r.replayDir, name)
 		if err := os.WriteFile(dst, outBytes, 0o600); err != nil {
 			failed++
@@ -86,7 +98,49 @@ func (r *Runner) archiveRoomReplays(ctx context.Context, roomID string, roomGame
 		}
 		saved++
 	}
-	r.log.Info("room replays archived", "room", roomID, "saved", saved, "skipped", skipped, "failed", failed)
+	r.log.Info("room replays archived", "room", roomID, "effective_room", effectiveRoomID, "saved", saved, "skipped", skipped, "failed", failed)
+}
+
+// replayRoomCandidates returns the ordered list of room IDs to try on /api/test-rooms/{id}/games.
+// For queue rooms (a_q...), the actual tournament prefix extracted from gameIDs (before "_r<N>_b<N>")
+// is preferred so we avoid a guaranteed 404 before downloading the real room's replays.
+func replayRoomCandidates(roomID string, roomGames map[string]bool) []string {
+	prefix := extractRoomPrefixFromGames(roomGames)
+	if prefix != "" && prefix != roomID {
+		if strings.HasPrefix(roomID, "a_q") {
+			return []string{prefix, roomID}
+		}
+		return []string{roomID, prefix}
+	}
+	return []string{roomID}
+}
+
+func extractRoomPrefixFromGames(roomGames map[string]bool) string {
+	for gid := range roomGames {
+		search := 0
+		for {
+			rel := strings.Index(gid[search:], "_r")
+			if rel < 0 {
+				break
+			}
+			idx := search + rel
+			rest := gid[idx+2:]
+			if bIdx := strings.Index(rest, "_b"); idx > 0 && bIdx > 0 {
+				allDigits := true
+				for i := range bIdx {
+					if rest[i] < '0' || rest[i] > '9' {
+						allDigits = false
+						break
+					}
+				}
+				if allDigits {
+					return gid[:idx]
+				}
+			}
+			search = idx + 2
+		}
+	}
+	return ""
 }
 
 // ensureReplayGameID injects top-level "game_id" if absent so timingreport.loadReplay

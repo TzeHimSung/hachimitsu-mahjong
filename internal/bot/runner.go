@@ -16,26 +16,30 @@ import (
 type readPriority uint8
 
 const (
-	readUrgent     readPriority = 0 // sse, phase_probe, phase_retry, resync, reconnect, startup, delta
-	readBackground readPriority = 1 // ordinary timer watchdog polls
+	readResponse   readPriority = 0 // 1s peng/chi windows: phase_probe, phase_retry, response-transition SSE
+	readUrgent     readPriority = 1 // 3s draw / other SSE, resync, reconnect, startup, delta
+	readBackground readPriority = 2 // ordinary timer watchdog polls
 )
 
 type gateWaiter struct {
 	ch chan struct{}
 }
 
-// readGate is a two-tier priority lock ensuring actionable wakes (SSE/phase_probe/resync)
-// jump ahead of background watchdog timer polls while remaining FIFO within each tier.
+// readGate is a three-tier priority lock ensuring 1s response windows (peng/chi) preempt
+// 3s draw/other actionable reads, which in turn preempt background timer watchdog polls,
+// while remaining strictly FIFO within each tier.
 type readGate struct {
 	mu     sync.Mutex
 	held   bool
-	urgent []*gateWaiter
-	bg     []*gateWaiter
+	queues [3][]*gateWaiter
 }
 
 func (g *readGate) acquire(ctx context.Context, prio readPriority) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if int(prio) >= len(g.queues) {
+		prio = readBackground
 	}
 	g.mu.Lock()
 	if !g.held {
@@ -44,11 +48,7 @@ func (g *readGate) acquire(ctx context.Context, prio readPriority) error {
 		return nil
 	}
 	w := &gateWaiter{ch: make(chan struct{})}
-	if prio == readUrgent {
-		g.urgent = append(g.urgent, w)
-	} else {
-		g.bg = append(g.bg, w)
-	}
+	g.queues[prio] = append(g.queues[prio], w)
 	g.mu.Unlock()
 
 	select {
@@ -60,12 +60,8 @@ func (g *readGate) acquire(ctx context.Context, prio readPriority) error {
 		return nil
 	case <-ctx.Done():
 		g.mu.Lock()
-		removed := false
-		if prio == readUrgent {
-			g.urgent, removed = removeWaiter(g.urgent, w)
-		} else {
-			g.bg, removed = removeWaiter(g.bg, w)
-		}
+		var removed bool
+		g.queues[prio], removed = removeWaiter(g.queues[prio], w)
 		g.mu.Unlock()
 		if !removed {
 			// release() already popped w and transferred ownership to us.
@@ -79,12 +75,12 @@ func (g *readGate) acquire(ctx context.Context, prio readPriority) error {
 func (g *readGate) release() {
 	g.mu.Lock()
 	var next *gateWaiter
-	if len(g.urgent) > 0 {
-		next = g.urgent[0]
-		g.urgent = g.urgent[1:]
-	} else if len(g.bg) > 0 {
-		next = g.bg[0]
-		g.bg = g.bg[1:]
+	for p := range g.queues {
+		if len(g.queues[p]) > 0 {
+			next = g.queues[p][0]
+			g.queues[p] = g.queues[p][1:]
+			break
+		}
 	}
 	if next != nil {
 		g.mu.Unlock()
@@ -124,8 +120,8 @@ type Runner struct {
 const DefaultPollMode = "adaptive"
 const DefaultStateCache = "etag"
 
-// readPace spaces shared /state reads to ~14.49 req/s, leaving safety margin below
-// the server's 16/s sliding window against network RTT jitter.
+// readPace spaces shared /state reads to ~14.49 req/s, staying under the server's 16/s
+// sliding window while keeping 10-table simultaneous bursts within the 1.0s response deadline.
 const readPace = 69 * time.Millisecond
 
 var readEpoch = time.Now()

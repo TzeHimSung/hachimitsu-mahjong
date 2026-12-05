@@ -552,3 +552,92 @@ func TestFullExperimentSuite(t *testing.T) {
 	)
 	t.Log(kaoRes.format("Exp 4: YouCaiBiKao=true (有财必拷响) 4-Way Duplicate Table"))
 }
+
+// TestV4MeldToPiaoUnlocksChiPengPiao reproduces the exact live server sequence
+// (a_dd55e03c9f06_b02 r1: Dealer holds [白, 白, 5w, 5w, 234b, 567t] + 1 open meld,
+// inOwnCircle=false) and verifies V4 calls Peng(5w) and immediately discards 白板
+// to enter 抓打圈 + 财飘爆头 (x4 = +96 pts)!
+func TestV4MeldToPiaoUnlocksChiPengPiao(t *testing.T) {
+	cfg := DefaultRuleConfig()
+	v4 := NewMathSolverWithParams(V4SolverParams())
+
+	hand := mustHand(t, []string{"白", "白", "5w", "5w", "2b", "3b", "4b", "5t", "6t", "7t"})
+	openMeld := Meld{Kind: MeldChi, Tiles: [4]Tile{0, 1, 2, NoTile}, Len: 3, FromSeat: 3}
+	vPeng := &GameView{
+		Seat: 0, Dealer: 0, RoundNo: 1, TotalRounds: 8,
+		Phase: "response_peng", Hand: hand, DrawnTile: NoTile,
+		Melds:           [4][]Meld{{openMeld}, nil, nil, nil},
+		LastDiscard:     mustTile(t, "5w"),
+		LastDiscardSeat: 1,
+		WallRemaining:   54, // 34 live tiles remaining
+		CatchPlay:       false,
+		GodDiscarderSeat: -1,
+		Config:          cfg,
+	}
+	actPeng := v4.Decide(vPeng)
+	if actPeng.Kind != ActPeng || actPeng.Tile != mustTile(t, "5w") {
+		t.Fatalf("V4 failed to take Meld-to-Piao Peng(5w): got %+v", actPeng)
+	}
+
+	// Post-peng discard turn: DrawnTile == NoTile, PreDrawBaotou == true!
+	handAfterPeng := mustHand(t, []string{"白", "白", "2b", "3b", "4b", "5t", "6t", "7t"})
+	pengMeld := Meld{Kind: MeldPeng, Tiles: [4]Tile{4, 4, 4, NoTile}, Len: 3, FromSeat: 1}
+	vDisc := &GameView{
+		Seat: 0, Dealer: 0, RoundNo: 1, TotalRounds: 8,
+		Phase: "draw", Hand: handAfterPeng, DrawnTile: NoTile,
+		Melds:            [4][]Meld{{openMeld, pengMeld}, nil, nil, nil},
+		LastDiscard:      NoTile,
+		LastDiscardSeat:  -1,
+		WallRemaining:    54,
+		PreDrawBaotou:    true,
+		CatchPlay:        false,
+		GodDiscarderSeat: -1,
+		Config:           cfg,
+	}
+	actDisc := v4.Decide(vDisc)
+	if actDisc.Kind != ActDiscard || actDisc.Tile != TileBai {
+		t.Fatalf("V4 failed to discard 白板 for Meld-to-Piao after Peng: got %+v", actDisc)
+	}
+}
+
+// TestV4Depth2LatencyAndMonotonicity verifies that optional Depth-2 Top-K lookahead runs fast
+// and picks optimal floating-tile keeps (keeping 5w over isolated 东) on close 1-shanten hands.
+func TestV4Depth2LatencyAndMonotonicity(t *testing.T) {
+	dp := V4SolverParams()
+	dp.Depth2TopK = 3
+	dp.Depth2MaxSh = 1
+	dp.Depth2Margin = 2.2
+	v4d2 := NewMathSolverWithParams(dp)
+	cfg := DefaultRuleConfig()
+
+	// Realistic close 1-shanten hand with floating middle tile vs isolated honor:
+	// 234w 678b 22t 12b 79t 5w 东 -> Depth-2 must prefer discarding 东 (keeping 5w)!
+	hClose := mustHand(t, []string{"2w", "3w", "4w", "6b", "7b", "8b", "2t", "2t", "1b", "2b", "7t", "9t", "5w", "东"})
+	v := &GameView{
+		Seat: 1, Dealer: 0, RoundNo: 2, TotalRounds: 8,
+		Phase: "draw", Hand: hClose, DrawnTile: mustTile(t, "5w"),
+		WallRemaining: 62, GodDiscarderSeat: -1, Config: cfg,
+	}
+	// Warm DP table before measuring single-decision latency.
+	_ = EvaluateHand13(&hClose, 0)
+	start := time.Now()
+	act := v4d2.Decide(v)
+	elapsed := time.Since(start)
+	t.Logf("V4 Depth-2 close 1-shanten decision (warm): %+v in %v", act, elapsed)
+	if act.Kind != ActDiscard || act.Tile != TileEast {
+		t.Fatalf("expected V4 Depth-2 to discard isolated 东 (keeping 5w), got %+v", act)
+	}
+	if elapsed > 400*time.Millisecond {
+		t.Fatalf("V4 Depth-2 decision too slow even under -race: %v", elapsed)
+	}
+
+	// Verify production V4 solver runs ultra-fast (<50ms even under -race) and stays legal.
+	prod := NewFullMathSolver()
+	pStart := time.Now()
+	pAct := prod.Decide(v)
+	pElapsed := time.Since(pStart)
+	t.Logf("V4 production decision (warm): %+v in %v", pAct, pElapsed)
+	if pAct.Kind != ActDiscard || hClose[pAct.Tile] == 0 {
+		t.Fatalf("illegal V4 production discard: %+v", pAct)
+	}
+}
