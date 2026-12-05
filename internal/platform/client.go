@@ -21,11 +21,12 @@ import (
 )
 
 const (
-	poolSize     = 64
-	readTimeout  = 45 * time.Second
-	maxResponse  = 8 << 20
-	maxErrorBody = 64 << 10
-	clientName   = "hachimitsu-go/1"
+	poolSize          = 64
+	readTimeout       = 45 * time.Second
+	maxResponse       = 8 << 20
+	maxReplayResponse = 16 << 20
+	maxErrorBody      = 64 << 10
+	clientName        = "hachimitsu-go/1"
 )
 
 var (
@@ -252,6 +253,31 @@ func (c *Client) TestRoomGames(ctx context.Context, id string) ([]Game, error) {
 	var games roomGameList
 	err := c.json(ctx, "test.games", http.MethodGet, "/api/test-rooms/"+url.PathEscape(id)+"/games", nil, &games, nil)
 	return games, err
+}
+
+// TestRoomGameEvents downloads the full post-game replay event JSON for a finished batch.
+func (c *Client) TestRoomGameEvents(ctx context.Context, roomID string, batch int) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	release := c.cancelWhenClosed(cancel)
+	defer release()
+	path := "/api/test-rooms/" + url.PathEscape(roomID) + "/games/" + strconv.Itoa(batch) + "/events"
+	ctx, span := c.beginWire(ctx, http.MethodGet, "test.events")
+	var err error
+	defer func() { span.finish(err) }()
+	res, err := c.request(ctx, http.MethodGet, path, nil, "application/json", span, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	b, err := readBody(ctx, res, maxReplayResponse, span)
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(b)) == 0 || !json.Valid(b) {
+		err = ErrProtocol
+		return nil, err
+	}
+	return b, nil
 }
 
 type roomGameList []Game

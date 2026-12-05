@@ -496,6 +496,15 @@ func (r *Runner) followRoom(ctx context.Context, id string, private bool, rules 
 			}
 			applyRanking(lastRanking)
 			logSummary()
+			if d.Status == "finished" && r.replayDir != "" {
+				roomGames := make(map[string]bool, len(discovery.members))
+				for gid, st := range discovery.members {
+					if st == attached || st == ended {
+						roomGames[gid] = true
+					}
+				}
+				r.archiveRoomReplays(ctx, id, roomGames)
+			}
 			return summary, errors.Join(failures...)
 		case d.Status == "registering" && private && !ready:
 			readyAttempts++

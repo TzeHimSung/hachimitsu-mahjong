@@ -13,16 +13,18 @@ type Player interface {
 
 // RoundStats records detailed outcomes for one simulated round.
 type RoundStats struct {
-	Winner       int // 0..3, or -1 for exhaustive draw (流局)
-	Dealer       int
-	Fan          int
-	Delta        [4]int
-	IsBaotou     bool
-	IsQidui      bool
-	IsFourBaiban bool
-	ChainCount   int
-	ChainPiao    int
-	Turns        int
+	Winner         int // 0..3, or -1 for exhaustive draw (流局)
+	Dealer         int
+	Fan            int
+	Delta          [4]int
+	StartingJokers [4]uint8 // 白板 count dealt at round start (dealer includes 14th tile)
+	TotalJokers    [4]uint8 // 白板 count dealt + drawn during the round
+	IsBaotou       bool
+	IsQidui        bool
+	IsFourBaiban   bool
+	ChainCount     int
+	ChainPiao      int
+	Turns          int
 }
 
 // MatchStats aggregates metrics across an N-round match (e.g., 8 rounds).
@@ -103,6 +105,8 @@ func (sim *Simulator) PlayRoundWithWall(players [4]Player, wall [136]Tile, deale
 	var chainCount [4]int
 	var chainPiao [4]int
 	var preDrawBaotou [4]bool
+	var startJokers [4]uint8
+	var totalJokers [4]uint8
 
 	wallPos := 0
 	drawTile := func() Tile {
@@ -117,12 +121,21 @@ func (sim *Simulator) PlayRoundWithWall(players [4]Player, wall [136]Tile, deale
 	for range 13 {
 		for offset := range 4 {
 			s := (dealer + offset) % 4
-			hands[s][drawTile()]++
+			t := drawTile()
+			hands[s][t]++
+			if t == TileBai {
+				startJokers[s]++
+				totalJokers[s]++
+			}
 		}
 	}
 	preDrawBaotou[dealer] = EvaluateHand13(&hands[dealer], 0).Baotou
 	drawn := drawTile()
 	hands[dealer][drawn]++
+	if drawn == TileBai {
+		startJokers[dealer]++
+		totalJokers[dealer]++
+	}
 
 	turn := dealer
 	catchPlay := false
@@ -174,16 +187,18 @@ func (sim *Simulator) PlayRoundWithWall(players [4]Player, wall [136]Tile, deale
 				res := EvaluateHu(&h13, drawn, len(melds[turn]), chainCount[turn], chainPiao[turn], sim.Config)
 				if res.CanHu {
 					return RoundStats{
-						Winner:       turn,
-						Dealer:       dealer,
-						Fan:          res.Fan,
-						Delta:        WinPayoffs(turn, dealer, res.Fan, sim.Config.BaseScore),
-						IsBaotou:     res.BranchBaotou,
-						IsQidui:      res.IsQidui,
-						IsFourBaiban: res.HasFourBaiban,
-						ChainCount:   chainCount[turn],
-						ChainPiao:    chainPiao[turn],
-						Turns:        turns,
+						Winner:         turn,
+						Dealer:         dealer,
+						Fan:            res.Fan,
+						Delta:          WinPayoffs(turn, dealer, res.Fan, sim.Config.BaseScore),
+						StartingJokers: startJokers,
+						TotalJokers:    totalJokers,
+						IsBaotou:       res.BranchBaotou,
+						IsQidui:        res.IsQidui,
+						IsFourBaiban:   res.HasFourBaiban,
+						ChainCount:     chainCount[turn],
+						ChainPiao:      chainPiao[turn],
+						Turns:          turns,
 					}
 				}
 			}
@@ -204,6 +219,9 @@ func (sim *Simulator) PlayRoundWithWall(players [4]Player, wall [136]Tile, deale
 				preDrawBaotou[turn] = EvaluateHand13(&hands[turn], len(melds[turn])).Baotou
 				drawn = drawTile()
 				hands[turn][drawn]++
+				if drawn == TileBai {
+					totalJokers[turn]++
+				}
 				continue
 			}
 			act = Action{Kind: ActDiscard, Tile: safeDefaultDiscard(&hands[turn], drawn, restricted)}
@@ -301,6 +319,9 @@ func (sim *Simulator) PlayRoundWithWall(players [4]Player, wall [136]Tile, deale
 					preDrawBaotou[s] = EvaluateHand13(&hands[s], len(melds[s])).Baotou
 					drawn = drawTile()
 					hands[s][drawn]++
+					if drawn == TileBai {
+						totalJokers[s]++
+					}
 					turn = s
 					claimed = true
 					break
@@ -371,12 +392,21 @@ func (sim *Simulator) PlayRoundWithWall(players [4]Player, wall [136]Tile, deale
 		// Nobody claimed: advance to next seat and draw from live wall.
 		if liveRem() <= 0 {
 			// Exhaustive draw (流局): 0 points, dealer stays dealer.
-			return RoundStats{Winner: -1, Dealer: dealer, Turns: turns}
+			return RoundStats{
+				Winner:         -1,
+				Dealer:         dealer,
+				StartingJokers: startJokers,
+				TotalJokers:    totalJokers,
+				Turns:          turns,
+			}
 		}
 		turn = (turn + 1) % 4
 		preDrawBaotou[turn] = EvaluateHand13(&hands[turn], len(melds[turn])).Baotou
 		drawn = drawTile()
 		hands[turn][drawn]++
+		if drawn == TileBai {
+			totalJokers[turn]++
+		}
 	}
 }
 
