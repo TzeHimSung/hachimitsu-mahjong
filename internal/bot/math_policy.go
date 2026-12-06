@@ -34,8 +34,9 @@ type TableStats struct {
 
 // wireMeld mirrors the server's snapshot.melds[seat][i] JSON object.
 type wireMeld struct {
-	Kind  string   `json:"kind"`
-	Tiles []string `json:"tiles"`
+	Kind     string   `json:"kind"`
+	Tiles    []string `json:"tiles"`
+	FromSeat *int     `json:"from_seat,omitempty"`
 }
 
 func parsePlatformMelds(raw [][]json.RawMessage) (out [4][]mathai.Meld, totalTiles int, ok bool) {
@@ -51,7 +52,11 @@ func parsePlatformMelds(raw [][]json.RawMessage) (out [4][]mathai.Meld, totalTil
 				ok = false
 				continue
 			}
-			m := mathai.Meld{FromSeat: -1}
+			fromSeat := int8(-1)
+			if wm.FromSeat != nil && *wm.FromSeat >= 0 && *wm.FromSeat <= 3 {
+				fromSeat = int8(*wm.FromSeat)
+			}
+			m := mathai.Meld{FromSeat: fromSeat}
 			switch wm.Kind {
 			case "chi":
 				m.Kind = mathai.MeldChi

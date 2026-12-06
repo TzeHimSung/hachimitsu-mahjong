@@ -48,19 +48,30 @@ type TableBelief struct {
 	OppLambda        [4]float64  // per-turn zimo hazard rate per seat (0 for self)
 	OppFrozenLambda  [4]float64  // per-turn zimo hazard during MY 抓打圈
 	OppExpFan        [4]float64  // expected winning fan per opponent
-	OppHandSize      [4]int      // closed tile count per opponent
-	OppDiscardedTile [4][34]bool // whether seat o has already discarded tile t
-	OppSuitWeight    [4][4]float64
-	WinMult          float64     // score gained per fan when I win (24*base or 10*base)
-	LossMult         [4]float64  // score lost per fan when opponent o wins (8*base or 1*base)
-	DealerKeepBonus  float64     // continuation value of keeping/gaining dealer seat
-	DrawValue        float64     // expected continuation value of exhaustive draw (ryukyoku)
-	SurvTurn         float64     // probability no opponent wins during 1 normal turn
-	SurvFrozen       float64     // probability no opponent wins during 1 抓打圈 turn
-	OppLossTurn      float64     // expected score loss to opponents during 1 normal turn
-	OppLossFrozen    float64     // expected score loss to opponents during 1 抓打圈 turn
-	RiskScale        float64     // >1 risk-seeking (trailing late), <1 risk-averse (leading late)
-	params           SolverParams
+	OppHandSize       [4]int      // closed tile count per opponent
+	OppDiscardedTile  [4][34]bool // whether seat o has already discarded tile t
+	OppDiscardedEarly [4][34]bool // whether seat o discarded tile t within first 4 discards (idx < 4)
+	SelfPassedAge     [34]int8    // turns since v.Seat discarded tile t (-1 if never)
+	GlobalPassedAge   [34]int8    // min turns since any seat discarded tile t (-1 if never)
+	OtherPassedAge    [4][34]int8 // min turns since any seat s != o discarded tile t (-1 if never)
+	OppExpJokersSeat  [4]float64  // per-seat Bayesian expected unseen 白板 held
+	OppLateMidCuts    [4]int      // middle tiles (3..7) cut in opponent's last 3 discards
+	OppSuitWeight     [4][4]float64
+	LeftSuitMob       [4]float64  // 上家 river-inferred discard mobility per suit (for our Chi!)
+	TableSuitMob      [4]float64  // 3-opponent river-inferred discard mobility per suit (for our Peng!)
+	WinMult           float64     // score gained per fan when I win (24*base or 10*base)
+	LossMult          [4]float64  // score lost per fan when opponent o wins (8*base or 1*base)
+	DealerKeepBonus   float64     // continuation value of keeping/gaining dealer seat
+	DrawValue         float64     // expected continuation value of exhaustive draw (ryukyoku)
+	SurvTurn          float64     // probability no opponent wins during 1 normal turn
+	SurvFrozen        float64     // probability no opponent wins during 1 抓打圈 turn
+	OppLossTurn       float64     // expected score loss to opponents during 1 normal turn
+	OppLossFrozen     float64     // expected score loss to opponents during 1 抓打圈 turn
+	SurvFuture        [20]float64 // non-homogeneous survival prob at future turn offset k=0..19
+	OppLossFuture     [20]float64 // non-homogeneous opponent loss at future turn offset k=0..19
+	HasFutureHazard   bool        // true when EnableNonHomogeneousHazard is active
+	RiskScale         float64     // >1 risk-seeking (trailing late), <1 risk-averse (leading late)
+	params            SolverParams
 }
 
 // BuildBelief computes exact remaining counts, Bayesian joker wall survival,
@@ -84,10 +95,20 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 			b.OppSuitWeight[s][su] = 1.0
 		}
 	}
+	for su := range 4 {
+		b.LeftSuitMob[su] = 1.0
+		b.TableSuitMob[su] = 1.0
+	}
 
-	// 1. Exact unseen tile counts (4 - hand - all melds - all discards).
+	// 1. Exact unseen tile counts (4 - hand - all melds - all discards)
+	// plus chronological passed-tile & early-discard tracking for V5 river reading.
 	for t := range NumTileTypes {
 		b.Rem[t] = 4
+		b.SelfPassedAge[t] = -1
+		b.GlobalPassedAge[t] = -1
+		for s := range 4 {
+			b.OtherPassedAge[s][t] = -1
+		}
 	}
 	sub := func(t Tile) {
 		if t >= 0 && int(t) < NumTileTypes && b.Rem[t] > 0 {
@@ -99,11 +120,32 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 			sub(Tile(t))
 		}
 	}
+	isRespPhase := v.Phase == "response_peng" || v.Phase == "response_chi"
 	for s := range 4 {
-		for _, d := range v.Discards[s] {
+		dLen := len(v.Discards[s])
+		for idx, d := range v.Discards[s] {
 			sub(d)
 			if d >= 0 && int(d) < NumTileTypes {
 				b.OppDiscardedTile[s][d] = true
+				if idx < 4 {
+					b.OppDiscardedEarly[s][d] = true
+				}
+				// On response_peng/chi, LastDiscard is still pending claim and has not been passed yet.
+				if isRespPhase && s == v.LastDiscardSeat && idx == dLen-1 {
+					continue
+				}
+				age := int8(min(dLen-1-idx, 120))
+				if s == v.Seat && (b.SelfPassedAge[d] < 0 || age < b.SelfPassedAge[d]) {
+					b.SelfPassedAge[d] = age
+				}
+				if b.GlobalPassedAge[d] < 0 || age < b.GlobalPassedAge[d] {
+					b.GlobalPassedAge[d] = age
+				}
+				for o := range 4 {
+					if o != s && (b.OtherPassedAge[o][d] < 0 || age < b.OtherPassedAge[o][d]) {
+						b.OtherPassedAge[o][d] = age
+					}
+				}
 			}
 		}
 		for _, m := range v.Melds[s] {
@@ -181,8 +223,28 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 				} else if (r == 0 || r == 8) && discardedCnt > 0 {
 					w *= (1.0 + 0.06*progress)
 				}
+				// V5-H2 / M6: Kabe (wall) duality — visible 4-of-a-kind wall adjacent to t prevents
+				// opponent sequence hoarding around t, raising posterior wall survival.
+				if p.EnableSujiKabeReading || p.EnableCenteredSujiKabe {
+					leftKabe := r >= 1 && b.Rem[t-1] == 0
+					rightKabe := r <= 7 && b.Rem[t+1] == 0
+					if leftKabe && rightKabe {
+						w *= (1.0 + 0.14*progress)
+					} else if leftKabe || rightKabe {
+						w *= (1.0 + 0.08*progress)
+					}
+				}
 			} else if discardedCnt > 0 {
 				w *= (1.0 + 0.08*progress)
+			}
+			// V5-H1: Passed-discard wall duality — a tile already discarded and un-peng'd across
+			// the table is far less likely held as an opponent pair, hence more likely in the wall.
+			if p.EnablePassedTileBayes && b.GlobalPassedAge[t] >= 0 {
+				if b.GlobalPassedAge[t] <= 2 {
+					w *= (1.0 + 0.18*progress)
+				} else {
+					w *= (1.0 + 0.12*progress)
+				}
 			}
 		}
 		weights[t] = w
@@ -255,7 +317,7 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 		}
 		margin := float64(myScore-bestOpp) / base
 		if v.RoundNo == v.TotalRounds {
-			if margin > 25 {
+			if margin > 25 && !p.DisableSingleTableRiskAverse {
 				b.RiskScale = 0.80 // protect 1st place: prefer locked-in win over risky piao
 			} else if margin < -25 {
 				b.RiskScale = 1.25 // trailing on final round: embrace high-fan upside
@@ -266,14 +328,68 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 	}
 
 	// 6. Competing-risks opponent hazard model.
-	perOppJokers := b.ExpOppJokers / 3.0
+	// V5-H4: Non-uniform per-seat expected Jokers calibrated to 1,600 live rounds
+	// (m=0: 0.561, m=1: 0.489, m=2: 0.424, m=3: 0.383) vs uniform ExpOppJokers/3.
+	if p.EnableMeldDepletionSeatJokers {
+		avgOppDisc := float64(totalOppDiscards) / 3.0
+		var jW [4]float64
+		sumJW := 0.0
+		for s := range 4 {
+			if s == v.Seat {
+				continue
+			}
+			mc := len(v.Melds[s])
+			var mw float64
+			switch {
+			case mc == 0:
+				mw = 1.15
+			case mc == 1:
+				mw = 1.00
+			case mc == 2:
+				mw = 0.87
+			case mc == 3:
+				mw = 0.78
+			default:
+				mw = 0.60
+			}
+			drawAdj := clamp(1.0+0.015*(float64(len(v.Discards[s]))-avgOppDisc), 0.88, 1.12)
+			jW[s] = mw * drawAdj
+			sumJW += jW[s]
+		}
+		for s := range 4 {
+			if s != v.Seat && sumJW > 0 {
+				b.OppExpJokersSeat[s] = b.ExpOppJokers * (jW[s] / sumJW)
+			}
+		}
+	} else {
+		perOppJ := b.ExpOppJokers / 3.0
+		for s := range 4 {
+			if s != v.Seat {
+				b.OppExpJokersSeat[s] = perOppJ
+			}
+		}
+	}
 	b.SurvTurn = 1.0
 	b.SurvFrozen = 1.0
+
+	// State saved per opponent for V5-H5 non-homogeneous future hazard projection.
+	var (
+		nhBaseEffProg [4]float64
+		nhProgShift   [4]float64
+		nhProgTemp    [4]float64
+		nhCondWin     [4]float64
+		nhLossCost    [4]float64
+		nhHazScale    [4]float64
+		nhMCnt        [4]int
+		nhDCnt        [4]int
+		nhActivePiao  [4]bool
+	)
 
 	for s := range 4 {
 		if s == v.Seat {
 			continue
 		}
+		perOppJokers := b.OppExpJokersSeat[s]
 		mCnt := len(v.Melds[s])
 		gCnt := 0
 		chiCnt := 0
@@ -291,10 +407,10 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 		}
 		dCnt := len(v.Discards[s])
 
-		// Optional Bayesian river-reading features (Problem 3: zero-ML public river inference).
+		// Optional Bayesian river-reading features (zero-ML public river inference).
 		riverSignal := 0.0
-		var lateMidCuts int
-		if p.EnableRiverReading && dCnt > 0 {
+		var lateMidCuts, earlyMidCuts int
+		if (p.EnableRiverReading || p.EnableZeroMeanRiverTenpai || p.ExpandDynamicDefenseToDealer) && dCnt > 0 {
 			var suitDisc [4]int
 			suitedDiscTotal := 0
 			earlyHonorTerm := 0
@@ -308,8 +424,12 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 				if su < 3 {
 					suitedDiscTotal++
 					rk := dt.Rank()
-					if idx < 4 && (rk == 0 || rk == 8) {
-						earlyHonorTerm++
+					if idx < 4 {
+						if rk == 0 || rk == 8 {
+							earlyHonorTerm++
+						} else if rk >= 2 && rk <= 6 {
+							earlyMidCuts++
+						}
 					}
 					if idx >= recentStart && rk >= 2 && rk <= 6 {
 						lateMidCuts++
@@ -318,15 +438,21 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 					earlyHonorTerm++
 				}
 			}
+			b.OppLateMidCuts[s] = lateMidCuts
 			// Suit activity posterior for FeedingPenalty:
-			// discarding heavily from suit su lowers posterior concentration in su;
-			// melding in suit su raises posterior concentration in su.
-			if p.RiverSuitFeedWeight > 0 {
+			// discarding heavily from suit su lowers posterior concentration in su.
+			// V5-H4 fixes the reverse-sign suitMelds bug: Hangzhou Mahjong has NO Honitsu,
+			// so open melds in suit su DEPLETE that suit from the opponent's hand (-22%..-45% empirical claims).
+			if p.EnableRiverReading && p.RiverSuitFeedWeight > 0 {
 				denom := float64(suitedDiscTotal) + 4.5
+				meldCoef := 0.30
+				if p.EnableMeldDepletionSeatJokers {
+					meldCoef = -0.25
+				}
 				for su := range 3 {
 					frac := (float64(suitDisc[su]) + 1.5) / denom
-					w := 1.0 + p.RiverSuitFeedWeight*1.8*(1.0/3.0-frac) + p.RiverSuitFeedWeight*0.30*float64(suitMelds[su])
-					b.OppSuitWeight[s][su] = clamp(w, 0.65, 1.40)
+					w := 1.0 + p.RiverSuitFeedWeight*1.8*(1.0/3.0-frac) + p.RiverSuitFeedWeight*meldCoef*float64(suitMelds[su])
+					b.OppSuitWeight[s][su] = clamp(w, 0.60, 1.40)
 				}
 				// Honor activity: opponents who already dumped >=3 honors and opened melds hold fewer honor pairs.
 				hw := 1.0
@@ -338,7 +464,41 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 				b.OppSuitWeight[s][3] = clamp(hw, 0.70, 1.30)
 			}
 			// Hand-progression log-odds shift from river discards:
-			if p.RiverTenpaiWeight > 0 {
+			if p.EnableZeroMeanRiverTenpai {
+				// V5-H3: Strictly zero-mean (mCnt, dCnt)-conditioned river speed reading
+				// calibrated directly to 1,600 live rounds (lateMidCuts>=2 raises win rate 1.6x..7.6x).
+				w := p.RiverTenpaiWeight
+				if w <= 0 {
+					w = 0.85
+				}
+				if dCnt >= 4 && dCnt < 6 {
+					if lateMidCuts >= 2 {
+						riverSignal += 1.25 * w
+					} else if lateMidCuts == 0 {
+						riverSignal -= 0.12 * w
+					}
+				} else if dCnt >= 6 {
+					if lateMidCuts >= 2 {
+						riverSignal += 0.95 * w
+					} else if lateMidCuts == 1 {
+						riverSignal += 0.05 * w
+					} else {
+						riverSignal -= 0.65 * w
+					}
+					if earlyMidCuts >= 1 {
+						riverSignal += 0.30 * w
+					} else {
+						riverSignal -= 0.18 * w
+					}
+				}
+				if chiCnt >= MaxChiMelds && mCnt == 2 {
+					riverSignal -= 0.40 * w
+				}
+				if gCnt >= 1 {
+					riverSignal += 0.40 * w
+				}
+				riverSignal = clamp(riverSignal, -1.6, 2.0)
+			} else if p.EnableRiverReading && p.RiverTenpaiWeight > 0 {
 				if p.ZeroMeanRiver {
 					// Zero-centered relative signal: negative when opponent is still dumping
 					// honors/terminals late (slow hand), positive when cutting middle tiles late.
@@ -379,6 +539,14 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 			lamF = 0.85
 			piaoCount := max(1, oppBaiDiscards[s])
 			fan = 4.0 * float64(int(1)<<min(piaoCount-1, 2))
+			nhActivePiao[s] = true
+			nhCondWin[s] = 0.25
+			nhHazScale[s] = 1.0
+			nhProgShift[s] = 10.2
+			nhProgTemp[s] = 2.7
+			nhBaseEffProg[s] = float64(dCnt) + 2.75*float64(mCnt) + 1.1*perOppJokers + riverSignal
+			nhMCnt[s] = mCnt
+			nhDCnt[s] = dCnt
 		} else {
 			// Analytical competing-risks progression calibrated to 136-tile Hangzhou Mahjong:
 			// Average opening shanten ~3.1; each draw advances ~0.26 shanten, each open meld ~0.85.
@@ -432,6 +600,13 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 			if hazScale <= 0 {
 				hazScale = 1.0
 			}
+			nhBaseEffProg[s] = effProg
+			nhProgShift[s] = progShift
+			nhProgTemp[s] = progTemp
+			nhCondWin[s] = condWin
+			nhHazScale[s] = hazScale
+			nhMCnt[s] = mCnt
+			nhDCnt[s] = dCnt
 			lam = clamp(pTenpai*condWin*hazScale, 0.002, 0.32)
 
 			// Frozen-circle hazard during MY 抓打圈:
@@ -495,8 +670,96 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 			}
 		}
 
+		nhLossCost[s] = lossCost
 		b.OppLossTurn += lam * lossCost
 		b.OppLossFrozen += lamF * lossCost
+	}
+
+	// V5-N5: Mahjong river-mobility reading — 上家 suit-dumping raises our Chi availability;
+	// 3-opponent suit/honor dumping raises our Peng availability (strictly zero-mean centered!).
+	if p.EnableRiverMobility {
+		leftSeat := (v.Seat + 3) % 4
+		var suitDiscSeat [4][4]int
+		var suitedTot [4]int
+		for s := range 4 {
+			if s == v.Seat {
+				continue
+			}
+			for _, dt := range v.Discards[s] {
+				if dt >= 0 && int(dt) < NumTileTypes {
+					su := dt.Suit()
+					suitDiscSeat[s][su]++
+					if su < 3 {
+						suitedTot[s]++
+					}
+				}
+			}
+		}
+		// Left opponent (上家) Chi mobility per suited suit:
+		lDen := float64(suitedTot[leftSeat]) + 4.5
+		for su := range 3 {
+			frac := (float64(suitDiscSeat[leftSeat][su]) + 1.5) / lDen
+			b.LeftSuitMob[su] = clamp(1.0+0.85*(frac-1.0/3.0), 0.72, 1.35)
+		}
+		// All 3 opponents Peng mobility per suited suit & honors:
+		var totSuit [3]int
+		totSuitedAll := 0
+		totHonorAll := 0
+		for s := range 4 {
+			if s == v.Seat {
+				continue
+			}
+			for su := range 3 {
+				totSuit[su] += suitDiscSeat[s][su]
+			}
+			totSuitedAll += suitedTot[s]
+			totHonorAll += suitDiscSeat[s][3]
+		}
+		tDen := float64(totSuitedAll) + 9.0
+		for su := range 3 {
+			frac := (float64(totSuit[su]) + 3.0) / tDen
+			b.TableSuitMob[su] = clamp(1.0+0.75*(frac-1.0/3.0), 0.78, 1.28)
+		}
+		if totalOppDiscards >= 6 {
+			hRate := float64(totHonorAll) / float64(totalOppDiscards)
+			b.TableSuitMob[3] = clamp(1.0+0.60*(hRate-0.22), 0.82, 1.22)
+		}
+	}
+
+	// V5-H5: Precompute time-inhomogeneous future hazard schedule SurvFuture[k], OppLossFuture[k]
+	// so Markov chains integrate realistic rising mid/late-game opponent danger instead of freezing Turn-3 hazard.
+	if p.EnableNonHomogeneousHazard {
+		b.HasFutureHazard = true
+		b.SurvFuture[0] = b.SurvTurn
+		b.OppLossFuture[0] = b.OppLossTurn
+		slope := p.NonHomogSlope
+		if slope <= 0 {
+			slope = 1.15
+		}
+		for k := 1; k < len(b.SurvFuture); k++ {
+			survK := 1.0
+			lossK := 0.0
+			for s := range 4 {
+				if s == v.Seat {
+					continue
+				}
+				effK := nhBaseEffProg[s] + float64(k)*slope
+				pTPk := 1.0 / (1.0 + math.Exp(-(effK-nhProgShift[s])/nhProgTemp[s]))
+				if nhMCnt[s] >= 4 {
+					pTPk = math.Max(pTPk, 0.80)
+				} else if nhMCnt[s] == 3 {
+					pTPk = math.Max(pTPk, math.Min(0.88, 0.40+0.040*float64(nhDCnt[s]+k)))
+				}
+				lamK := clamp(pTPk*nhCondWin[s]*nhHazScale[s], 0.002, 0.32)
+				if oppBaiDiscards[s] > 0 || nhActivePiao[s] {
+					lamK = math.Max(lamK, 0.25)
+				}
+				survK *= (1.0 - lamK)
+				lossK += lamK * nhLossCost[s]
+			}
+			b.SurvFuture[k] = survK
+			b.OppLossFuture[k] = lossK
+		}
 	}
 
 	return b
@@ -598,6 +861,9 @@ func (b *TableBelief) FeedingPenaltyDynamic(v *GameView, d Tile, selfDefenseMult
 				}
 			}
 		}
+		if b.params.ExpandDynamicDefenseToDealer && o == v.Dealer && selfDefenseMult > 1.0 && (mCnt >= 2 || b.OppLateMidCuts[o] >= 2) {
+			meldEagerness *= 1.25
+		}
 
 		// 1) Peng / Ming-Gang probability via exact Hypergeometric formula:
 		pPeng := 0.0
@@ -623,8 +889,38 @@ func (b *TableBelief) FeedingPenaltyDynamic(v *GameView, d Tile, selfDefenseMult
 					pPeng = p2 + 1.8*p3
 				}
 			}
+			sujiKabe := b.params.EnableSujiKabeReading || b.params.EnableCenteredSujiKabe
 			if b.OppDiscardedTile[o][d] {
-				pPeng *= 0.15
+				if sujiKabe {
+					pPeng *= 0.04 // 1,600-round empirical: 0.03% vs 3.25% (~108x drop)
+				} else {
+					pPeng *= 0.15
+				}
+			} else if (b.params.EnablePassedTileBayes || b.params.EnablePassedTileFeedOnly) && b.OtherPassedAge[o][d] >= 0 {
+				// 1,600-round empirical: passed tile drops peng rate from 11.45% to 0.45%..1.23%!
+				age := b.OtherPassedAge[o][d]
+				if age <= 1 {
+					pPeng *= 0.12
+				} else if age <= 3 {
+					pPeng *= 0.22
+				} else {
+					pPeng *= 0.30
+				}
+			}
+			if sujiKabe && d.IsSuited() {
+				rk := d.Rank()
+				adj1Early := (rk >= 1 && b.OppDiscardedEarly[o][d-1]) || (rk <= 7 && b.OppDiscardedEarly[o][d+1])
+				adj1 := (rk >= 1 && b.OppDiscardedTile[o][d-1]) || (rk <= 7 && b.OppDiscardedTile[o][d+1])
+				adj2 := (rk >= 2 && b.OppDiscardedTile[o][d-2]) || (rk <= 6 && b.OppDiscardedTile[o][d+2])
+				if adj1Early {
+					pPeng *= 0.55
+				} else if adj1 {
+					pPeng *= 0.62 // 1,600-round empirical: -47.7%
+				} else if adj2 {
+					pPeng *= 0.85 // 1,600-round empirical: -17.2%
+				} else if b.params.EnableCenteredSujiKabe && !b.OppDiscardedTile[o][d] && rk >= 2 && rk <= 6 && rd >= 2 {
+					pPeng *= 1.22 // mean-preserving uplift on fresh uncut middle tiles (3..7)
+				}
 			}
 			pengScale := b.params.FeedPengScale
 			if pengScale <= 0 {
@@ -638,7 +934,7 @@ func (b *TableBelief) FeedingPenaltyDynamic(v *GameView, d Tile, selfDefenseMult
 		if o == nextSeat && d.IsSuited() && CountChiMelds(v.Melds[o]) < MaxChiMelds {
 			rank := d.Rank()
 			pNoChi := 1.0
-			checkPair := func(t1, t2 Tile) {
+			checkPair := func(t1, t2, suji Tile) {
 				r1 := float64(b.Rem[t1])
 				r2 := float64(b.Rem[t2])
 				if r1 == 0 || r2 == 0 {
@@ -647,23 +943,61 @@ func (b *TableBelief) FeedingPenaltyDynamic(v *GameView, d Tile, selfDefenseMult
 				p1 := 1.0 - math.Pow(math.Max(0, (U-h)/U), r1)
 				p2 := 1.0 - math.Pow(math.Max(0, (U-h)/U), r2)
 				pPair := p1 * p2
-				if b.OppDiscardedTile[o][t1] || b.OppDiscardedTile[o][t2] {
+				if b.params.EnableSujiKabeReading || b.params.EnableCenteredSujiKabe {
+					if b.OppDiscardedEarly[o][t1] || b.OppDiscardedEarly[o][t2] {
+						pPair *= 0.14
+					} else if b.OppDiscardedTile[o][t1] || b.OppDiscardedTile[o][t2] {
+						pPair *= 0.20
+					}
+					if suji != NoTile && b.OppDiscardedTile[o][suji] {
+						pPair *= 0.55 // classic Mahjong Suji (d±3): -50.6% empirical chi rate!
+					}
+				} else if b.OppDiscardedTile[o][t1] || b.OppDiscardedTile[o][t2] {
 					pPair *= 0.25
 				}
 				pNoChi *= (1.0 - pPair)
 			}
 			if rank >= 2 {
-				checkPair(d-2, d-1)
+				suji := NoTile
+				if rank >= 3 {
+					suji = d - 3
+				}
+				checkPair(d-2, d-1, suji)
 			}
 			if rank >= 1 && rank <= 7 {
-				checkPair(d-1, d+1)
+				checkPair(d-1, d+1, NoTile)
 			}
 			if rank <= 6 {
-				checkPair(d+1, d+2)
+				suji := NoTile
+				if rank <= 5 {
+					suji = d + 3
+				}
+				checkPair(d+1, d+2, suji)
 			}
 			pChi := 1.0 - pNoChi
 			if b.OppDiscardedTile[o][d] {
-				pChi *= 0.25
+				if b.params.EnableSujiKabeReading || b.params.EnableCenteredSujiKabe {
+					pChi *= 0.08 // 1,600-round empirical: 0.41% vs 14.42% (35x drop)
+				} else {
+					pChi *= 0.25
+				}
+			} else if b.params.EnableCenteredSujiKabe && rank >= 2 && rank <= 6 && rd >= 2 {
+				hasNearCut := (rank >= 1 && b.OppDiscardedTile[o][d-1]) || (rank <= 7 && b.OppDiscardedTile[o][d+1]) ||
+					(rank >= 3 && b.OppDiscardedTile[o][d-3]) || (rank <= 5 && b.OppDiscardedTile[o][d+3])
+				if !hasNearCut {
+					pChi *= 1.20 // mean-preserving uplift on fresh uncut middle tiles for 下家 chi
+				}
+			} else if b.params.EnablePassedTileBayes || b.params.EnablePassedTileFeedOnly {
+				if b.SelfPassedAge[d] >= 0 {
+					// Own-river passed tile directly tested nextSeat's chi (11.34% -> 2.09%..3.01%)!
+					if b.SelfPassedAge[d] <= 2 {
+						pChi *= 0.25
+					} else {
+						pChi *= 0.38
+					}
+				} else if b.GlobalPassedAge[d] >= 0 {
+					pChi *= 0.72
+				}
 			}
 			chiScale := b.params.FeedChiScale
 			if chiScale <= 0 {

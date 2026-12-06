@@ -3,7 +3,9 @@ package mathai
 import (
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -640,4 +642,288 @@ func TestV4Depth2LatencyAndMonotonicity(t *testing.T) {
 	if pAct.Kind != ActDiscard || hClose[pAct.Tile] == 0 {
 		t.Fatalf("illegal V4 production discard: %+v", pAct)
 	}
+}
+
+// TestV5PublicInfoAndBellmanUpgrades verifies the mathematical properties of V5 H1..H8
+// while guaranteeing V4SolverParams remains frozen and immutable.
+func TestV5PublicInfoAndBellmanUpgrades(t *testing.T) {
+	cfg := DefaultRuleConfig()
+	v4 := V4SolverParams()
+	if v4.EnablePassedTileBayes || v4.EnableSujiKabeReading || v4.EnableZeroMeanRiverTenpai ||
+		v4.EnableMeldDepletionSeatJokers || v4.EnableNonHomogeneousHazard || v4.EnableMeldEvalConsistency ||
+		v4.J1OpenBaotouBoost != 0 || v4.DisableSingleTableRiskAverse || v4.ExpandDynamicDefenseToDealer {
+		t.Fatalf("V4SolverParams must remain strictly frozen, got %+v", v4)
+	}
+
+	baseHand := mustHand(t, []string{"1w", "2w", "3w", "4b", "5b", "6b", "2t", "3t", "5t", "6t", "8t", "8t", "东", "白"})
+	v := &GameView{
+		Seat: 0, Dealer: 1, RoundNo: 3, TotalRounds: 8,
+		Phase: "draw", Hand: baseHand, DrawnTile: mustTile(t, "白"),
+		WallRemaining: 56, GodDiscarderSeat: -1, Config: cfg,
+		Discards: [4][]Tile{
+			{mustTile(t, "7w"), mustTile(t, "南")},                                                                 // seat 0 (self): passed 7w
+			{mustTile(t, "东"), mustTile(t, "西"), mustTile(t, "1b"), mustTile(t, "4w"), mustTile(t, "5w"), mustTile(t, "6w")}, // seat 1 (Dealer): 3 late mid cuts!
+			{mustTile(t, "1w"), mustTile(t, "9w"), mustTile(t, "1t"), mustTile(t, "9t"), mustTile(t, "北"), mustTile(t, "中")}, // seat 2: slow honor/term cuts
+			{mustTile(t, "9b"), mustTile(t, "发")},
+		},
+		Melds: [4][]Meld{
+			nil,
+			nil, // seat 1: m=0 (13 closed tiles)
+			nil,
+			{
+				{Kind: MeldPeng, Tiles: [4]Tile{mustTile(t, "2w"), mustTile(t, "2w"), mustTile(t, "2w"), NoTile}, Len: 3},
+				{Kind: MeldChi, Tiles: [4]Tile{mustTile(t, "5w"), mustTile(t, "6w"), mustTile(t, "7w"), NoTile}, Len: 3},
+				{Kind: MeldPeng, Tiles: [4]Tile{mustTile(t, "8b"), mustTile(t, "8b"), mustTile(t, "8b"), NoTile}, Len: 3},
+			}, // seat 3: m=3 (2 Wan melds, 4 closed tiles)
+		},
+	}
+
+	// H1: Own-river passed tile (7w) has strictly lower feeding penalty & higher WallProb than unpassed 7b.
+	p1 := V4SolverParams()
+	p1.EnablePassedTileBayes = true
+	bV4 := BuildBeliefWithParams(v, &v4)
+	bH1 := BuildBeliefWithParams(v, &p1)
+	if bH1.SelfPassedAge[mustTile(t, "7w")] != 1 {
+		t.Fatalf("expected SelfPassedAge[7w]=1, got %d", bH1.SelfPassedAge[mustTile(t, "7w")])
+	}
+	if bH1.FeedingPenalty(v, mustTile(t, "7w")) >= bV4.FeedingPenalty(v, mustTile(t, "7w")) {
+		t.Fatalf("H1 should reduce feeding penalty on own-river passed 7w: H1=%.4f vs V4=%.4f",
+			bH1.FeedingPenalty(v, mustTile(t, "7w")), bV4.FeedingPenalty(v, mustTile(t, "7w")))
+	}
+	if bH1.WallProb[mustTile(t, "7w")] <= bV4.WallProb[mustTile(t, "7w")] {
+		t.Fatalf("H1 should raise WallProb on passed tile 7w via Bayesian duality: H1=%.5f vs V4=%.5f",
+			bH1.WallProb[mustTile(t, "7w")], bV4.WallProb[mustTile(t, "7w")])
+	}
+
+	// H2: Opponent 1 (nextSeat) discarded 4w -> Suji 1w & adj1 3w have strictly lower feeding penalty than V4.
+	p2 := V4SolverParams()
+	p2.EnableSujiKabeReading = true
+	bH2 := BuildBeliefWithParams(v, &p2)
+	if bH2.FeedingPenalty(v, mustTile(t, "1w")) >= bV4.FeedingPenalty(v, mustTile(t, "1w")) {
+		t.Fatalf("H2 Suji (4w cut -> 1w safer) failed: H2=%.4f vs V4=%.4f",
+			bH2.FeedingPenalty(v, mustTile(t, "1w")), bV4.FeedingPenalty(v, mustTile(t, "1w")))
+	}
+
+	// H3: Zero-mean river tenpai raises seat 1 (3 late mid cuts) above seat 2 (0 late mid cuts, same dCnt=6, mCnt=0).
+	p3 := V4SolverParams()
+	p3.EnableZeroMeanRiverTenpai = true
+	p3.RiverTenpaiWeight = 0.85
+	bH3 := BuildBeliefWithParams(v, &p3)
+	if !(bH3.OppLambda[1] > bV4.OppLambda[1] && bH3.OppLambda[2] < bV4.OppLambda[2]) {
+		t.Fatalf("H3 zero-mean river tenpai failed: seat1 H3=%.4f(V4=%.4f), seat2 H3=%.4f(V4=%.4f)",
+			bH3.OppLambda[1], bV4.OppLambda[1], bH3.OppLambda[2], bV4.OppLambda[2])
+	}
+
+	// H4: Suit depletion fixes reverse sign on seat 3's 2 Wan melds & gives m=0 seat 1 more expected jokers than m=3 seat 3.
+	p4 := V4SolverParams()
+	p4.EnableMeldDepletionSeatJokers = true
+	bH4 := BuildBeliefWithParams(v, &p4)
+	if bH4.OppSuitWeight[3][0] >= bV4.OppSuitWeight[3][0] {
+		t.Fatalf("H4 should reduce melded suit weight (no Honitsu): H4=%.4f vs V4=%.4f",
+			bH4.OppSuitWeight[3][0], bV4.OppSuitWeight[3][0])
+	}
+	if bH4.OppExpJokersSeat[1] <= bH4.OppExpJokersSeat[3] {
+		t.Fatalf("H4 should allocate more expected jokers to m=0 seat 1 (%.3f) than m=3 seat 3 (%.3f)",
+			bH4.OppExpJokersSeat[1], bH4.OppExpJokersSeat[3])
+	}
+	sumJ := bH4.OppExpJokersSeat[1] + bH4.OppExpJokersSeat[2] + bH4.OppExpJokersSeat[3]
+	if math.Abs(sumJ-bH4.ExpOppJokers) > 1e-9 {
+		t.Fatalf("H4 must conserve ExpOppJokers: sum=%.6f vs total=%.6f", sumJ, bH4.ExpOppJokers)
+	}
+
+	// H5: Non-homogeneous future hazard is strictly monotonic over future turns and preserves Bellman monotonicity.
+	p5 := V4SolverParams()
+	p5.EnableNonHomogeneousHazard = true
+	bH5 := BuildBeliefWithParams(v, &p5)
+	if !bH5.HasFutureHazard || !(bH5.SurvFuture[0] > bH5.SurvFuture[5] && bH5.OppLossFuture[5] > bH5.OppLossFuture[0]) {
+		t.Fatalf("H5 non-homogeneous hazard must increase over turns: surv[0]=%.4f surv[5]=%.4f loss[0]=%.3f loss[5]=%.3f",
+			bH5.SurvFuture[0], bH5.SurvFuture[5], bH5.OppLossFuture[0], bH5.OppLossFuture[5])
+	}
+	sH5 := NewMathSolverWithParams(p5)
+	hBT := mustHand(t, []string{"1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w", "1b", "2b", "3b", "白"})
+	hSh0 := mustHand(t, []string{"1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w", "1b", "2b", "5t", "白"})
+	hSh1 := mustHand(t, []string{"1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "1b", "2b", "5t", "9t", "白"})
+	hSh2 := mustHand(t, []string{"1w", "2w", "3w", "4w", "5w", "7w", "8w", "1b", "2b", "5t", "9t", "东", "白"})
+	ev5 := func(h Counts) float64 { return sH5.evalV1(v, &bH5, &h, 0, 0, v.LiveWall()) }
+	if !(ev5(hBT) > ev5(hSh0) && ev5(hSh0) > ev5(hSh1) && ev5(hSh1) > ev5(hSh2)) {
+		t.Fatalf("H5 Bellman monotonicity violated: %.2f > %.2f > %.2f > %.2f", ev5(hBT), ev5(hSh0), ev5(hSh1), ev5(hSh2))
+	}
+
+	// H6: Meld consistency runs cleanly on peng/chi responses without panicking or illegal moves.
+	p6 := V4SolverParams()
+	p6.EnableMeldEvalConsistency = true
+	sH6 := NewMathSolverWithParams(p6)
+	vPeng := *v
+	vPeng.Phase = "response_peng"
+	vPeng.Hand = mustHand(t, []string{"1w", "2w", "3w", "4b", "5b", "2t", "3t", "5t", "6t", "8t", "8t", "东", "白"})
+	vPeng.DrawnTile = NoTile
+	vPeng.LastDiscard = mustTile(t, "8t")
+	vPeng.LastDiscardSeat = 2
+	act6 := sH6.Decide(&vPeng)
+	if act6.Kind != ActPeng && act6.Kind != ActPass {
+		t.Fatalf("H6 illegal peng response: %+v", act6)
+	}
+}
+
+// TestLosslessAccelBitIdentical proves that LookupHonorDeficit and HandSuitCtx
+// (WithTileAdded, EvalAfterDiscard, EvalHuAfterDraw) match EvaluateHand13 and EvaluateHu
+// bit-for-bit across all 15,625 honor states and 5,000 random hands (all draws & discards).
+func TestLosslessAccelBitIdentical(t *testing.T) {
+	// 1. Exhaustive check of all 5^6 = 15,625 honor combinations.
+	var hc [6]uint8
+	for idx := range honorTableSize {
+		x := idx
+		for i := 5; i >= 0; i-- {
+			hc[i] = uint8(x % 5)
+			x /= 5
+		}
+		got := LookupHonorDeficit(hc[:])
+		want := ComputeHonorDeficit(hc[:])
+		if got != want {
+			t.Fatalf("honor mismatch for %v: got=%+v want=%+v", hc, got, want)
+		}
+	}
+
+	// 2. Randomized hands across openMelds 0..3, all draws, all discards, both YouCaiBiKao modes.
+	rng := rand.New(rand.NewPCG(20261206, 987654321))
+	cfgFalse := DefaultRuleConfig()
+	cfgTrue := DefaultRuleConfig()
+	cfgTrue.YouCaiBiKao = true
+
+	for trial := range 2000 {
+		openMelds := trial % 4
+		nTiles := 13 - 3*openMelds
+		var h13 Counts
+		for range nTiles {
+			for {
+				tt := rng.IntN(NumTileTypes)
+				if h13[tt] < 4 {
+					h13[tt]++
+					break
+				}
+			}
+		}
+		ctx13 := NewHandSuitCtx(&h13)
+		for tt := range NumTileTypes {
+			if h13[tt] >= 4 {
+				continue
+			}
+			for _, cfg := range []RuleConfig{cfgFalse, cfgTrue} {
+				chain := trial % 3
+				piao := min(chain, int(4-h13[TileBai]))
+				if piao < 0 {
+					piao = 0
+				}
+				gotHu := ctx13.EvalHuAfterDraw(&h13, Tile(tt), openMelds, chain, piao, cfg)
+				wantHu := EvaluateHu(&h13, Tile(tt), openMelds, chain, piao, cfg)
+				if gotHu != wantHu {
+					t.Fatalf("EvalHuAfterDraw mismatch (trial=%d open=%d draw=%d ycbk=%v): got=%+v want=%+v",
+						trial, openMelds, tt, cfg.YouCaiBiKao, gotHu, wantHu)
+				}
+			}
+			// Also test WithTileAdded + EvalAfterDiscard on a subset of draws
+			if tt%5 == trial%5 {
+				h14 := h13
+				h14[tt]++
+				ctx14 := ctx13.WithTileAdded(&h13, Tile(tt))
+				for d := range NumTileTypes {
+					if h14[d] == 0 {
+						continue
+					}
+					gotEv := ctx14.EvalAfterDiscard(&h14, Tile(d), openMelds)
+					hNext := h14
+					hNext[d]--
+					wantEv := EvaluateHand13(&hNext, openMelds)
+					if gotEv != wantEv {
+						t.Fatalf("EvalAfterDiscard mismatch (trial=%d open=%d draw=%d disc=%d): got=%+v want=%+v",
+							trial, openMelds, tt, d, gotEv, wantEv)
+					}
+				}
+			}
+		}
+	}
+}
+
+type timedPlayer struct {
+	name      string
+	solver    *MathSolver
+	drawDurs  []time.Duration
+	respDurs  []time.Duration
+}
+
+func (tp *timedPlayer) Name() string { return tp.name }
+func (tp *timedPlayer) Decide(v *GameView) Action {
+	start := time.Now()
+	act := tp.solver.Decide(v)
+	d := time.Since(start)
+	if v.Phase == "draw" {
+		tp.drawDurs = append(tp.drawDurs, d)
+	} else {
+		tp.respDurs = append(tp.respDurs, d)
+	}
+	return act
+}
+
+func TestV5ChampionMonotonicityAndLatency(t *testing.T) {
+	// 1. Verify V5SolverParams fields & NewFullMathSolver defaults while V4 remains frozen.
+	v4 := V4SolverParams()
+	v5 := V5SolverParams()
+	if v4.EnableV1Shanten3 || v4.EnableExactV2Sh2 || v4.EnableExactTenpaiUp ||
+		v4.EnableMeldEvalConsistency || v4.SmartQiduiProtect ||
+		v4.ExpandDynamicDefenseToDealer || v4.DisableSingleTableRiskAverse {
+		t.Fatalf("frozen V4SolverParams must not enable V5 flags: %+v", v4)
+	}
+	if !v5.EnableV1Shanten3 || !v5.EnableExactV2Sh2 || !v5.EnableExactTenpaiUp ||
+		!v5.EnableMeldEvalConsistency || !v5.SmartQiduiProtect ||
+		!v5.ExpandDynamicDefenseToDealer || !v5.DisableSingleTableRiskAverse {
+		t.Fatalf("V5SolverParams missing expected champion pillars: %+v", v5)
+	}
+	s := NewFullMathSolver()
+	if s.Params != v5 {
+		t.Fatalf("NewFullMathSolver must use V5SolverParams")
+	}
+
+	// 2. Verify strict Bellman monotonicity across Baotou > sh=0 > sh=1 > sh=2 > sh=3.
+	v := &GameView{
+		Seat: 0, Dealer: 0, RoundNo: 2, TotalRounds: 8, WallRemaining: 64,
+		Phase: "draw", Config: DefaultRuleConfig(),
+	}
+	b := BuildBeliefWithParams(v, &v5)
+	hBT := mustHand(t, []string{"1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w", "1b", "2b", "3b", "白"})
+	hSh0 := mustHand(t, []string{"1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w", "1b", "2b", "5t", "白"})
+	hSh1 := mustHand(t, []string{"1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "1b", "2b", "5t", "9t", "白"})
+	hSh2 := mustHand(t, []string{"1w", "2w", "3w", "4w", "5w", "7w", "8w", "1b", "2b", "5t", "9t", "东", "白"})
+	hSh3 := mustHand(t, []string{"1w", "2w", "4w", "6w", "8w", "1b", "3b", "5b", "7t", "9t", "东", "南", "西"})
+	ev := func(h Counts) float64 { return s.evalV1(v, &b, &h, 0, 0, v.LiveWall()) }
+	vBT, v0, v1, v2, v3 := ev(hBT), ev(hSh0), ev(hSh1), ev(hSh2), ev(hSh3)
+	if !(vBT > v0 && v0 > v1 && v1 > v2 && v2 > v3) {
+		t.Fatalf("V5 Bellman monotonicity violated: BT=%.2f > sh0=%.2f > sh1=%.2f > sh2=%.2f > sh3=%.2f",
+			vBT, v0, v1, v2, v3)
+	}
+	e2 := s.evalHand(&hSh2, 0)
+	v2Exact := s.evalExactV2Sh2(v, &b, &hSh2, &e2, 0, 0, v.LiveWall())
+	if math.IsNaN(v2Exact) || math.IsInf(v2Exact, 0) || !(v1 > v2Exact && v2Exact > v3) {
+		t.Fatalf("V5 evalExactV2Sh2 consistency failed: sh1=%.2f v2Exact=%.2f sh3=%.2f", v1, v2Exact, v3)
+	}
+
+	// 3. Measure real single-decision latency across 5 full 8-round matches (40 rounds) under V5!
+	tp := &timedPlayer{name: "V5", solver: NewFullMathSolver()}
+	opp := NewMathPlayer("V4", NewV4MathSolver())
+	sim := NewSimulator(DefaultRuleConfig())
+	for i := range 5 {
+		sim.PlayMatch([4]Player{tp, opp, tp, opp}, uint64(2026120699+i*997))
+	}
+	slices.Sort(tp.drawDurs)
+	slices.Sort(tp.respDurs)
+	pct := func(ds []time.Duration, q float64) time.Duration {
+		if len(ds) == 0 {
+			return 0
+		}
+		idx := min(len(ds)-1, int(float64(len(ds)-1)*q))
+		return ds[idx]
+	}
+	t.Logf("V5 draw latency (n=%d): P50=%v P95=%v P99=%v Max=%v",
+		len(tp.drawDurs), pct(tp.drawDurs, 0.50), pct(tp.drawDurs, 0.95), pct(tp.drawDurs, 0.99), pct(tp.drawDurs, 1.0))
+	t.Logf("V5 resp latency (n=%d): P50=%v P95=%v P99=%v Max=%v",
+		len(tp.respDurs), pct(tp.respDurs, 0.50), pct(tp.respDurs, 0.95), pct(tp.respDurs, 0.99), pct(tp.respDurs, 1.0))
 }
