@@ -47,7 +47,7 @@ func (r *Runner) archiveRoomReplays(ctx context.Context, roomID string, roomGame
 		return
 	}
 
-	pace := 250 * time.Millisecond // <= 4 req/s, well under per-room 5/s limit
+	pace := 450 * time.Millisecond // ~2 req/s with RTT, avoiding post-room /events 429s while finishing 10 tables in ~5s
 	if r.roomPause > 0 && r.roomPause < pace {
 		pace = r.roomPause
 	}

@@ -22,16 +22,33 @@ const (
 )
 
 type gateWaiter struct {
-	ch chan struct{}
+	ch         chan struct{}
+	enqueuedAt time.Time
 }
 
-// readGate is a three-tier priority lock ensuring 1s response windows (peng/chi) preempt
-// 3s draw/other actionable reads, which in turn preempt background timer watchdog polls,
-// while remaining strictly FIFO within each tier.
+const (
+	urgentPromoteToTopAge = 450 * time.Millisecond
+	bgPromoteToUrgentAge  = 450 * time.Millisecond
+	bgPromoteToTopAge     = 850 * time.Millisecond
+)
+
+// readGate is a three-tier priority lock with aging anti-starvation:
+// 1s response windows (peng/chi) preempt 3s draw/other actionable reads, which in turn
+// preempt background timer watchdog polls, while remaining strictly FIFO within each tier.
+// Waiters exceeding aging thresholds are smoothly promoted so background timer wakes can
+// never starve for multiple seconds during sustained 10-table bursts.
 type readGate struct {
 	mu     sync.Mutex
 	held   bool
 	queues [3][]*gateWaiter
+	nowFn  func() time.Time
+}
+
+func (g *readGate) now() time.Time {
+	if g.nowFn != nil {
+		return g.nowFn()
+	}
+	return time.Now()
 }
 
 func (g *readGate) acquire(ctx context.Context, prio readPriority) error {
@@ -47,7 +64,7 @@ func (g *readGate) acquire(ctx context.Context, prio readPriority) error {
 		g.mu.Unlock()
 		return nil
 	}
-	w := &gateWaiter{ch: make(chan struct{})}
+	w := &gateWaiter{ch: make(chan struct{}), enqueuedAt: g.now()}
 	g.queues[prio] = append(g.queues[prio], w)
 	g.mu.Unlock()
 
@@ -74,13 +91,39 @@ func (g *readGate) acquire(ctx context.Context, prio readPriority) error {
 
 func (g *readGate) release() {
 	g.mu.Lock()
-	var next *gateWaiter
+	now := g.now()
+	bestTier := -1
+	bestEff := readPriority(255)
+	var bestEnq time.Time
 	for p := range g.queues {
-		if len(g.queues[p]) > 0 {
-			next = g.queues[p][0]
-			g.queues[p] = g.queues[p][1:]
-			break
+		if len(g.queues[p]) == 0 {
+			continue
 		}
+		w := g.queues[p][0]
+		age := now.Sub(w.enqueuedAt)
+		eff := readPriority(p)
+		switch eff {
+		case readUrgent:
+			if age >= urgentPromoteToTopAge {
+				eff = readResponse
+			}
+		case readBackground:
+			if age >= bgPromoteToTopAge {
+				eff = readResponse
+			} else if age >= bgPromoteToUrgentAge {
+				eff = readUrgent
+			}
+		}
+		if bestTier < 0 || eff < bestEff || (eff == bestEff && w.enqueuedAt.Before(bestEnq)) {
+			bestTier = p
+			bestEff = eff
+			bestEnq = w.enqueuedAt
+		}
+	}
+	var next *gateWaiter
+	if bestTier >= 0 {
+		next = g.queues[bestTier][0]
+		g.queues[bestTier] = g.queues[bestTier][1:]
 	}
 	if next != nil {
 		g.mu.Unlock()
@@ -108,6 +151,7 @@ type Runner struct {
 	fallback, roomPoll time.Duration
 	gate               readGate
 	nextRead           time.Time // only the holder of gate touches this
+	paceHold           atomic.Int64
 	cooldown           atomic.Int64
 	pollMode           string
 	cacheState         bool
@@ -120,9 +164,16 @@ type Runner struct {
 const DefaultPollMode = "adaptive"
 const DefaultStateCache = "etag"
 
-// readPace spaces shared /state reads to ~14.49 req/s, staying under the server's 16/s
-// sliding window while keeping 10-table simultaneous bursts within the 1.0s response deadline.
-const readPace = 69 * time.Millisecond
+// readPace spaces shared /state reads to ~14.29 req/s (15 intervals = 1050ms), staying safely
+// under the server's 15-16/s sliding window while keeping 10-table simultaneous bursts (~700ms)
+// well within the 1.0s response deadline.
+const readPace = 70 * time.Millisecond
+
+const (
+	slowRTTThreshold = 135 * time.Millisecond
+	slowRTTBase      = 75 * time.Millisecond
+	slowRTTMaxHold   = 125 * time.Millisecond
+)
 
 var readEpoch = time.Now()
 
@@ -202,7 +253,7 @@ func (r *Runner) waitForReadPriority(ctx context.Context, prio readPriority) (g 
 	for {
 		now := time.Now()
 		cool := time.Duration(r.cooldown.Load()) - now.Sub(readEpoch)
-		pace := r.nextRead.Sub(now)
+		pace := max(r.nextRead.Sub(now), time.Duration(r.paceHold.Load())-now.Sub(readEpoch))
 		d := max(pace, cool)
 		if d <= 0 {
 			break
@@ -255,6 +306,23 @@ func (r *Runner) coolReads(d time.Duration) {
 	for {
 		old := r.cooldown.Load()
 		if old >= until || r.cooldown.CompareAndSwap(old, until) {
+			return
+		}
+	}
+}
+
+// holdReadPace gently spaces the next /state admission after an abnormally slow HTTP RTT
+// (>= 135ms) so delayed wire arrivals do not bunch with subsequent reads inside the server's
+// 1.0s sliding window and trigger a 1s 429 cooldown storm.
+func (r *Runner) holdReadPace(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	now := time.Since(readEpoch)
+	until := int64(now + min(d, time.Duration(math.MaxInt64)-now))
+	for {
+		old := r.paceHold.Load()
+		if old >= until || r.paceHold.CompareAndSwap(old, until) {
 			return
 		}
 	}
@@ -363,7 +431,11 @@ func (r *Runner) stateWithPriority(ctx context.Context, id string, seq int64, ca
 				cache.clear()
 			}
 		}
-		addStage(ctx, stage, time.Since(start))
+		rtt := time.Since(start)
+		addStage(ctx, stage, rtt)
+		if err == nil && rtt >= slowRTTThreshold {
+			r.holdReadPace(min(rtt-slowRTTBase, slowRTTMaxHold))
+		}
 		if timing.Enabled(ctx) {
 			outcome := resultName(err, false)
 			if err == nil {

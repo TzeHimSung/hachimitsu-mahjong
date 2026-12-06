@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,15 +33,17 @@ type teamMetrics struct {
 	bigWin60   int
 	bigLoss60  int
 
-	// Stratified counters (per player-round)
-	j0Rounds, j0Wins     int
-	j0Delta, j0Fan       int
-	jPosRounds, jPosWins int
-	jPosDelta, jPosFan   int
-	dlrRounds, dlrWins   int
-	dlrDelta             int
-	nonRounds, nonWins   int
-	nonDelta             int
+	// Stratified counters (per player-round): exact 0 / 1 / 2+ Joker + Dealer / NonDlr
+	j0Rounds, j0Wins int
+	j0Delta, j0Fan   int
+	j1Rounds, j1Wins int
+	j1Delta, j1Fan   int
+	j2Rounds, j2Wins int
+	j2Delta, j2Fan   int
+	dlrRounds, dlrWins int
+	dlrDelta         int
+	nonRounds, nonWins int
+	nonDelta         int
 }
 
 type match2v2Summary struct {
@@ -158,19 +161,27 @@ func run2v2Duplicate(title string, pA, pB mathai.Player, cfg mathai.RuleConfig, 
 							}
 							tm.rounds++
 							d := rd.Delta[pos]
-							if rd.TotalJokers[pos] == 0 {
+							switch rd.TotalJokers[pos] {
+							case 0:
 								tm.j0Rounds++
 								tm.j0Delta += d
 								if rd.Winner == pos {
 									tm.j0Wins++
 									tm.j0Fan += rd.Fan
 								}
-							} else {
-								tm.jPosRounds++
-								tm.jPosDelta += d
+							case 1:
+								tm.j1Rounds++
+								tm.j1Delta += d
 								if rd.Winner == pos {
-									tm.jPosWins++
-									tm.jPosFan += rd.Fan
+									tm.j1Wins++
+									tm.j1Fan += rd.Fan
+								}
+							default:
+								tm.j2Rounds++
+								tm.j2Delta += d
+								if rd.Winner == pos {
+									tm.j2Wins++
+									tm.j2Fan += rd.Fan
 								}
 							}
 							if pos == rd.Dealer {
@@ -300,10 +311,14 @@ func mergeTeam(dst, src *teamMetrics) {
 	dst.j0Wins += src.j0Wins
 	dst.j0Delta += src.j0Delta
 	dst.j0Fan += src.j0Fan
-	dst.jPosRounds += src.jPosRounds
-	dst.jPosWins += src.jPosWins
-	dst.jPosDelta += src.jPosDelta
-	dst.jPosFan += src.jPosFan
+	dst.j1Rounds += src.j1Rounds
+	dst.j1Wins += src.j1Wins
+	dst.j1Delta += src.j1Delta
+	dst.j1Fan += src.j1Fan
+	dst.j2Rounds += src.j2Rounds
+	dst.j2Wins += src.j2Wins
+	dst.j2Delta += src.j2Delta
+	dst.j2Fan += src.j2Fan
 	dst.dlrRounds += src.dlrRounds
 	dst.dlrWins += src.dlrWins
 	dst.dlrDelta += src.dlrDelta
@@ -342,14 +357,16 @@ func print2v2Summary(s match2v2Summary) {
 	for _, tm := range []teamMetrics{s.a, s.b} {
 		j0D := float64(tm.j0Delta) / float64(max(tm.j0Rounds, 1))
 		j0W := float64(tm.j0Wins) / float64(max(tm.j0Rounds, 1)) * 100
-		jPD := float64(tm.jPosDelta) / float64(max(tm.jPosRounds, 1))
-		jPW := float64(tm.jPosWins) / float64(max(tm.jPosRounds, 1)) * 100
+		j1D := float64(tm.j1Delta) / float64(max(tm.j1Rounds, 1))
+		j1W := float64(tm.j1Wins) / float64(max(tm.j1Rounds, 1)) * 100
+		j2D := float64(tm.j2Delta) / float64(max(tm.j2Rounds, 1))
+		j2W := float64(tm.j2Wins) / float64(max(tm.j2Rounds, 1)) * 100
 		dD := float64(tm.dlrDelta) / float64(max(tm.dlrRounds, 1))
 		dW := float64(tm.dlrWins) / float64(max(tm.dlrRounds, 1)) * 100
 		nD := float64(tm.nonDelta) / float64(max(tm.nonRounds, 1))
 		nW := float64(tm.nonWins) / float64(max(tm.nonRounds, 1)) * 100
-		fmt.Printf("  %-16s | 0-Joker: %+.3f/rd (W %.2f%%) | >=1-Joker: %+.3f/rd (W %.2f%%) | Dealer: %+.3f/rd (W %.2f%%) | NonDlr: %+.3f/rd (W %.2f%%)\n",
-			tm.name, j0D, j0W, jPD, jPW, dD, dW, nD, nW)
+		fmt.Printf("  %-16s | J=0: %+.3f (W %.2f%%) | J=1: %+.3f (W %.2f%%) | J=2+: %+.3f (W %.2f%%) | Dlr: %+.3f (%.2f%%) | Non: %+.3f (%.2f%%)\n",
+			tm.name, j0D, j0W, j1D, j1W, j2D, j2W, dD, dW, nD, nW)
 	}
 }
 
@@ -884,15 +901,370 @@ func presetParams(name string) (mathai.SolverParams, bool) {
 		return p, true
 	case "v4":
 		return mathai.V4SolverParams(), true
+	case "v5":
+		return mathai.V5SolverParams(), true
+	case "live_style_v2":
+		// Empirically calibrated to ALL 1,600 real live rounds (200 tables, 4,800 opponent player-rounds):
+		// ~73.5% peng rate, ~41.4% chi rate, meld-to-piao, strong J=1 open-Baotou speed.
+		p := mathai.V4SolverParams()
+		p.PengCallMargin = -1.4
+		p.ChiCallMargin = 0.0
+		p.EnableTenpaiMeldBT = true
+		p.J1OpenBaotouBoost = 0.022
+		return p, true
+	case "v5_h1":
+		// H1: Own-river & global passed-discard feeding discount + Bayesian WallProb duality
+		p := mathai.V4SolverParams()
+		p.EnablePassedTileBayes = true
+		return p, true
+	case "v5_h2":
+		// H2: Mahjong world knowledge — exact same/adj1/adj2/suji3 river feeding + kabe WallProb
+		p := mathai.V4SolverParams()
+		p.EnableSujiKabeReading = true
+		return p, true
+	case "v5_h3":
+		// H3: Strictly zero-mean (mCnt,dCnt)-conditioned river speed reading (lateMidCuts/earlyMid)
+		p := mathai.V4SolverParams()
+		p.EnableZeroMeanRiverTenpai = true
+		p.RiverTenpaiWeight = 0.85
+		return p, true
+	case "v5_h4":
+		// H4: Fix reverse-sign suitMelds (-0.25 depletion) + non-uniform per-seat OppExpJokers[s]
+		p := mathai.V4SolverParams()
+		p.EnableMeldDepletionSeatJokers = true
+		return p, true
+	case "v5_h5":
+		// H5: Time-inhomogeneous competing-risks hazard SurvFuture[k]/OppLossFuture[k]
+		p := mathai.V4SolverParams()
+		p.EnableNonHomogeneousHazard = true
+		return p, true
+	case "v5_h6":
+		// H6: Bellman meld-evaluation consistency (Qidui-safe S1 inside evalV1Core + DealerKeepBonus + dynamic feed)
+		p := mathai.V4SolverParams()
+		p.EnableMeldEvalConsistency = true
+		return p, true
+	case "v5_h7":
+		// H7: J=1 open-Baotou & tenpai upgrade (S2 TenpaiMeldBT + S6 ExactTenpaiUp + targeted J1OpenBaotouBoost)
+		p := mathai.V4SolverParams()
+		p.EnableTenpaiMeldBT = true
+		p.EnableExactTenpaiUp = true
+		p.J1OpenBaotouBoost = 0.018
+		return p, true
+	case "v5_h8":
+		// H8: Total-score objective (no single-table lead risk aversion) + SameShantenV1(sh=1) + Dealer dynamic defense
+		p := mathai.V4SolverParams()
+		p.DisableSingleTableRiskAverse = true
+		p.SameShantenV1MaxSh = 1
+		p.SameShantenImmDraw = true
+		p.ExpandDynamicDefenseToDealer = true
+		return p, true
+	case "v5_h1_feed":
+		// H1b: Pure own-river + global passed-tile feeding safety (without biasing WallProb)
+		p := mathai.V4SolverParams()
+		p.EnablePassedTileFeedOnly = true
+		return p, true
+	case "v5_h5_gentle":
+		// H5-gentle: Non-homogeneous future hazard with calibrated slope 0.45 (preserves Qidui while boosting J=1/Dealer)
+		p := mathai.V4SolverParams()
+		p.EnableNonHomogeneousHazard = true
+		p.NonHomogSlope = 0.45
+		return p, true
+	case "v5_h5_centered":
+		// H5-centered: Non-homogeneous future hazard with slope 0.65 & mean-centered progShift 10.8
+		p := mathai.V4SolverParams()
+		p.EnableNonHomogeneousHazard = true
+		p.NonHomogSlope = 0.65
+		p.LiveHazProgShift = 10.8
+		return p, true
+	case "v5_combo_core":
+		// Stage 2A Core Combo: H8 (t=+2.76) + H2 (Suji/Kabe) + H6 (Bellman meld consistency)
+		p := mathai.V4SolverParams()
+		p.EnableSujiKabeReading = true
+		p.EnableMeldEvalConsistency = true
+		p.DisableSingleTableRiskAverse = true
+		p.SameShantenV1MaxSh = 1
+		p.SameShantenImmDraw = true
+		p.ExpandDynamicDefenseToDealer = true
+		return p, true
+	case "v5_combo_nh":
+		// Stage 2A Combo + Gentle Non-Homogeneous Hazard (slope=0.45)
+		p, _ := presetParams("v5_combo_core")
+		p.EnableNonHomogeneousHazard = true
+		p.NonHomogSlope = 0.45
+		return p, true
+	case "v5_combo_nhc":
+		// Stage 2A Full Synergy: Core + Mean-Centered Non-Homogeneous Hazard + Passed-Tile Feeding Safety
+		p, _ := presetParams("v5_combo_core")
+		p.EnableNonHomogeneousHazard = true
+		p.NonHomogSlope = 0.65
+		p.LiveHazProgShift = 10.8
+		p.EnablePassedTileFeedOnly = true
+		return p, true
+	case "v5_n1_samesh1":
+		// Stage 2B-N1: Pure SameShantenV1(sh=1) + SameShantenImmDraw (isolated from h8)
+		p := mathai.V4SolverParams()
+		p.SameShantenV1MaxSh = 1
+		p.SameShantenImmDraw = true
+		return p, true
+	case "v5_n2_samesh12":
+		// Stage 2B-N2: Pure SameShantenV1(sh=1..2) + SameShantenImmDraw + SameShantenV1Core
+		p := mathai.V4SolverParams()
+		p.SameShantenV1MaxSh = 2
+		p.SameShantenImmDraw = true
+		p.SameShantenV1Core = true
+		return p, true
+	case "v5_n3_sh3":
+		// Stage 2B-N3: Exact 1-step Bellman evalV1 on shanten == 3 opening hands
+		p := mathai.V4SolverParams()
+		p.EnableV1Shanten3 = true
+		return p, true
+	case "v5_n4_s6_only":
+		// Stage 2B-N4: Exact 1-step wait-switching upgrade inside evalTenpai13 (narrow waits, no J1OpenBT)
+		p := mathai.V4SolverParams()
+		p.EnableExactTenpaiUp = true
+		return p, true
+	case "v5_n5_river_mob":
+		// Stage 2B-N5: Mahjong world knowledge — 上家 river Chi mobility & 3-opp river Peng mobility
+		p := mathai.V4SolverParams()
+		p.EnableRiverMobility = true
+		return p, true
+	case "v5_n6_norisk":
+		// Stage 2B-N6: Pure total-score objective (no single-table Round-8 lead Piao risk aversion)
+		p := mathai.V4SolverParams()
+		p.DisableSingleTableRiskAverse = true
+		return p, true
+	case "v5_n7_mscale75":
+		// Stage 2B-N7: Calibrated S1 meld mobility (V1MeldScale=0.75) + Bellman meld consistency (H6)
+		p := mathai.V4SolverParams()
+		p.V1MeldScale = 0.75
+		p.EnableMeldEvalConsistency = true
+		return p, true
+	case "v5_n8_dlrdef":
+		// Stage 2C-N8: Isolate ExpandDynamicDefenseToDealer (hot-Dealer river+meld 8x anti-feeding)
+		p := mathai.V4SolverParams()
+		p.ExpandDynamicDefenseToDealer = true
+		return p, true
+	case "v5_ens_clean":
+		// Stage 2C Clean 5-Pillar Ensemble: S3(sh3 V1) + H2(Suji/Kabe) + N7(MeldConsistency+V1MeldScale=0.75)
+		// + S6(ExactTenpaiUp) + H8c(DealerDefense) + N6(TotalScore)
+		p := mathai.V4SolverParams()
+		p.EnableV1Shanten3 = true
+		p.EnableSujiKabeReading = true
+		p.EnableMeldEvalConsistency = true
+		p.V1MeldScale = 0.75
+		p.EnableExactTenpaiUp = true
+		p.ExpandDynamicDefenseToDealer = true
+		p.DisableSingleTableRiskAverse = true
+		return p, true
+	case "v5_ens_samesh1":
+		// Stage 2C Ensemble + SameShantenV1(sh=1) + SameShantenImmDraw (from H8 winner)
+		p, _ := presetParams("v5_ens_clean")
+		p.SameShantenV1MaxSh = 1
+		p.SameShantenImmDraw = true
+		return p, true
+	case "v5_ens_nh":
+		// Stage 2C Ensemble + Mean-Centered Non-Homogeneous Hazard (slope=0.55, shift=10.8)
+		p, _ := presetParams("v5_ens_clean")
+		p.EnableNonHomogeneousHazard = true
+		p.NonHomogSlope = 0.55
+		p.LiveHazProgShift = 10.8
+		return p, true
+	case "v5_loo_no_n7":
+		p, _ := presetParams("v5_ens_clean")
+		p.EnableMeldEvalConsistency = false
+		p.V1MeldScale = 0.55
+		return p, true
+	case "v5_loo_mscale55":
+		p, _ := presetParams("v5_ens_clean")
+		p.V1MeldScale = 0.55
+		return p, true
+	case "v5_loo_no_sh3":
+		p, _ := presetParams("v5_ens_clean")
+		p.EnableV1Shanten3 = false
+		return p, true
+	case "v5_loo_no_s6":
+		p, _ := presetParams("v5_ens_clean")
+		p.EnableExactTenpaiUp = false
+		return p, true
+	case "v5_loo_no_h2":
+		p, _ := presetParams("v5_ens_clean")
+		p.EnableSujiKabeReading = false
+		return p, true
+	case "v5_core_sh3_h2":
+		// Pure top pillars without N7/S6: S3(sh3 V1) + H2(Suji/Kabe) + N8(DealerDef) + N6(TotalScore)
+		p := mathai.V4SolverParams()
+		p.EnableV1Shanten3 = true
+		p.EnableSujiKabeReading = true
+		p.ExpandDynamicDefenseToDealer = true
+		p.DisableSingleTableRiskAverse = true
+		return p, true
+	case "v5_core_sh3_h2_h6":
+		// S3 + H2 + H6(mScale=0.55) + N8 + N6 (no S6, no mScale=0.75)
+		p, _ := presetParams("v5_core_sh3_h2")
+		p.EnableMeldEvalConsistency = true
+		return p, true
+	case "v5_core_sh3_h2_s6":
+		// S3 + H2 + S6 + N8 + N6 (no N7)
+		p, _ := presetParams("v5_core_sh3_h2")
+		p.EnableExactTenpaiUp = true
+		return p, true
+	case "v5_m1_joker_v0":
+		// Stage 3A-M1: Exact Joker- & meld-conditioned evalAnalyticalV0 (fixes J=0 overestimation & J=1 cliff)
+		p := mathai.V4SolverParams()
+		p.EnableJokerConditionedV0 = true
+		return p, true
+	case "v5_m2_shape_qdead":
+		// Stage 3A-M2: Live Shape Quality (0.28) + Qidui Dead-Single Penalty + Dead-Single Live-Swap in evalV1
+		p := mathai.V4SolverParams()
+		p.EnableShapeQuality = true
+		p.ShapeWeight = 0.28
+		p.ShapeOnBaotou = true
+		p.QiduiDeadPenalty = true
+		p.EnableQiduiDeadSwap = true
+		return p, true
+	case "v5_m3_dealer_exact":
+		// Stage 3A-M3: Exact Markov Dealer continuation value (1.25 instead of 3.5, fixes negative lossCost on 25% rounds!)
+		p := mathai.V4SolverParams()
+		p.DealerKeepBonusBase = 1.25
+		p.DisableSingleTableRiskAverse = true
+		return p, true
+	case "v5_m4_exact_piao":
+		// Stage 3A-M4: Exact risk-neutral 财飘 optimal stopping (margin 1.00..1.05, no arbitrary Fan>=8 tax)
+		p := mathai.V4SolverParams()
+		p.PiaoBaseMargin = 1.00
+		p.PiaoLateMargin = 1.05
+		p.PiaoLeadMargin = 1.05
+		p.DisableSingleTableRiskAverse = true
+		p.DisablePiaoFan8Tax = true
+		return p, true
+	case "v5_m5_exact_gang":
+		// Stage 3A-M5: Depth-matched evalV1Core in evalGangEV + zero info tax on free Bu-Gang
+		p := mathai.V4SolverParams()
+		p.EnableExactGangEval = true
+		return p, true
+	case "v5_m6_suji_centered":
+		// Stage 3A-M6: Mean-preserving Mahjong Suji/Kabe defense (1.22x fresh uncut middle tiles + safe/suji discounts)
+		p := mathai.V4SolverParams()
+		p.EnableCenteredSujiKabe = true
+		return p, true
+	case "v5_m1b_joker_v0":
+		// Stage 3B-M1b: Refined Joker-conditioned V0 (keeps J=0 & J=2+ gains without J=1 slowdown)
+		p := mathai.V4SolverParams()
+		p.EnableJokerConditionedV0 = true
+		p.JokerV0KeepJ1Baseline = true
+		return p, true
+	case "v5_m2q_qidui_only":
+		// Stage 3B-M2q: Pure Qidui world knowledge (dead-single penalty + live-swap in evalV1, no ShapeWeight)
+		p := mathai.V4SolverParams()
+		p.QiduiDeadPenalty = true
+		p.EnableQiduiDeadSwap = true
+		return p, true
+	case "v5_m7_dealer_hi":
+		// Stage 3B-M7: Stronger Dealer continuation leverage (DealerKeepBonusBase = 5.0 vs 3.5)
+		p := mathai.V4SolverParams()
+		p.DealerKeepBonusBase = 5.0
+		return p, true
+	case "v5_cand_A":
+		// Stage 3B Clean Multi-Pillar V5 Candidate A:
+		// M1b (Joker-conditioned V0) + S3 (sh=3 V1) + M2q (Qidui dead-single swap) + S6 (ExactTenpaiUp)
+		// + N8 (DealerDefense) + N6 (TotalScore) — zero feeding dilution, zero V1MeldScale Qidui cliff!
+		p := mathai.V4SolverParams()
+		p.EnableJokerConditionedV0 = true
+		p.JokerV0KeepJ1Baseline = true
+		p.EnableV1Shanten3 = true
+		p.QiduiDeadPenalty = true
+		p.EnableQiduiDeadSwap = true
+		p.EnableExactTenpaiUp = true
+		p.ExpandDynamicDefenseToDealer = true
+		p.DisableSingleTableRiskAverse = true
+		return p, true
+	case "v5_cand_B":
+		// Stage 3B V5 Candidate B: Cand A + DealerKeepBonusBase=5.0 + gentle ShapeQuality(0.20)
+		p, _ := presetParams("v5_cand_A")
+		p.DealerKeepBonusBase = 5.0
+		p.EnableShapeQuality = true
+		p.ShapeWeight = 0.20
+		p.ShapeOnBaotou = true
+		return p, true
+	case "v5_smart_qprot":
+		// Stage 4-P7: Standalone SmartQiduiProtect (eliminates Std=1/Q=2 S1 cliff while protecting true Qidui)
+		p := mathai.V4SolverParams()
+		p.SmartQiduiProtect = true
+		return p, true
+	case "v5_pure_full":
+		// Stage 4 Clean Multi-Pillar V5 Ensemble (ALL 6 proven non-distorting positive pillars):
+		// S3 (EnableV1Shanten3) + S6 (EnableExactTenpaiUp) + DlrHi (DealerKeepBonusBase=5.0)
+		// + H6 (EnableMeldEvalConsistency at mScale=0.55) + N8 (ExpandDynamicDefenseToDealer) + N6 (DisableSingleTableRiskAverse)
+		p := mathai.V4SolverParams()
+		p.EnableV1Shanten3 = true
+		p.EnableExactTenpaiUp = true
+		p.DealerKeepBonusBase = 5.0
+		p.EnableMeldEvalConsistency = true
+		p.ExpandDynamicDefenseToDealer = true
+		p.DisableSingleTableRiskAverse = true
+		return p, true
+	case "v5_pure_full_sq":
+		// Stage 4 Clean V5 Ensemble + SmartQiduiProtect
+		p, _ := presetParams("v5_pure_full")
+		p.SmartQiduiProtect = true
+		return p, true
+	case "v5_pure_no_s3":
+		// Stage 4 LOO: v5_pure_full minus S3 (EnableV1Shanten3)
+		p, _ := presetParams("v5_pure_full")
+		p.EnableV1Shanten3 = false
+		return p, true
+	case "v5_pure_no_s6":
+		// Stage 4 LOO: v5_pure_full minus S6 (EnableExactTenpaiUp)
+		p, _ := presetParams("v5_pure_full")
+		p.EnableExactTenpaiUp = false
+		return p, true
+	case "v5_pure_no_dlr":
+		// Stage 4 LOO: v5_pure_full minus DealerKeepBonusBase=5.0 (back to V4 3.5)
+		p, _ := presetParams("v5_pure_full")
+		p.DealerKeepBonusBase = 3.5
+		return p, true
+	case "v5_pure_no_h6":
+		// Stage 4 LOO: v5_pure_full minus H6 (EnableMeldEvalConsistency)
+		p, _ := presetParams("v5_pure_full")
+		p.EnableMeldEvalConsistency = false
+		return p, true
+	case "v5_clean_sq":
+		// Stage 5 LOO-Selected 6-Pillar Clean Winner:
+		// S3 (EnableV1Shanten3) + S6 (EnableExactTenpaiUp) + H6 (EnableMeldEvalConsistency, mScale=0.55)
+		// + SmartQiduiProtect + N8 (ExpandDynamicDefenseToDealer) + N6 (DisableSingleTableRiskAverse)
+		p := mathai.V4SolverParams()
+		p.EnableV1Shanten3 = true
+		p.EnableExactTenpaiUp = true
+		p.EnableMeldEvalConsistency = true
+		p.SmartQiduiProtect = true
+		p.ExpandDynamicDefenseToDealer = true
+		p.DisableSingleTableRiskAverse = true
+		return p, true
+	case "v5_clean_sq_nos6":
+		// Stage 5 LOO check of S6 cleanly without DealerKeepBonus=5.0
+		p, _ := presetParams("v5_clean_sq")
+		p.EnableExactTenpaiUp = false
+		return p, true
+	case "v5_exact_v2_sh2":
+		// Stage 5-P8: Standalone exact depth-matched V2 = T(evalV1) on close shanten==2 discards
+		p := mathai.V4SolverParams()
+		p.EnableExactV2Sh2 = true
+		return p, true
+	case "v5_clean_sq_v2":
+		// Stage 5 Full Synergy: 6-Pillar Clean Winner + Exact Depth-2 V2 = T(evalV1) on close sh==2
+		p, _ := presetParams("v5_clean_sq")
+		p.EnableExactV2Sh2 = true
+		return p, true
 	default:
 		return mathai.SolverParams{}, false
 	}
 }
 
 func main() {
-	mode := flag.String("mode", "2v2", "mode: 2v2 | ablation | cross")
+	mode := flag.String("mode", "2v2", "mode: 2v2 | ablation | cross | v5_stage1 | v5_list")
 	candidate := flag.String("candidate", "v3", "candidate preset name for 2v2/cross")
 	baseline := flag.String("baseline", "v2", "baseline preset name (default frozen v2)")
+	presetList := flag.String("presets", "", "comma-separated preset names for v5_list")
 	rounds := flag.Int("rounds", 300000, "total rounds (must be multiple of 16)")
 	seed := flag.Uint64("seed", 2026120501, "base RNG seed")
 	workers := flag.Int("workers", runtime.GOMAXPROCS(0), "parallel worker goroutines")
@@ -1051,6 +1423,53 @@ func main() {
 		cfgY.YouCaiBiKao = true
 		print2v2Summary(run2v2Duplicate("V4 Final [3/4]: V4 vs Frozen V3 (YouCaiBiKao=true)", v4Player, v3Player, cfgY, max(1, 16000/(2*cfg.Rounds)), *seed+300000, *workers))
 		print2v2Summary(run2v2Duplicate("V4 Final [4/4]: V4 vs StandardEVBot", v4Player, mathai.StandardEVBot{}, cfg, max(1, 16000/(2*cfg.Rounds)), *seed+400000, *workers))
+
+	case "v5_final":
+		// Independent unseen-seed final verification suite for locked V5 champion:
+		// 1) 300,000 rounds (or -rounds): V5 vs Frozen V4 (YCBK=false)
+		// 2) 200,000 rounds: V5 vs LiveStyleV2 (1,600-round empirically calibrated online opponent pool)
+		// 3) 40,000 rounds: V5 vs Frozen V4 (YouCaiBiKao=true)
+		v5Player := mathai.NewMathPlayer("V5_Final", mathai.NewFullMathSolver())
+		v4Player := mathai.NewMathPlayer("Frozen_V4", mathai.NewV4MathSolver())
+		liveP, _ := presetParams("live_style_v2")
+		liveBot := mathai.NewMathPlayer("LiveStyleV2", mathai.NewMathSolverWithParams(liveP))
+		print2v2Summary(run2v2Duplicate("V5 Final [1/3]: V5 vs Frozen V4 (YCBK=false)", v5Player, v4Player, cfg, seedCount, *seed, *workers))
+		print2v2Summary(run2v2Duplicate("V5 Final [2/3]: V5 vs LiveStyleV2 (1600-rd Live Pool)", v5Player, liveBot, cfg, max(1, 200000/(2*cfg.Rounds)), *seed+100000, *workers))
+		cfgY := cfg
+		cfgY.YouCaiBiKao = true
+		print2v2Summary(run2v2Duplicate("V5 Final [3/3]: V5 vs Frozen V4 (YouCaiBiKao=true)", v5Player, v4Player, cfgY, max(1, 40000/(2*cfg.Rounds)), *seed+200000, *workers))
+
+	case "v5_stage1":
+		// Stage 1: All 8 orthogonal V5 hypotheses, each run at >=200,000 rounds vs frozen V4!
+		presets := []string{"v5_h1", "v5_h2", "v5_h3", "v5_h4", "v5_h5", "v5_h6", "v5_h7", "v5_h8"}
+		for idx, name := range presets {
+			candP, _ := presetParams(name)
+			candPlayer := mathai.NewMathPlayer(name, mathai.NewMathSolverWithParams(candP))
+			r := run2v2Duplicate(fmt.Sprintf("V5-S1 [%d/%d] vs frozen %s: %s", idx+1, len(presets), *baseline, name),
+				candPlayer, basePlayer, cfg, seedCount, *seed, *workers)
+			print2v2Summary(r)
+		}
+
+	case "v5_list":
+		// Run arbitrary comma-separated preset list against baseline (supports v4, live_style_v2, etc.)
+		rawList := strings.Split(*presetList, ",")
+		var names []string
+		for _, item := range rawList {
+			if s := strings.TrimSpace(item); s != "" {
+				names = append(names, s)
+			}
+		}
+		for idx, name := range names {
+			candP, ok := presetParams(name)
+			if !ok {
+				fmt.Fprintf(os.Stderr, "unknown preset %q in -presets\n", name)
+				os.Exit(2)
+			}
+			candPlayer := mathai.NewMathPlayer(name, mathai.NewMathSolverWithParams(candP))
+			r := run2v2Duplicate(fmt.Sprintf("V5-List [%d/%d] vs %s: %s (YCBK=%v)", idx+1, len(names), *baseline, name, *ycbk),
+				candPlayer, basePlayer, cfg, seedCount, *seed, *workers)
+			print2v2Summary(r)
+		}
 
 	case "cross":
 		candP, ok := presetParams(*candidate)

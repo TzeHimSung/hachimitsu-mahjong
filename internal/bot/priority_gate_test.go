@@ -159,3 +159,117 @@ func TestSSEAwareAdaptiveWatchdogRelaxesOnlyWhenHealthy(t *testing.T) {
 		t.Fatalf("post-discard watchdog=%v want 2s", when.Sub(t0.Add(2540*time.Millisecond)))
 	}
 }
+
+func TestReadGateAgingPreventsBackgroundAndUrgentStarvation(t *testing.T) {
+	var mu sync.Mutex
+	cur := time.Unix(1000, 0)
+	g := readGate{
+		nowFn: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return cur
+		},
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		cur = cur.Add(d)
+		mu.Unlock()
+	}
+
+	ctx := context.Background()
+	if err := g.acquire(ctx, readUrgent); err != nil {
+		t.Fatal(err)
+	}
+
+	var ordMu sync.Mutex
+	var order []string
+	record := func(name string) {
+		ordMu.Lock()
+		order = append(order, name)
+		ordMu.Unlock()
+	}
+
+	enqueue := func(wg *sync.WaitGroup, prio readPriority, name string) {
+		started := make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			close(started)
+			if err := g.acquire(ctx, prio); err != nil {
+				t.Errorf("%s: %v", name, err)
+				return
+			}
+			record(name)
+			g.release()
+		}()
+		<-started
+		// Wait until the waiter is actually parked in g.queues[prio].
+		for {
+			g.mu.Lock()
+			n := len(g.queues[prio])
+			g.mu.Unlock()
+			if n > 0 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	var wg sync.WaitGroup
+	// 1. Enqueue an old background waiter at t=0.
+	enqueue(&wg, readBackground, "bg_old")
+
+	// 2. Advance 500ms (>= bgPromoteToUrgentAge=450ms): bg_old promotes to readUrgent,
+	//    preempting a freshly enqueued readUrgent (FIFO by enqueuedAt), while still
+	//    yielding to a fresh readResponse.
+	advance(500 * time.Millisecond)
+	enqueue(&wg, readUrgent, "urg_fresh")
+	enqueue(&wg, readResponse, "resp_fresh")
+
+	g.release()
+	wg.Wait()
+
+	want := []string{"resp_fresh", "bg_old", "urg_fresh"}
+	if len(order) != len(want) {
+		t.Fatalf("stage1 order=%v want %v", order, want)
+	}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Fatalf("stage1 order=%v want %v", order, want)
+		}
+	}
+
+	// 3. Test hard anti-starvation ceiling (>= bgPromoteToTopAge=850ms):
+	//    an 900ms-aged background waiter MUST preempt even a fresh readResponse!
+	order = nil
+	if err := g.acquire(ctx, readUrgent); err != nil {
+		t.Fatal(err)
+	}
+	enqueue(&wg, readBackground, "bg_starving")
+	advance(900 * time.Millisecond)
+	enqueue(&wg, readResponse, "resp_new")
+
+	g.release()
+	wg.Wait()
+
+	want2 := []string{"bg_starving", "resp_new"}
+	if len(order) != len(want2) || order[0] != want2[0] || order[1] != want2[1] {
+		t.Fatalf("stage2 order=%v want %v", order, want2)
+	}
+}
+
+func TestHoldReadPaceSpacesAfterSlowRTTWithoutCooldownPollution(t *testing.T) {
+	r := &Runner{}
+	ctx := context.Background()
+	r.holdReadPace(90 * time.Millisecond)
+	g, err := r.waitForReadPriority(ctx, readUrgent)
+	if err != nil {
+		t.Fatalf("waitForReadPriority: %v", err)
+	}
+	if g.pace < 60*time.Millisecond {
+		t.Fatalf("expected pace hold >= 60ms, got pace=%v cooldown=%v", g.pace, g.cooldown)
+	}
+	if g.cooldown != 0 {
+		t.Fatalf("expected zero cooldown pollution from pace hold, got %v", g.cooldown)
+	}
+}
