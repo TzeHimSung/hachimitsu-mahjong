@@ -27,9 +27,9 @@ type MathSolver struct {
 	Params              SolverParams
 }
 
-// NewFullMathSolver returns the full pure-mathematical Hangzhou Mahjong AI (V5).
+// NewFullMathSolver returns the full pure-mathematical Hangzhou Mahjong AI (V6).
 func NewFullMathSolver() *MathSolver {
-	return NewMathSolverWithParams(V5SolverParams())
+	return NewMathSolverWithParams(V6SolverParams())
 }
 
 // params returns effective SolverParams (defaulting to V2 if a struct literal omitted Params).
@@ -154,7 +154,7 @@ func (s *MathSolver) decideDraw(v *GameView, b *TableBelief) Action {
 	var candPruned [TileBai]bool
 	bestStdSh, bestBTSh, bestQSh, bestQBTSh, bestMinSh := 99, 99, 99, 99, 99
 	p := s.params()
-	needPrescan := !canHu && (p.PruneDominatedV1 || p.Depth2TopK >= 2 || p.DynamicDefenseFeed)
+	needPrescan := !canHu && (p.PruneDominatedV1 || p.Depth2TopK >= 2 || p.DynamicDefenseFeed || p.EnableExactV2Sh2 || p.EnableExactV2Sh1 || p.ProtectTenpaiFeed || p.LiveTopAggroMeld)
 	usePrune := p.PruneDominatedV1 && !canHu
 	if needPrescan {
 		ctx14 := NewHandSuitCtx(&v.Hand)
@@ -189,7 +189,11 @@ func (s *MathSolver) decideDraw(v *GameView, b *TableBelief) Action {
 	selfDefMult := 1.0
 	if p.DynamicDefenseFeed && !canHu {
 		if bestMinSh == 0 || bestBTSh == 0 || v.Hand[TileBai] >= 2 {
-			selfDefMult = 0.85
+			if p.ProtectTenpaiFeed {
+				selfDefMult = 0.35
+			} else {
+				selfDefMult = 0.85
+			}
 		} else if bestMinSh >= 2 && v.Hand[TileBai] == 0 {
 			oppDisc := 0
 			for o := range 4 {
@@ -207,6 +211,17 @@ func (s *MathSolver) decideDraw(v *GameView, b *TableBelief) Action {
 			(len(v.Melds[v.Dealer]) >= 2 || b.OppLateMidCuts[v.Dealer] >= 2) &&
 			((v.Hand[TileBai] == 0 && bestMinSh >= 1) || (v.Hand[TileBai] == 1 && bestMinSh >= 3)) {
 			selfDefMult = 1.35
+		}
+	}
+	if p.ProtectTenpaiFeed && !canHu && (bestMinSh == 0 || bestBTSh == 0 || v.Hand[TileBai] >= 2) {
+		extremeThreat := false
+		for o := range 4 {
+			if o != v.Seat && (len(v.Melds[o]) >= 3 || (v.CatchPlay && v.GodDiscarderSeat == o)) {
+				extremeThreat = true
+			}
+		}
+		if !extremeThreat {
+			selfDefMult = math.Min(selfDefMult, 0.25)
 		}
 	}
 
@@ -229,6 +244,9 @@ func (s *MathSolver) decideDraw(v *GameView, b *TableBelief) Action {
 			}
 		}
 		val, feed := s.evalDiscardEVDetailed(v, b, d, openMelds, chiUsed, liveWall, canHu, huRes, skipV1, selfDefMult)
+		if p.ProtectTenpaiFeed && !canHu && t < TileBai && bestMinSh == 0 && candEval[t].MinShanten > 0 && v.Hand[TileBai] >= 2 {
+			val -= 4.0 * float64(max(v.Config.BaseScore, 1))
+		}
 		if t < TileBai {
 			candV1[t] = val
 			candFeed[t] = feed
@@ -297,15 +315,15 @@ func (s *MathSolver) decideDraw(v *GameView, b *TableBelief) Action {
 		}
 	}
 
-	// V5-P8: Exact Depth-2 Bellman contraction V2 = T(evalV1) on close shanten==2 discards!
-	// Unlike legacy evalV2 (which mixed V0 baseStay with no-S1 evalV1Core), every stay, draw, and meld
-	// transition evaluates exact evalV1 (including S1) at matched depth, and only compares sh==2 candidates.
-	if p.EnableExactV2Sh2 && !canHu && !qiduiDom && bestMinSh == 2 && bestAct.Kind == ActDiscard && bestAct.Tile < TileBai && candEval[bestAct.Tile].MinShanten == 2 {
+	// V5-P8 / V6-M3: Exact Depth-2 Bellman contraction V2 = T(evalV1) on close shanten==2 or shanten==1 discards!
+	runExactV2 := (p.EnableExactV2Sh2 && bestMinSh == 2) || (p.EnableExactV2Sh1 && bestMinSh == 1)
+	if runExactV2 && !canHu && !qiduiDom && bestAct.Kind == ActDiscard && bestAct.Tile < TileBai && candEval[bestAct.Tile].MinShanten == bestMinSh {
+		targetSh := bestMinSh
 		margin := 1.5 * float64(max(v.Config.BaseScore, 1))
 		var closeTiles [TileBai]int
 		nClose := 0
 		for t := range TileBai {
-			if v.Hand[t] == 0 || candPruned[t] || candEval[t].MinShanten != 2 {
+			if v.Hand[t] == 0 || candPruned[t] || candEval[t].MinShanten != targetSh {
 				continue
 			}
 			if candV1[t] >= bestDiscVal-margin {
@@ -331,7 +349,7 @@ func (s *MathSolver) decideDraw(v *GameView, b *TableBelief) Action {
 				h13 := v.Hand
 				h13[t]--
 				ev := candEval[t]
-				v2 := s.evalExactV2Sh2(v, b, &h13, &ev, openMelds, chiUsed, liveWall) - candFeed[t]
+				v2 := s.evalExactV2AtSh(v, b, &h13, &ev, openMelds, chiUsed, liveWall, targetSh) - candFeed[t]
 				if v2 > bestV2 {
 					bestV2 = v2
 					bestV2Tile = Tile(t)
@@ -435,6 +453,17 @@ func (s *MathSolver) evalDiscardEVDetailed(v *GameView, b *TableBelief, d Tile, 
 		}
 		if b.RiskScale < 0.9 && btVal < huVal*leadMargin {
 			return huVal - 1.0, 0
+		}
+		if p.LateUpgradeBTScale > 0 && e13.Jokers == 1 && huRes.Fan == 1 {
+			hotOpps := 0
+			for o := range 4 {
+				if o != v.Seat && (len(v.Melds[o]) >= 2 || len(v.Discards[o]) >= 8) {
+					hotOpps++
+				}
+			}
+			if hotOpps > 0 && btVal < huVal*(1.0+p.LateUpgradeBTScale*float64(hotOpps)) {
+				return huVal - 1.0, 0
+			}
 		}
 		feed := 0.0
 		if s.EnableFeedingModel {
@@ -705,9 +734,12 @@ func (s *MathSolver) evalTenpai13(v *GameView, b *TableBelief, hand13 *Counts, e
 		sumUpVal *= inv
 	}
 
-	// S2: Opponent discard peng/chi directly into Baotou from 0-shanten!
+	// S2 / V6-A: Opponent discard peng/chi directly into Baotou from 0-shanten!
 	if canUpgradeBT && p.EnableTenpaiMeldBT && s.EnableMelds && hand13[TileBai] > 0 {
-		mScale := p.V1MeldScale
+		mScale := p.TenpaiMeldBTScale
+		if mScale <= 0 {
+			mScale = p.V1MeldScale
+		}
 		if mScale <= 0 {
 			mScale = 0.55
 		}
@@ -726,7 +758,7 @@ func (s *MathSolver) evalTenpai13(v *GameView, b *TableBelief, hand13 *Counts, e
 				hPeng := *hand13
 				hPeng[t] -= 2
 				if btVal, ok := s.bestBaotouDiscardFrom14(v, b, &hPeng, openMelds+1, midWall); ok {
-					pM := math.Min(0.22, 3.0*pt*mob*mScale)
+					pM := math.Min(0.24, 3.0*pt*mob*mScale)
 					pUp += pM
 					sumUpVal += pM * btVal
 				}
@@ -734,7 +766,7 @@ func (s *MathSolver) evalTenpai13(v *GameView, b *TableBelief, hand13 *Counts, e
 			// Left opponent can discard a suited tile we can CHI into Baotou!
 			if chiUsed < MaxChiMelds && HasChiOption(hand13, tt) {
 				if btVal, ok := s.bestChiBaotouUpgrade(v, b, hand13, tt, openMelds, midWall); ok {
-					pM := math.Min(0.10, pt*mob*mScale)
+					pM := math.Min(0.12, pt*mob*mScale)
 					pUp += pM
 					sumUpVal += pM * btVal
 				}
@@ -974,7 +1006,8 @@ func (s *MathSolver) evalV0WithEval(v *GameView, b *TableBelief, hand13 *Counts,
 		return s.evalBaotouFast(v, b, hand13, e, openMelds, liveWall)
 	}
 	if e.MinShanten == 0 {
-		vTenpai := s.evalTenpai13(v, b, hand13, e, openMelds, chiUsed, liveWall, false)
+		checkUp := s.params().EnableFullTenpaiInV0 && e.MinBTShanten == 1 && (e.Jokers > 0 || b.Rem[TileBai] > 0)
+		vTenpai := s.evalTenpai13(v, b, hand13, e, openMelds, chiUsed, liveWall, checkUp)
 		if s.EnableBaotouDP && e.MinBTShanten >= 1 && e.MinBTShanten <= 3 && (e.Jokers > 0 || b.Rem[TileBai] > 0) {
 			vBT := s.evalBaotouBranchOnly(v, b, hand13, e, openMelds, chiUsed, liveWall)
 			if vBT > vTenpai {
@@ -1092,6 +1125,9 @@ func (s *MathSolver) evalV1(v *GameView, b *TableBelief, hand13 *Counts, openMel
 	// 2-chi cap awareness, Qidui protection, and 3x peng-to-Baotou speed!
 	expNext := expDraw
 	qiduiProtected := p.S1ProtectQidui && checkQidui && e.QiduiShanten <= 2 && (!p.SmartQiduiProtect || e.QiduiShanten <= e.StdShanten)
+	if p.QiduiDisableAtJ1M0 && e.Jokers >= 1 && e.QiduiShanten >= 2 {
+		qiduiProtected = false
+	}
 	if p.EnableV1MeldBackup && s.EnableMelds && e.MinShanten <= 2 && !qiduiProtected {
 		mScale := p.V1MeldScale
 		if mScale <= 0 {
@@ -1269,6 +1305,9 @@ func (s *MathSolver) evalV1Core(v *GameView, b *TableBelief, hand13 *Counts, e *
 	// unfairly undervalued against Pass(sh=2) whose analytical V0 already includes meldBonus!
 	expNext := expDraw
 	qiduiProtected := p.S1ProtectQidui && checkQidui && e.QiduiShanten <= 2 && (!p.SmartQiduiProtect || e.QiduiShanten <= e.StdShanten)
+	if p.QiduiDisableAtJ1M0 && e.Jokers >= 1 && e.QiduiShanten >= 2 {
+		qiduiProtected = false
+	}
 	if p.EnableMeldEvalConsistency && p.EnableV1MeldBackup && s.EnableMelds && !qiduiProtected {
 		mScale := p.V1MeldScale
 		if mScale <= 0 {
@@ -1627,8 +1666,12 @@ func (s *MathSolver) evalV2(v *GameView, b *TableBelief, hand13 *Counts, e *Hand
 // transitions all evaluate exact evalV1 (including S1 meld backup), guaranteeing zero depth
 // mismatch and letting sh=2 decisions see exact 1->0 tenpai wait widths & Baotou entries.
 func (s *MathSolver) evalExactV2Sh2(v *GameView, b *TableBelief, hand13 *Counts, e *Hand13Eval, openMelds, chiUsed, liveWall int) float64 {
+	return s.evalExactV2AtSh(v, b, hand13, e, openMelds, chiUsed, liveWall, 2)
+}
+
+func (s *MathSolver) evalExactV2AtSh(v *GameView, b *TableBelief, hand13 *Counts, e *Hand13Eval, openMelds, chiUsed, liveWall, targetSh int) float64 {
 	T := liveWall / 4
-	if T <= 1 || e.MinShanten != 2 {
+	if T <= 1 || e.MinShanten != targetSh {
 		return s.evalV1(v, b, hand13, openMelds, chiUsed, liveWall)
 	}
 	p := s.params()
@@ -1657,7 +1700,7 @@ func (s *MathSolver) evalExactV2Sh2(v *GameView, b *TableBelief, hand13 *Counts,
 					continue
 				}
 				en := s.evalHandAfterDiscard(&ctx14, &h14, Tile(d), openMelds)
-				imp := en.MinShanten < 2 ||
+				imp := en.MinShanten < targetSh ||
 					(s.EnableBaotouDP && (en.Baotou || en.MinBTShanten < e.MinBTShanten)) ||
 					(checkQidui && en.QiduiShanten < e.QiduiShanten)
 				if !imp {
@@ -1686,6 +1729,9 @@ func (s *MathSolver) evalExactV2Sh2(v *GameView, b *TableBelief, hand13 *Counts,
 
 	expNext := expDraw
 	qiduiProtected := p.S1ProtectQidui && checkQidui && e.QiduiShanten <= 2 && (!p.SmartQiduiProtect || e.QiduiShanten <= e.StdShanten)
+	if p.QiduiDisableAtJ1M0 && e.Jokers >= 1 && e.QiduiShanten >= 2 {
+		qiduiProtected = false
+	}
 	if p.EnableV1MeldBackup && s.EnableMelds && !qiduiProtected {
 		mScale := p.V1MeldScale
 		if mScale <= 0 {
@@ -1713,7 +1759,7 @@ func (s *MathSolver) evalExactV2Sh2(v *GameView, b *TableBelief, hand13 *Counts,
 						continue
 					}
 					en := s.evalHandAfterDiscard(&ctxPeng, &hPeng, Tile(d), openMelds+1)
-					if en.MinShanten < 2 || (s.EnableBaotouDP && (en.Baotou || en.MinBTShanten < e.MinBTShanten)) {
+					if en.MinShanten < targetSh || (s.EnableBaotouDP && (en.Baotou || en.MinBTShanten < e.MinBTShanten)) {
 						hNext := hPeng
 						hNext[d]--
 						if v0 := s.evalV0WithEval(v, b, &hNext, &en, openMelds+1, chiUsed, nextWall); v0 > bestMV0 {
@@ -1750,7 +1796,7 @@ func (s *MathSolver) evalExactV2Sh2(v *GameView, b *TableBelief, hand13 *Counts,
 							continue
 						}
 						en := s.evalHandAfterDiscard(&ctxChi, &hChi, Tile(d), openMelds+1)
-						if en.MinShanten < 2 || (s.EnableBaotouDP && (en.Baotou || en.MinBTShanten < e.MinBTShanten)) {
+						if en.MinShanten < targetSh || (s.EnableBaotouDP && (en.Baotou || en.MinBTShanten < e.MinBTShanten)) {
 							hNext := hChi
 							hNext[d]--
 							if v0 := s.evalV0WithEval(v, b, &hNext, &en, openMelds+1, chiUsed+1, nextWall); v0 > bestMV0 {
@@ -1818,7 +1864,11 @@ func (s *MathSolver) evalBaotouBranchOnly(v *GameView, b *TableBelief, hand13 *C
 		btWinUtil := b.WinMult*btFan + (b.WinUtility(v, 1) - b.WinMult)
 		pMidBT := 0.115
 		pLastBT := 0.095
-		if p.EnableJokerConditionedV0 {
+		if p.OpenBTLastRateBoost > 0 && openMelds >= 1 && j >= 1 {
+			boost := p.OpenBTLastRateBoost * float64(min(openMelds, 2))
+			pMidBT = clamp(pMidBT+boost*0.7, 0.115, 0.28)
+			pLastBT = clamp(pLastBT+boost, 0.095, 0.30)
+		} else if p.EnableJokerConditionedV0 {
 			if j >= 2 {
 				boost := 0.042 * float64(min(j-1, 2))
 				pMidBT = clamp(pMidBT+boost, 0.115, 0.24)
@@ -1850,11 +1900,17 @@ func (s *MathSolver) evalBaotouBranchOnly(v *GameView, b *TableBelief, hand13 *C
 			best = vBT
 		}
 	}
-	if s.EnableQiduiDP && openMelds == 0 && e.QiduiBTShan <= 4 && (j > 0 || b.Rem[TileBai] > 0) {
+	if s.EnableQiduiDP && openMelds == 0 && e.QiduiBTShan <= 4 && (j > 0 || b.Rem[TileBai] > 0) &&
+		!(p.QiduiDisableAtJ1M0 && j >= 1 && e.QiduiShanten >= 2) {
 		quadMult := float64(int(1) << min(e.Quads, 3))
 		qbtFan := 4.0 * quadMult * piaoFactor
 		qbtWinUtil := b.WinMult*qbtFan + (b.WinUtility(v, 1) - b.WinMult)
-		pLastQ := 0.065
+		qScale := 1.0
+		if p.QiduiRateScale > 0 && (!p.QiduiScaleJ1Only || j >= 1) {
+			qScale = p.QiduiRateScale
+		}
+		pMidQBT := 0.085 * qScale
+		pLastQ := 0.065 * qScale
 		pFirstQBT := pQBT
 		if j == 0 {
 			pLastQ = b.WallProb[TileBai]
@@ -1862,7 +1918,7 @@ func (s *MathSolver) evalBaotouBranchOnly(v *GameView, b *TableBelief, hand13 *C
 				pFirstQBT = b.WallProb[TileBai]
 			}
 		}
-		vQBT := solveLinearChainBelief(T, e.QiduiBTShan, pFirstQBT, 0.085, pLastQ, 0.90, b, stepOff, qbtWinUtil, endVal)
+		vQBT := solveLinearChainBelief(T, e.QiduiBTShan, pFirstQBT, pMidQBT, pLastQ, 0.90, b, stepOff, qbtWinUtil, endVal)
 		if vQBT > best {
 			best = vQBT
 		}
@@ -1915,7 +1971,17 @@ func (s *MathSolver) evalAnalyticalV0(v *GameView, b *TableBelief, hand13 *Count
 	// Optional fast O(34) shape-quality modulation (distinguishes live ryanmen & connected
 	// middle tiles from dead terminals/kanchan at shanten >= 1, especially crucial for 0-joker hands).
 	pMidStd, pLastStd, pWinStd := 0.22, 0.16, 0.105
-	if p.EnableJokerConditionedV0 {
+	if p.CalibrateV0StdSpeed {
+		// V6-B: Empirical 240-table Joker-calibrated Std transition rates!
+		switch {
+		case j == 0:
+			pMidStd, pLastStd, pWinStd = 0.22, 0.16, 0.095
+		case j == 1:
+			pMidStd, pLastStd, pWinStd = 0.31, 0.23, 0.145
+		default:
+			pMidStd, pLastStd, pWinStd = 0.38, 0.29, 0.205
+		}
+	} else if p.EnableJokerConditionedV0 {
 		switch {
 		case j == 0:
 			pMidStd, pLastStd, pWinStd = 0.195, 0.138, 0.072
@@ -1990,7 +2056,11 @@ func (s *MathSolver) evalAnalyticalV0(v *GameView, b *TableBelief, hand13 *Count
 		}
 		pMidBT := 0.115
 		pLastBT := 0.095
-		if p.EnableJokerConditionedV0 {
+		if p.OpenBTLastRateBoost > 0 && openMelds >= 1 && j >= 1 {
+			boost := p.OpenBTLastRateBoost * float64(min(openMelds, 2))
+			pMidBT = clamp(pMidBT+boost*0.7, 0.115, 0.28)
+			pLastBT = clamp(pLastBT+boost, 0.095, 0.30)
+		} else if p.EnableJokerConditionedV0 {
 			if j >= 2 {
 				boost := 0.042 * float64(min(j-1, 2))
 				pMidBT = clamp(pMidBT+boost, 0.115, 0.24)
@@ -2029,14 +2099,19 @@ func (s *MathSolver) evalAnalyticalV0(v *GameView, b *TableBelief, hand13 *Count
 	// Branch 3 & 4: Qidui & Qidui-Baotou (closed hands only, no melding -> lower step rates!)
 	vQ := math.Inf(-1)
 	vQBT := math.Inf(-1)
-	if s.EnableQiduiDP && openMelds == 0 && e.QiduiShanten <= 4 {
+	if s.EnableQiduiDP && openMelds == 0 && e.QiduiShanten <= 4 &&
+		!(p.QiduiDisableAtJ1M0 && j >= 1 && e.QiduiShanten >= 2) {
 		quadMult := float64(int(1) << min(e.Quads, 3))
 		qFan := 2.0 * quadMult
 		if j == 4 {
 			qFan *= 2.0
 		}
 		qWinUtil := b.WinMult*qFan + (b.WinUtility(v, 1) - b.WinMult)
-		pMidQ, pLastQ, pWinQ := 0.13, 0.09, 0.055
+		qScale := 1.0
+		if p.QiduiRateScale > 0 && (!p.QiduiScaleJ1Only || j >= 1) {
+			qScale = p.QiduiRateScale
+		}
+		pMidQ, pLastQ, pWinQ := 0.13*qScale, 0.09*qScale, 0.055*qScale
 		if p.QiduiDeadPenalty {
 			// Measure average live copies behind our odd single tiles (dead singles cannot pair without a joker!).
 			liveSingles, deadSingles, oddTotal := 0, 0, 0
@@ -2051,10 +2126,10 @@ func (s *MathSolver) evalAnalyticalV0(v *GameView, b *TableBelief, hand13 *Count
 				}
 			}
 			if oddTotal > 0 {
-				qQual := clamp(float64(liveSingles-2*deadSingles)/float64(oddTotal), -0.45, 0.35)
-				pMidQ = clamp(pMidQ*(1.0+0.35*qQual), 0.07, 0.18)
-				pLastQ = clamp(pLastQ*(1.0+0.50*qQual), 0.04, 0.14)
-				pWinQ = clamp(pWinQ*(1.0+0.60*qQual), 0.025, 0.09)
+				qQual := clamp(float64(liveSingles-2*deadSingles)/float64(oddTotal), -0.55, 0.35)
+				pMidQ = clamp(pMidQ*(1.0+0.35*qQual), 0.04, 0.18)
+				pLastQ = clamp(pLastQ*(1.0+0.50*qQual), 0.025, 0.14)
+				pWinQ = clamp(pWinQ*(1.0+0.60*qQual), 0.015, 0.09)
 			}
 		}
 		vQ = solveLinearChainBelief(T, e.QiduiShanten, pQ, pMidQ, pLastQ, pWinQ, b, stepOff,
@@ -2063,15 +2138,16 @@ func (s *MathSolver) evalAnalyticalV0(v *GameView, b *TableBelief, hand13 *Count
 		if s.EnableBaotouDP && e.QiduiBTShan <= 4 && (j > 0 || b.Rem[TileBai] > 0) {
 			qbtFan := 4.0 * quadMult * piaoFactor
 			qbtWinUtil := b.WinMult*qbtFan + (b.WinUtility(v, 1) - b.WinMult)
-			pLastQ := 0.065
+			pMidQBT := 0.085 * qScale
+			pLastQBT := 0.065 * qScale
 			pFirstQBT := pQBT
 			if j == 0 {
-				pLastQ = b.WallProb[TileBai]
+				pLastQBT = b.WallProb[TileBai]
 				if e.QiduiBTShan == 1 {
 					pFirstQBT = b.WallProb[TileBai]
 				}
 			}
-			vQBT = solveLinearChainBelief(T, e.QiduiBTShan, pFirstQBT, 0.085, pLastQ, 0.90, b, stepOff,
+			vQBT = solveLinearChainBelief(T, e.QiduiBTShan, pFirstQBT, pMidQBT, pLastQBT, 0.90, b, stepOff,
 				qbtWinUtil, endVal)
 		}
 	}
@@ -2268,6 +2344,17 @@ func (s *MathSolver) measureBranchAcceptance(b *TableBelief, hand13 *Counts, e *
 		pQBT += pBai
 	}
 
+	applyQiduiMeldDamp := openMelds == 0 && e.QiduiShanten <= 2
+	if s.params().SmartMeldBonusQidui && applyQiduiMeldDamp {
+		deadSingles := 0
+		for x := range TileBai {
+			if (hand13[x]&1) == 1 && b.Rem[x] == 0 {
+				deadSingles++
+			}
+		}
+		applyQiduiMeldDamp = e.QiduiShanten < e.StdShanten && deadSingles == 0
+	}
+
 	for t := range TileBai {
 		pt := b.WallProb[t]
 		if pt <= 0 || hand13[t] >= 4 {
@@ -2313,7 +2400,7 @@ func (s *MathSolver) measureBranchAcceptance(b *TableBelief, hand13 *Counts, e *
 			if chiUsed < MaxChiMelds && HasChiOption(hand13, tt) {
 				meldBonus += 0.45 * pt * mob * b.LeftSuitMob[suit]
 			}
-			if openMelds == 0 && e.QiduiShanten <= 2 {
+			if applyQiduiMeldDamp {
 				meldBonus *= 0.45
 			}
 			if stdImp {
@@ -2582,7 +2669,13 @@ func (s *MathSolver) decideResponsePeng(v *GameView, b *TableBelief) Action {
 		}
 		lossCost := b.LossMult[o] * b.OppExpFan[o]
 		if p.EnableMeldEvalConsistency {
-			if v.Seat == v.Dealer {
+			if p.ExactWinnerDealerBonus {
+				if v.Seat == v.Dealer {
+					lossCost += b.DealerKeepBonus
+				} else {
+					lossCost += 0.33 * b.DealerKeepBonus
+				}
+			} else if v.Seat == v.Dealer {
 				lossCost += b.DealerKeepBonus
 			} else if o == v.Dealer {
 				lossCost += 0.5 * b.DealerKeepBonus
@@ -2602,7 +2695,8 @@ func (s *MathSolver) decideResponsePeng(v *GameView, b *TableBelief) Action {
 	bestVal := passVal
 
 	// V4-A: Meld-to-Piao — live server allows Peng -> discard 白板 -> 财飘 (x4) whenever pre-meld hand is Baotou!
-	preMeldBT := p.EnableMeldToPiao && v.Hand[TileBai] >= 2 && s.evalHand(&v.Hand, openMelds).Baotou
+	eCur := s.evalHand(&v.Hand, openMelds)
+	preMeldBT := p.EnableMeldToPiao && v.Hand[TileBai] >= 2 && eCur.Baotou
 
 	// Evaluate PENG at matched V0 or V1Core depth!
 	hPeng := v.Hand
@@ -2628,9 +2722,13 @@ func (s *MathSolver) decideResponsePeng(v *GameView, b *TableBelief) Action {
 			}
 		} else {
 			en := s.evalHandAfterDiscard(&ctxPeng, &hPeng, Tile(d), openMelds+1)
-			if useV1Meld {
+			if p.BaotouSkipPeng && en.Baotou {
+				val = s.evalBaotou13(v, b, &h13, openMelds+1, 0, 0, liveWall, false, 2)
+			} else if useV1Meld {
 				if !en.Baotou && en.MinShanten == 0 && en.MinBTShanten == 1 && (en.Jokers > 0 || b.Rem[TileBai] > 0) {
 					val = s.evalTenpai13(v, b, &h13, &en, openMelds+1, chiUsed, liveWall, true)
+				} else if p.EnableV1MeldAtSh2 && !en.Baotou && en.MinShanten == 2 {
+					val = s.evalV1(v, b, &h13, openMelds+1, chiUsed, liveWall)
 				} else {
 					val = s.evalV1Core(v, b, &h13, &en, openMelds+1, chiUsed, liveWall)
 				}
@@ -2644,6 +2742,11 @@ func (s *MathSolver) decideResponsePeng(v *GameView, b *TableBelief) Action {
 					val -= b.FeedingPenaltyDynamic(v, Tile(d), s.postMeldDefMult(v, &en))
 				} else {
 					val -= b.FeedingPenalty(v, Tile(d))
+				}
+			}
+			if v.Hand[TileBai] >= 1 && p.JokerPengBonus != 0 {
+				if en.StdShanten < eCur.StdShanten || en.StdBTShanten < eCur.StdBTShanten {
+					val += p.JokerPengBonus
 				}
 			}
 		}
@@ -2754,7 +2857,8 @@ func (s *MathSolver) decideResponseChi(v *GameView, b *TableBelief) Action {
 	bestVal := passVal
 
 	// V4-A: Meld-to-Piao — live server allows Chi -> discard 白板 -> 财飘 (x4) whenever pre-meld hand is Baotou!
-	preMeldBT := p.EnableMeldToPiao && v.Hand[TileBai] >= 2 && s.evalHand(&v.Hand, openMelds).Baotou
+	eCur := s.evalHand(&v.Hand, openMelds)
+	preMeldBT := p.EnableMeldToPiao && v.Hand[TileBai] >= 2 && eCur.Baotou
 
 	chiQuotaPenalty := 0.0
 	if chiUsed == 1 {
@@ -2790,6 +2894,8 @@ func (s *MathSolver) decideResponseChi(v *GameView, b *TableBelief) Action {
 				if useV1Meld {
 					if !en.Baotou && en.MinShanten == 0 && en.MinBTShanten == 1 && (en.Jokers > 0 || b.Rem[TileBai] > 0) {
 						val = s.evalTenpai13(v, b, &h13, &en, openMelds+1, chiUsed+1, liveWall, true)
+					} else if p.EnableV1MeldAtSh2 && !en.Baotou && en.MinShanten == 2 {
+						val = s.evalV1(v, b, &h13, openMelds+1, chiUsed+1, liveWall)
 					} else {
 						val = s.evalV1Core(v, b, &h13, &en, openMelds+1, chiUsed+1, liveWall)
 					}
@@ -2806,6 +2912,11 @@ func (s *MathSolver) decideResponseChi(v *GameView, b *TableBelief) Action {
 						val -= b.FeedingPenaltyDynamic(v, Tile(d), s.postMeldDefMult(v, &en))
 					} else {
 						val -= b.FeedingPenalty(v, Tile(d))
+					}
+				}
+				if v.Hand[TileBai] >= 1 && p.JokerChiBonus != 0 {
+					if en.StdShanten < eCur.StdShanten || en.StdBTShanten < eCur.StdBTShanten {
+						val += p.JokerChiBonus
 					}
 				}
 			}
@@ -2826,6 +2937,9 @@ func (s *MathSolver) decideResponseChi(v *GameView, b *TableBelief) Action {
 
 func (s *MathSolver) postMeldDefMult(v *GameView, en *Hand13Eval) float64 {
 	if en.MinShanten == 0 || en.Baotou || en.Jokers >= 2 {
+		if s.params().ProtectTenpaiFeed {
+			return 0.35
+		}
 		return 0.85
 	}
 	if en.MinShanten >= 2 && en.Jokers == 0 {

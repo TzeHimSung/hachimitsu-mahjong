@@ -903,6 +903,8 @@ func presetParams(name string) (mathai.SolverParams, bool) {
 		return mathai.V4SolverParams(), true
 	case "v5":
 		return mathai.V5SolverParams(), true
+	case "v6":
+		return mathai.V6SolverParams(), true
 	case "live_style_v2":
 		// Empirically calibrated to ALL 1,600 real live rounds (200 tables, 4,800 opponent player-rounds):
 		// ~73.5% peng rate, ~41.4% chi rate, meld-to-piao, strong J=1 open-Baotou speed.
@@ -1256,23 +1258,32 @@ func presetParams(name string) (mathai.SolverParams, bool) {
 		p.EnableExactV2Sh2 = true
 		return p, true
 	default:
-		return mathai.SolverParams{}, false
+		return v6PresetParams(name)
 	}
 }
 
 func main() {
-	mode := flag.String("mode", "2v2", "mode: 2v2 | ablation | cross | v5_stage1 | v5_list")
-	candidate := flag.String("candidate", "v3", "candidate preset name for 2v2/cross")
+	mode := flag.String("mode", "2v2", "mode: 2v2 | ablation | cross | v5_stage1 | v5_list | dual_list | 1v3")
+	candidate := flag.String("candidate", "v3", "candidate preset name for 2v2/cross/1v3")
 	baseline := flag.String("baseline", "v2", "baseline preset name (default frozen v2)")
-	presetList := flag.String("presets", "", "comma-separated preset names for v5_list")
+	opp2 := flag.String("opp2", "live_top_v6", "second opponent preset for dual_list")
+	opps1v3 := flag.String("opps", "live_top_v6,live_style_v2,v5", "3 comma-separated opponent presets for 1v3")
+	presetList := flag.String("presets", "", "comma-separated preset names for v5_list/dual_list")
 	rounds := flag.Int("rounds", 300000, "total rounds (must be multiple of 16)")
 	seed := flag.Uint64("seed", 2026120501, "base RNG seed")
 	workers := flag.Int("workers", runtime.GOMAXPROCS(0), "parallel worker goroutines")
 	ycbk := flag.Bool("youcaibikao", false, "enable YouCaiBiKao rule")
+	useGPU := flag.Bool("gpu", false, "run benchmark on CUDA GPU (RTX 5080)")
+	gpuDevice := flag.Int("gpu-device", 0, "CUDA GPU device ordinal")
+	gpuBatch := flag.Int("gpu-batch", 0, "GPU seeds per kernel launch (0 = auto)")
 	flag.Parse()
 
 	cfg := mathai.DefaultRuleConfig()
 	cfg.YouCaiBiKao = *ycbk
+	if *useGPU {
+		runGPUMode(*mode, *candidate, *baseline, *opp2, *presetList, *opps1v3, cfg, *rounds, *seed, *gpuDevice, *gpuBatch)
+		return
+	}
 	seedCount := max(1, *rounds/(2*cfg.Rounds))
 
 	baseP, ok := presetParams(*baseline)

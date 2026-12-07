@@ -1,6 +1,7 @@
 package mathai
 
 import (
+	"runtime"
 	"sync"
 	"sync/atomic"
 )
@@ -55,6 +56,57 @@ func LookupHonorDeficit(c []uint8) SuitDeficit {
 	}
 	honorOnce.Do(initHonorCache)
 	return honorCache[key]
+}
+
+// ExportPackedHonorTable returns all 15,625 exact honor deficits packed as uint64
+// (identical layout to packSuitDeficit, ~125 KB) for GPU L2 upload.
+func ExportPackedHonorTable() []uint64 {
+	honorOnce.Do(initHonorCache)
+	out := make([]uint64, honorTableSize)
+	for i := range honorTableSize {
+		out[i] = packSuitDeficit(honorCache[i])
+	}
+	return out
+}
+
+// ExportPackedSuitTable populates and returns all 1,953,125 (5^9) exact numbered-suit
+// deficits packed as uint64 (~15.625 MB) in parallel across CPU cores for GPU L2 upload.
+func ExportPackedSuitTable() []uint64 {
+	out := make([]uint64, suitTableSize)
+	nw := runtime.GOMAXPROCS(0)
+	if nw < 1 {
+		nw = 1
+	}
+	chunk := (suitTableSize + nw - 1) / nw
+	var wg sync.WaitGroup
+	for w := range nw {
+		lo := w * chunk
+		hi := min(lo+chunk, suitTableSize)
+		if lo >= hi {
+			continue
+		}
+		wg.Add(1)
+		go func(start, end int) {
+			defer wg.Done()
+			var c [9]uint8
+			for idx := start; idx < end; idx++ {
+				if v := suitCache[idx].Load(); v != 0 {
+					out[idx] = v
+					continue
+				}
+				x := idx
+				for i := 8; i >= 0; i-- {
+					c[i] = uint8(x % 5)
+					x /= 5
+				}
+				v := packSuitDeficit(computeSuitDeficit(c[:]))
+				suitCache[idx].Store(v)
+				out[idx] = v
+			}
+		}(lo, hi)
+	}
+	wg.Wait()
+	return out
 }
 
 func packSuitDeficit(d SuitDeficit) uint64 {

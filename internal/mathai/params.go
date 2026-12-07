@@ -86,6 +86,26 @@ type SolverParams struct {
 	SmartQiduiProtect              bool    // P7: protect Qidui in S1 only when QiduiShanten <= StdShanten (eliminates Std=1/Q=2 cliff)
 	EnableExactV2Sh2               bool    // P8: exact depth-matched Bellman contraction V2 = T(evalV1) on close shanten==2 discards
 
+	// --- V6 First-Principles Pure-Math Upgrades (grounded in 240-table open-hand live forensic audit) ---
+	ExactWinnerDealerBonus bool    // V6-0: 谁胡谁坐庄 (dealer = winner) exact continuation utility & opp loss cost
+	TenpaiMeldBTScale      float64 // V6-A: scale for S2 opponent-discard Peng/Chi -> Baotou in evalTenpai13 (0 -> use V1MeldScale)
+	OpenBTLastRateBoost    float64 // V6-A: boost to pMidBT/pLastBT when openMelds>=1 && j>=1 in evalBaotouBranchOnly/V0
+	CalibrateV0StdSpeed    bool    // V6-B: empirically calibrated (J=0/1/2+) Std transition rates in evalAnalyticalV0
+	QiduiRateScale         float64 // V6-B: calibration scale on Qidui/QiduiBT transition rates (0 -> 1.0)
+	SmartMeldBonusQidui    bool    // V6-B: only apply 0.45x meldBonus damp when QiduiShanten < StdShanten && deadSingles==0
+	JokerPengBonus         float64 // V6-C: selective J>=1 Peng calibration (0 = pure Bellman)
+	JokerChiBonus          float64 // V6-C: selective J>=1 Chi calibration (0 = pure Bellman)
+	BaotouSkipPeng         bool    // V6-C: exact Baotou continuation after Peng skipping oppDrawsBeforeMe
+	CalibrateLive240Hazard bool    // V6-D: 240-table empirical fast daytime opponent hazard curve
+	ProtectTenpaiFeed      bool    // V6-D: cap feeding penalty so J>=2 / tenpai hands never break tenpai unless opp m>=3/piao
+	LateUpgradeBTScale     float64 // V6-E: extra margin on J=1 non-piao UpgradeBaotou against m>=2 / late opponents (0 = off)
+	QiduiDisableAtJ1M0     bool    // V6-B2 / LiveTopBot: suppress speculative Qidui detour on J>=1 when QiduiShanten >= 2
+	LiveTopAggroMeld       bool    // LiveTopBot archetype switch (used strictly for realistic live-opponent pool modeling)
+	EnableFullTenpaiInV0   bool    // V6-M1: evaluate full evalTenpai13 (draw-BT + S2 meld-BT) inside evalV0WithEval when sh=0 && BTSh=1
+	EnableV1MeldAtSh2      bool    // V6-M2: depth-matched evalV1 (instead of flat V0) for sh=2 post-meld hands in Peng/Chi
+	EnableExactV2Sh1       bool    // V6-M3: exact Depth-2 Bellman contraction V2=T(evalV1) on close sh=1 discards (fast: sh=0/BT children!)
+	QiduiScaleJ1Only       bool    // V6-M4: apply QiduiRateScale strictly on J>=1 so J=0 Qidui stays undampened
+
 	// --- Safe Hot-Path Acceleration ---
 	PruneDominatedV1 bool // skip expensive 260-state V1 lookahead on strictly dominated discards
 }
@@ -209,9 +229,39 @@ func V5SolverParams() SolverParams {
 	return p
 }
 
-// NewV5MathSolver returns the V5 pure-mathematical Hangzhou Mahjong solver.
+// NewV5MathSolver returns the immutable frozen V5 pure-mathematical Hangzhou Mahjong solver.
 func NewV5MathSolver() *MathSolver {
 	return NewMathSolverWithParams(V5SolverParams())
+}
+
+// V6SolverParams returns the 37M-round RTX 5080 ablation & Leave-One-Out verified V6 champion:
+//   - S2 (EnableTenpaiMeldBT, TenpaiMeldBTScale=0.65): exact opponent-discard Peng/Chi directly into
+//     2-fan Baotou from 0-shanten (+0.353 standalone, t=+4.38; +0.320/+0.374 LOO)
+//   - V6-M4 (QiduiRateScale=0.65, QiduiScaleJ1Only=true): J>=1-only Qidui speed calibration fixing
+//     live-replay 5.8x speculative 1-Joker Qidui detour while preserving J=0 Qidui (+0.347 standalone; +0.260 LOO)
+//   - SmartMeldBonusQidui: only dampens Peng/Chi meld mobility when QiduiShanten < StdShanten && deadSingles == 0,
+//     preserving J>=2 Baotou/Piao meld mobility (+0.108 LOO across two 1M-round seeds)
+//   - V6-M2 (EnableV1MeldAtSh2): depth-matched evalV1 (vs flat V0) for sh=2 post-meld hands in Peng/Chi
+//     (+0.064 standalone; +0.078 LOO)
+//   - Zero latency overhead vs V5 (1,439 rds/s == V5 1,440 rds/s). Unseen-seed 4-track verification:
+//     * vs Frozen V5 (1M rds):        +0.685 ± 0.143 pts/match (t=+4.78, p=1.77e-06, +4.9 ELO500)
+//     * vs LiveTopV6_Fast (1M rds):   +2.119 ± 0.170 pts/match (t=+12.46, p=1.27e-35, +10.6 ELO500, 5/5 strata)
+//     * 1v3 Mixed Table (1M rds):     +0.747 ± 0.231 pts/match vs field (t=+3.23, p=0.00122, +4.9 ELO500)
+//     * vs Frozen V5 YCBK=true (200k):+1.688 ± 0.428 pts/match (t=+3.94, p=8.18e-05, +7.6 ELO500)
+func V6SolverParams() SolverParams {
+	p := V5SolverParams()
+	p.EnableTenpaiMeldBT = true
+	p.TenpaiMeldBTScale = 0.65
+	p.QiduiRateScale = 0.65
+	p.QiduiScaleJ1Only = true
+	p.SmartMeldBonusQidui = true
+	p.EnableV1MeldAtSh2 = true
+	return p
+}
+
+// NewV6MathSolver returns the V6 pure-mathematical Hangzhou Mahjong solver.
+func NewV6MathSolver() *MathSolver {
+	return NewMathSolverWithParams(V6SolverParams())
 }
 
 // NewV2MathSolver returns the immutable frozen V2 solver used as the 2v2 control baseline.

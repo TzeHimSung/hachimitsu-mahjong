@@ -557,7 +557,19 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 			}
 			meldProgWeight := 2.4
 			progTemp := 3.0
-			if p.UseEmpiricalLiveHazard {
+			if p.CalibrateLive240Hazard {
+				// V6-D: Fitted directly to 240 live tables (1,920 rounds) fast daytime pool:
+				// m=0: d3-5=0.90%, d6-8=3.79%, d9-11=7.34%
+				// m=1: d3-5=2.20%, d6-8=6.59%, d9-11=9.86%
+				// m=2: d3-5=4.35%, d6-8=8.31%, d9-11=11.10%
+				// m=3: d3-5=6.38%, d6-8=14.38%, d9-11=19.20%
+				progShift = 9.4
+				if p.LiveHazProgShift > 0 {
+					progShift = p.LiveHazProgShift
+				}
+				meldProgWeight = 2.90
+				progTemp = 2.5
+			} else if p.UseEmpiricalLiveHazard {
 				// Fitted directly to 240 real live open-hand rounds on aihangma.com:
 				// d=4..7 m=0 -> tp 21%, d=8..11 m=0 -> tp 56.5%, d=4..7 m=2 -> tp 58.1%, d=8..11 m=3 -> tp 85.2%.
 				progShift = 10.6
@@ -581,7 +593,17 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 			// Normal tenpai wait (~5.5 live tiles / 60 unseen ≈ 0.09) plus baotou mixture.
 			pBaotouGivenTenpai := math.Min(0.32, 0.14*perOppJokers)
 			condWin := (1.0-pBaotouGivenTenpai)*0.095 + pBaotouGivenTenpai*0.85
-			if p.UseEmpiricalLiveHazard {
+			if p.CalibrateLive240Hazard {
+				baseCond := 0.105
+				if mCnt == 1 {
+					baseCond = 0.120
+				} else if mCnt == 2 {
+					baseCond = 0.145
+				} else if mCnt >= 3 {
+					baseCond = 0.210
+				}
+				condWin = (1.0-pBaotouGivenTenpai)*baseCond + pBaotouGivenTenpai*0.85
+			} else if p.UseEmpiricalLiveHazard {
 				// Empirical win|tenpai rises modestly with melds (more Baotou & wide waits on fast hands)
 				// while remaining smoothly bounded to avoid Dealer panic.
 				baseCond := 0.105
@@ -655,7 +677,14 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 
 		lossCost := b.LossMult[s] * fan
 		// Include dealer-rotation continuation effect in opponent win cost:
-		if v.Seat == v.Dealer {
+		if p.ExactWinnerDealerBonus {
+			// V6-0 (verified 3,360/3,360 live rounds): 谁胡谁坐庄 (winner becomes next dealer).
+			if v.Seat == v.Dealer {
+				lossCost += b.DealerKeepBonus
+			} else {
+				lossCost += 0.33 * b.DealerKeepBonus
+			}
+		} else if v.Seat == v.Dealer {
 			// Any opponent winning knocks me off Dealer!
 			lossCost += b.DealerKeepBonus
 		} else if s == v.Dealer {
@@ -768,7 +797,10 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 // WinUtility returns the expected utility of winning immediately with fan.
 func (b *TableBelief) WinUtility(v *GameView, fan int) float64 {
 	u := b.WinMult * float64(fan)
-	if v.Seat == v.Dealer {
+	if b.params.ExactWinnerDealerBonus {
+		// V6-0: Whoever wins becomes next dealer (谁胡谁坐庄) -> full DealerKeepBonus for ALL seats!
+		u += b.DealerKeepBonus
+	} else if v.Seat == v.Dealer {
 		u += b.DealerKeepBonus
 	} else if (v.Dealer+1)%4 == v.Seat {
 		u += 0.65 * b.DealerKeepBonus
@@ -796,7 +828,13 @@ func (b *TableBelief) EndgameLoss(v *GameView, remOppDraws int, frozen bool) flo
 			lam = b.OppFrozenLambda[o]
 		}
 		lossCost := b.LossMult[o] * b.OppExpFan[o]
-		if v.Seat == v.Dealer {
+		if b.params.ExactWinnerDealerBonus {
+			if v.Seat == v.Dealer {
+				lossCost += b.DealerKeepBonus
+			} else {
+				lossCost += 0.33 * b.DealerKeepBonus
+			}
+		} else if v.Seat == v.Dealer {
 			lossCost += b.DealerKeepBonus
 		} else if o == v.Dealer {
 			lossCost += 0.5 * b.DealerKeepBonus

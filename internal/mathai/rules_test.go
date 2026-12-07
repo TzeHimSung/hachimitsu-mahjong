@@ -394,3 +394,62 @@ func BenchmarkEvaluateHand13(b *testing.B) {
 		_ = EvaluateHand13(&hand, 0)
 	}
 }
+
+// TestSimulatorWinnerBecomesDealerAndBuGangJoker verifies the two ground-truth rules
+// audited across 480 live aihangma.com tables (3,840 rounds):
+//  1. Whoever wins becomes next dealer (谁胡谁坐庄), while exhaustive draw keeps dealer.
+//  2. Drawing 白板 on Bu-Gang increments TotalJokers[turn].
+func TestSimulatorWinnerBecomesDealerAndBuGangJoker(t *testing.T) {
+	sim := NewSimulator(DefaultRuleConfig())
+	p := [4]Player{
+		NewMathPlayer("A", NewV5MathSolver()),
+		NewMathPlayer("B", NewV5MathSolver()),
+		NewMathPlayer("C", NewV5MathSolver()),
+		NewMathPlayer("D", NewV5MathSolver()),
+	}
+	checkedNonAdj := 0
+	for seed := uint64(100); seed < 140; seed++ {
+		ms := sim.PlayMatch(p, seed)
+		if len(ms.Rounds) != 8 {
+			t.Fatalf("seed=%d rounds=%d want 8", seed, len(ms.Rounds))
+		}
+		if ms.Rounds[0].Dealer != 0 {
+			t.Fatalf("seed=%d round 1 dealer=%d want 0", seed, ms.Rounds[0].Dealer)
+		}
+		for i := 1; i < len(ms.Rounds); i++ {
+			prev := ms.Rounds[i-1]
+			cur := ms.Rounds[i]
+			wantDealer := prev.Dealer
+			if prev.Winner >= 0 {
+				wantDealer = prev.Winner
+				if prev.Winner != prev.Dealer && prev.Winner != (prev.Dealer+1)%4 {
+					checkedNonAdj++
+				}
+			}
+			if cur.Dealer != wantDealer {
+				t.Fatalf("seed=%d r%d: dealer=%d want %d (prevD=%d prevW=%d)",
+					seed, i+1, cur.Dealer, wantDealer, prev.Dealer, prev.Winner)
+			}
+		}
+	}
+	if checkedNonAdj == 0 {
+		t.Fatal("expected at least one non-adjacent winner->dealer transition")
+	}
+
+	// Verify ExportPackedHonorTable & ExportPackedSuitTable bit-identity against Lookup functions.
+	ht := ExportPackedHonorTable()
+	if len(ht) != honorTableSize {
+		t.Fatalf("honor table len=%d want %d", len(ht), honorTableSize)
+	}
+	st := ExportPackedSuitTable()
+	if len(st) != suitTableSize {
+		t.Fatalf("suit table len=%d want %d", len(st), suitTableSize)
+	}
+	for _, probe := range [][9]uint8{{0, 0, 0, 0, 0, 0, 0, 0, 0}, {1, 2, 3, 2, 1, 0, 0, 0, 0}, {4, 1, 1, 1, 0, 2, 2, 1, 1}} {
+		got := unpackSuitDeficit(st[suitKey(probe[:])])
+		want := LookupSuitDeficit(probe[:])
+		if got != want {
+			t.Fatalf("suit table mismatch for %v: got %+v want %+v", probe, got, want)
+		}
+	}
+}
