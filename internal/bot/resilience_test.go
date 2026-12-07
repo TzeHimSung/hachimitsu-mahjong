@@ -37,7 +37,7 @@ func TestPendingFullCannotSubmitOrEndEitherMode(t *testing.T) {
 						f["pending"] = true
 						jsonOut(w, f)
 					default:
-						jsonOut(w, map[string]bool{"finished": true})
+						jsonOut(w, finalFrame(3))
 					}
 				}
 			})

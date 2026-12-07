@@ -12,6 +12,7 @@ func NewEngine(deviceOrdinal int) (*Engine, error) {
 }
 
 func (e *Engine) DeviceSummary() string { return "unavailable" }
+func (e *Engine) KernelStats() string   { return "unavailable" }
 func (e *Engine) Close()                {}
 
 func (e *Engine) QueryABISizes() ([6]int32, error) {

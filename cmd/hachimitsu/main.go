@@ -19,7 +19,7 @@ import (
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/timingreport"
 )
 
-const usage = "Usage: hachimitsu check [--route env|direct | --compare-routes] [--trace-dir DIR]\n       hachimitsu test-room [--strategy math|tsumogiri] [--poll-mode legacy|adaptive] [--state-cache off|etag] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu match-once [--strategy math|tsumogiri] [--rooms N] [--poll-mode legacy|adaptive] [--state-cache off|etag] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu timing-report --trace-dir DIR [--replay FILE | --replay-dir DIR] [--budget-config FILE] [--budget-csv FILE]\nDefaults: strategy=" + bot.DefaultStrategy + ", rooms=1, route=env, poll-mode=" + bot.DefaultPollMode + ", state-cache=" + bot.DefaultStateCache + ". Set MAJIANG_TOKEN for player commands only. Only match-once enters public matchmaking."
+const usage = "Usage: hachimitsu check [--route env|direct | --compare-routes] [--trace-dir DIR]\n       hachimitsu test-room [--strategy math|tsumogiri] [--poll-mode legacy|adaptive] [--state-cache off|etag] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu match-once [--strategy math|tsumogiri] [--rooms N] [--target-elo N] [--poll-mode legacy|adaptive] [--state-cache off|etag] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu timing-report --trace-dir DIR [--replay FILE | --replay-dir DIR] [--budget-config FILE] [--budget-csv FILE]\nDefaults: strategy=" + bot.DefaultStrategy + ", rooms=1, target-elo=0 (off), route=env, poll-mode=" + bot.DefaultPollMode + ", state-cache=" + bot.DefaultStateCache + ". Set MAJIANG_TOKEN for player commands only. Only match-once enters public matchmaking. For either room command, Ctrl+C finishes the admitted room and archives configured replays; press twice to cancel."
 
 const origin = "https://www.aihangma.com"
 
@@ -42,6 +42,10 @@ func runIO(ctx context.Context, args []string, token string, stdout, out io.Writ
 }
 
 func runWithOrigin(ctx context.Context, endpoint string, args []string, token string, stdout, out io.Writer) int {
+	return runWithSignals(ctx, endpoint, args, token, stdout, out, nil)
+}
+
+func runWithSignals(ctx context.Context, endpoint string, args []string, token string, stdout, out io.Writer, interrupts <-chan os.Signal) int {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
 		fmt.Fprintln(stdout, usage)
 		return 0
@@ -59,6 +63,7 @@ func runWithOrigin(ctx context.Context, endpoint string, args []string, token st
 	strategy := bot.DefaultStrategy
 	replayDir := ""
 	rooms := 1
+	targetELO := 0
 	compare := false
 	if args[0] == "timing-report" {
 		fs.StringVar(&report.ReplayPath, "replay", "", "local replay JSON")
@@ -76,6 +81,7 @@ func runWithOrigin(ctx context.Context, endpoint string, args []string, token st
 			fs.StringVar(&replayDir, "replay-dir", "", "save post-room replay event logs into directory")
 			if args[0] == "match-once" {
 				fs.IntVar(&rooms, "rooms", 1, "number of sequential public match rooms to play")
+				fs.IntVar(&targetELO, "target-elo", 0, "stop matchmaking at this settled rating (0 disables)")
 			}
 		}
 	}
@@ -90,7 +96,7 @@ func runWithOrigin(ctx context.Context, endpoint string, args []string, token st
 		}
 	})
 	if route != "env" && route != "direct" || poll != "adaptive" && poll != "legacy" || cache != "off" && cache != "etag" ||
-		strategy != bot.StrategyMath && strategy != bot.StrategyTsumogiri || rooms < 1 || compare && routeSet {
+		strategy != bot.StrategyMath && strategy != bot.StrategyTsumogiri || rooms < 1 || targetELO < 0 || compare && routeSet {
 		fmt.Fprintln(out, usage)
 		return 2
 	}
@@ -146,6 +152,35 @@ func runWithOrigin(ctx context.Context, endpoint string, args []string, token st
 		err = runner.SetStrategy(strategy)
 		runner.SetReplayDir(replayDir)
 	}
+	if err == nil && args[0] == "match-once" {
+		err = runner.SetTargetELO(targetELO)
+	}
+	if err == nil && roomCommand(args[0]) && interrupts != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for n := 1; ; n++ {
+				select {
+				case <-ctx.Done():
+					return
+				case _, ok := <-interrupts:
+					if !ok {
+						return
+					}
+				}
+				if n == 1 {
+					runner.RequestDrain()
+					log.Warn("draining: finishing the admitted room and its replay archive; interrupt again to cancel")
+				} else {
+					cancel()
+					return
+				}
+			}
+		}()
+		defer func() { cancel(); <-done }()
+	}
 	if err == nil {
 		runCtx := timing.WithRoute(ctx, route)
 		if args[0] == "match-once" {
@@ -173,7 +208,16 @@ func runWithOrigin(ctx context.Context, endpoint string, args []string, token st
 	return 0
 }
 
+func roomCommand(name string) bool { return name == "match-once" || name == "test-room" }
+
 func main() {
+	if len(os.Args) > 1 && roomCommand(os.Args[1]) {
+		interrupts := make(chan os.Signal, 2)
+		signal.Notify(interrupts, os.Interrupt)
+		code := runWithSignals(context.Background(), origin, os.Args[1:], os.Getenv("MAJIANG_TOKEN"), os.Stdout, os.Stderr, interrupts)
+		signal.Stop(interrupts)
+		os.Exit(code)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	code := runIO(ctx, os.Args[1:], os.Getenv("MAJIANG_TOKEN"), os.Stdout, os.Stderr)
 	stop()

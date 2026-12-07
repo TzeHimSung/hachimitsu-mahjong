@@ -58,7 +58,7 @@ func (s *RoomSummary) addTable(st TableStats) {
 	}
 }
 
-func (r *Runner) Run(ctx context.Context, mode string) error {
+func (r *Runner) Run(ctx context.Context, mode string) (result error) {
 	if mode == "match-once" {
 		return r.RunMatches(ctx, 1)
 	}
@@ -66,7 +66,18 @@ func (r *Runner) Run(ctx context.Context, mode string) error {
 	if mode != "check" && mode != "test-room" {
 		return errors.New("unknown command")
 	}
-	me, err := retryRead(ctx, "me", r.client.Me)
+	prepare := ctx
+	if mode == "test-room" {
+		var finish func()
+		prepare, finish = r.admissionContext(ctx)
+		defer finish()
+		defer func() {
+			if ctx.Err() == nil && r.drainCtx.Err() != nil && errors.Is(result, context.Canceled) {
+				result = nil // Drained before discovery or readiness, no room abandoned.
+			}
+		}()
+	}
+	me, err := retryRead(prepare, "me", r.client.Me)
 	if err != nil {
 		return fmt.Errorf("check identity: %w", err)
 	}
@@ -83,16 +94,22 @@ func (r *Runner) Run(ctx context.Context, mode string) error {
 		return errors.New("test-room requires a private seat token, not a global token")
 	}
 	id := me.TournamentID
-	d, err := r.tournament(ctx, id)
+	d, err := r.tournament(prepare, id)
 	if err != nil {
 		return err
+	}
+	// A scoped seat discovered in a running room is already admitted. From
+	// this point even its setup reads must survive the first interrupt.
+	running := d.Status == "running"
+	if running {
+		prepare = ctx
 	}
 	switch d.Kind {
 	case "test":
 	case "":
 		// Formal events also issue scoped tokens. Only test/auto rooms expose this
 		// read-only listing, and auto rooms never issue scoped seat tokens.
-		_, err := retryRead(ctx, "test.games", func(ctx context.Context) (struct{}, error) { return struct{}{}, r.client.CheckTestRoom(ctx, id) })
+		_, err := retryRead(prepare, "test.games", func(ctx context.Context) (struct{}, error) { return struct{}{}, r.client.CheckTestRoom(ctx, id) })
 		if err != nil {
 			return fmt.Errorf("cannot verify private room; did not ready: %w", err)
 		}
@@ -103,16 +120,16 @@ func (r *Runner) Run(ctx context.Context, mode string) error {
 		r.log.Info("room already ended; not reopening", "status", d.Status)
 		return nil
 	}
-	cfg, err := retryRead(ctx, "rules", r.client.Rules)
+	cfg, err := retryRead(prepare, "rules", r.client.Rules)
 	if err != nil {
 		return fmt.Errorf("read private rules: %w", err)
 	}
 	r.log.Info("private rules", "tables", cfg.M, "rounds", cfg.Rounds, "base", cfg.BaseScore, "you_cai_bi_kao", cfg.YouCaiBiKao, "peng_s", cfg.PengTimeoutSec, "chi_s", cfg.ChiTimeoutSec, "discard_s", cfg.DiscardTimeoutSec, "strategy", r.strategy)
-	if err = r.warm(ctx, 2*min(max(cfg.M, 1), 16)+1); err != nil {
+	if err = r.warm(prepare, 2*min(max(cfg.M, 1), 16)+1); err != nil {
 		return err
 	}
 	r.log.Info("following one room", "room", id, "mode", mode, "strategy", r.strategy)
-	_, err = r.followRoom(ctx, id, true, cfg, me.UserID)
+	_, err = r.followRoom(ctx, id, !running, cfg, me.UserID)
 	return err
 }
 
@@ -122,15 +139,21 @@ func (r *Runner) RunMatches(ctx context.Context, rooms int) error {
 		return errors.New("rooms must be >= 1")
 	}
 	ctx = timing.WithPollMode(ctx, r.pollMode)
-	me, err := retryRead(ctx, "me", r.client.Me)
-	if err != nil {
-		return fmt.Errorf("check identity: %w", err)
+	admissions, cancelAdmissions := r.admissionContext(ctx)
+	defer cancelAdmissions()
+	if r.drainCtx.Err() != nil {
+		return ctx.Err()
 	}
-	if me.TournamentID != "" {
-		return errors.New("match-once requires a global token, not a scoped seat token")
+	me, stop, err := r.matchPreflight(admissions)
+	if r.drainCtx.Err() != nil {
+		return ctx.Err()
 	}
-	if err = r.warm(ctx, 22); err != nil {
+	if err != nil || stop {
 		return err
+	}
+	lastGamesPlayed := 0
+	if r.targetELO > 0 {
+		lastGamesPlayed = me.ELO.GamesPlayed
 	}
 
 	var (
@@ -157,20 +180,15 @@ func (r *Runner) RunMatches(ctx context.Context, rooms int) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		id, err := r.match(ctx)
+		if r.drainCtx.Err() != nil {
+			break
+		}
+		id, err := r.match(ctx, admissions)
 		if err != nil {
-			if rooms == 1 || fatalRoomError(err) || ctx.Err() != nil {
-				return err
+			if ctx.Err() == nil && r.drainCtx.Err() != nil && errors.Is(err, context.Canceled) {
+				break
 			}
-			consecutiveFailures++
-			r.log.Error("match room failed", "room_no", roomNo, "rooms", rooms, "consecutive_failures", consecutiveFailures, "err", err)
-			if consecutiveFailures >= 3 {
-				return fmt.Errorf("aborting after %d consecutive match failures: %w", consecutiveFailures, err)
-			}
-			if werr := wait(ctx, r.roomPause); werr != nil {
-				return werr
-			}
-			continue
+			return err
 		}
 		r.log.Info("following room", "room_no", roomNo, "rooms", rooms, "room", id, "strategy", r.strategy)
 		summary, followErr := r.followRoom(ctx, id, false, platform.Config{}, me.UserID)
@@ -228,22 +246,65 @@ func (r *Runner) RunMatches(ctx context.Context, rooms int) error {
 			"cum_rej409", sumRej, "cum_fallbacks", sumFallbacks,
 		)
 
-		if followErr != nil {
-			if rooms == 1 || fatalRoomError(followErr) || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if r.targetELO > 0 {
+			var elo *platform.ELOInfo
+			var settleErr error
+			if summary.Status == "finished" {
+				elo, settleErr = r.checkPostRoomELO(ctx, me.UserID, lastGamesPlayed)
+			} else {
+				settleErr = fmt.Errorf("room not confirmed finished (status %q)", summary.Status)
+			}
+			r.logSettlement(ctx, roomNo, elo, settleErr)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			// Stopping only needs a verified rating. Starting another room also
+			// needs a confirmed settlement; an unchanged count cannot admit it.
+			stop = r.targetReached(elo)
+			if settleErr != nil && (fatalRoomError(settleErr) || !stop && roomNo < rooms && r.drainCtx.Err() == nil) {
+				return errors.Join(followErr, fmt.Errorf("elo settlement unconfirmed; refusing another match: %w", settleErr))
+			}
+			if fatalRoomError(followErr) {
 				return followErr
 			}
-			r.log.Warn("room completed with errors; continuing batch", "room_no", roomNo, "room", id, "err", followErr)
+			if settleErr == nil {
+				lastGamesPlayed = elo.GamesPlayed
+			}
+			if stop {
+				r.log.Info("target elo reached; stopping matchmaking", "room_no", roomNo, "rating", elo.Rating, "target_elo", r.targetELO)
+			}
+		}
+		if followErr != nil {
+			if !roomEnded(summary.Status) || fatalRoomError(followErr) || ctx.Err() != nil {
+				return followErr
+			}
+			r.log.Warn("room completed with table errors", "room_no", roomNo, "room", id, "err", followErr)
+			if stop {
+				break // The target was independently verified after the archived room.
+			}
+			if rooms == 1 || r.drainCtx.Err() != nil {
+				return followErr
+			}
 			if consecutiveFailures >= 3 {
 				return fmt.Errorf("aborting after %d consecutive failed rooms: %w", consecutiveFailures, followErr)
 			}
 		}
 
+		if stop || r.drainCtx.Err() != nil {
+			break
+		}
 		if roomNo < rooms {
 			pause := r.roomPause
 			if pause > 0 {
 				r.log.Info("pausing before next match room", "next_room", roomNo+1, "pause_s", pause.Seconds())
-				if err := wait(ctx, pause); err != nil {
-					return err
+				if err := wait(admissions, pause); err != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					break
 				}
 			}
 		}
@@ -271,10 +332,13 @@ func (r *Runner) RunMatches(ctx context.Context, rooms int) error {
 			"discard", sumDiscard, "pass", sumPass, "rej409", sumRej, "fallbacks", sumFallbacks,
 		)
 	}
-	return nil
+	return ctx.Err()
 }
 
 func fatalRoomError(err error) bool {
+	if errors.Is(err, platform.ErrProtocol) {
+		return true
+	}
 	e := apiError(err)
 	if e == nil {
 		return false
@@ -312,7 +376,7 @@ func (r *Runner) tournament(ctx context.Context, id string) (platform.Tournament
 	return retryRead(ctx, "tournament", func(ctx context.Context) (platform.Tournament, error) { return r.client.Tournament(ctx, id) })
 }
 
-func (r *Runner) match(ctx context.Context) (string, error) {
+func (r *Runner) match(ctx, admissions context.Context) (string, error) {
 	baseDelay := r.matchDelay
 	if baseDelay <= 0 {
 		baseDelay = 6 * time.Second
@@ -320,6 +384,14 @@ func (r *Runner) match(ctx context.Context) (string, error) {
 	maxDelay := max(30*time.Second, baseDelay)
 	n := 0
 	for delay := baseDelay; ; delay = min(2*delay, maxDelay) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		// This check is the admission boundary. Once it passes, do not cancel
+		// the POST on drain: the server may already have allocated its room.
+		if err := r.drainCtx.Err(); err != nil {
+			return "", err
+		}
 		n++
 		attempt := timing.WithAttempt(ctx, n)
 		id, err := r.client.Match(attempt)
@@ -327,16 +399,15 @@ func (r *Runner) match(ctx context.Context) (string, error) {
 			return id, nil
 		}
 		e := apiError(err)
-		retryable := errors.Is(err, platform.ErrTransport) || (e != nil && (e.Status == 429 ||
-			e.Status == 502 || e.Status == 503 || e.Status == 504 ||
+		retryable := e != nil && (e.Status == 429 ||
 			e.Code == "MATCH_BUSY" || e.Code == "MATCH_LIMIT_REACHED" ||
 			e.Code == "MATCH_UNAVAILABLE" || e.Code == "AUTH_UNAVAILABLE" ||
-			e.Code == "TRANSPORT_UNAVAILABLE"))
+			e.Code == "TRANSPORT_UNAVAILABLE")
 		if !retryable {
 			return "", fmt.Errorf("match not confirmed; not starting another room: %w", err)
 		}
 		r.log.Warn("match request retrying", "attempt", n, "err", err)
-		if err = timedBackoff(attempt, "match", delayFor(err, delay)); err != nil {
+		if err = timedBackoff(timing.WithAttempt(admissions, n), "match", delayFor(err, delay)); err != nil {
 			return "", err
 		}
 	}
@@ -389,13 +460,15 @@ func (r *Runner) followWithRules(ctx context.Context, id string, private bool, r
 	return err
 }
 
-func (r *Runner) followRoom(ctx context.Context, id string, private bool, rules platform.Config, myUserID string) (summary RoomSummary, result error) {
+func (r *Runner) followRoom(ctx context.Context, id string, needsReady bool, rules platform.Config, myUserID string) (summary RoomSummary, result error) {
 	summary.RoomID = id
 	ctx, cancel := context.WithCancelCause(ctx)
+	tableCtx, stopTables := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	defer func() {
 		cause := context.Cause(ctx)
 		cancel(nil)
+		stopTables()
 		workers.Wait()
 		if cause != nil {
 			result = cause
@@ -417,7 +490,11 @@ func (r *Runner) followRoom(ctx context.Context, id string, private bool, rules 
 		} else {
 			summary.TablesFinished++
 			discovery.members[g.id] = ended
-			r.log.Info("game finished", "game", g.id, "rounds", g.stats.Rounds, "score", g.stats.Score, "rank", g.stats.Rank, "hu", g.stats.Hu, "gang", g.stats.Gang, "peng", g.stats.Peng, "chi", g.stats.Chi, "piao", g.stats.Piao, "rej409", g.stats.Rejected)
+			var score, rank any = "unknown", "unknown"
+			if g.stats.HasScore {
+				score, rank = g.stats.Score, g.stats.Rank
+			}
+			r.log.Info("game finished", "game", g.id, "rounds", g.stats.Rounds, "score", score, "rank", rank, "hu", g.stats.Hu, "gang", g.stats.Gang, "peng", g.stats.Peng, "chi", g.stats.Chi, "piao", g.stats.Piao, "rej409", g.stats.Rejected)
 		}
 	}
 	applyRanking := func(entries []platform.RankingEntry) {
@@ -453,11 +530,22 @@ func (r *Runner) followRoom(ctx context.Context, id string, private bool, rules 
 		)
 	}
 
-	ready := false
+	discover := ctx
+	if needsReady {
+		var finish func()
+		discover, finish = r.admissionContext(ctx)
+		defer finish()
+	}
+	ready := !needsReady
+	readyInDoubt := false
 	admission := time.Now()
 	readyAttempts := 0
 	for {
-		d, err := r.tournament(ctx, id)
+		pollCtx := ctx
+		if !ready && !readyInDoubt {
+			pollCtx = discover
+		}
+		d, err := r.tournament(pollCtx, id)
 		if err != nil {
 			if e := apiError(err); e != nil && e.Code == "TOURNAMENT_NOT_FOUND" && sawRunning && active == 0 {
 				summary.Status = "closed"
@@ -477,8 +565,9 @@ func (r *Runner) followRoom(ctx context.Context, id string, private bool, rules 
 			r.log.Info("room ended; not requeueing", "room", id, "status", d.Status)
 			if d.Status == "finished" && active > 0 {
 				// Let outstanding action receipts and final snapshots arrive before closing streams.
-				t := time.NewTimer(5 * time.Second)
+				t := time.NewTimer(r.tableFinishGrace)
 				defer t.Stop()
+			waitForTables:
 				for active > 0 {
 					select {
 					case g := <-done:
@@ -488,9 +577,9 @@ func (r *Runner) followRoom(ctx context.Context, id string, private bool, rules 
 						logSummary()
 						return summary, ctx.Err()
 					case <-t.C:
-						applyRanking(lastRanking)
-						logSummary()
-						return summary, errors.Join(failures...)
+						stopTables()
+						r.log.Warn("final table statistics incomplete; proceeding to archive", "room", id, "tables_pending", active)
+						break waitForTables
 					}
 				}
 			}
@@ -506,7 +595,15 @@ func (r *Runner) followRoom(ctx context.Context, id string, private bool, rules 
 				r.archiveRoomReplays(ctx, id, roomGames)
 			}
 			return summary, errors.Join(failures...)
-		case d.Status == "registering" && private && !ready:
+		case d.Status == "registering" && !ready:
+			if r.drainCtx.Err() != nil {
+				if readyInDoubt {
+					// The server may have accepted READY before its reply was lost.
+					// Watch this known room; do not send a second READY on drain.
+					break
+				}
+				return summary, ctx.Err()
+			}
 			readyAttempts++
 			attempt := timing.WithAttempt(ctx, readyAttempts)
 			if err = r.client.Ready(attempt); err == nil {
@@ -516,7 +613,13 @@ func (r *Runner) followRoom(ctx context.Context, id string, private bool, rules 
 			} else if e := apiError(err); e != nil && e.Code == "TOURNAMENT_STARTED" {
 				ready = true
 			} else if temporary(err) {
-				if err = timedBackoff(attempt, "ready", delayFor(err, time.Second)); err != nil {
+				if e == nil || e.Status >= 500 {
+					readyInDoubt = true
+				}
+				if err = timedBackoff(timing.WithAttempt(discover, readyAttempts), "ready", delayFor(err, time.Second)); err != nil {
+					if readyInDoubt && ctx.Err() == nil && r.drainCtx.Err() != nil {
+						continue
+					}
 					return summary, err
 				}
 				continue
@@ -524,6 +627,7 @@ func (r *Runner) followRoom(ctx context.Context, id string, private bool, rules 
 				return summary, fmt.Errorf("ready: %w", err)
 			}
 		case d.Status == "running":
+			ready = true
 			sawRunning = true
 			if !admission.IsZero() {
 				if timing.Enabled(ctx) {
@@ -545,13 +649,13 @@ func (r *Runner) followRoom(ctx context.Context, id string, private bool, rules 
 				workers.Add(1)
 				go func(id string, peng time.Duration, cfg platform.Config) {
 					defer workers.Done()
-					stats, err := r.playWithConfig(ctx, id, peng, cfg)
+					stats, err := r.playWithConfig(tableCtx, id, peng, cfg)
 					if e := apiError(err); e != nil && (e.Status == 401 || e.Status == 403) {
 						cancel(err)
 					}
 					select {
 					case done <- gameResult{id: id, stats: stats, err: err}:
-					case <-ctx.Done():
+					case <-tableCtx.Done():
 					}
 				}(game, peng, tableCfg)
 			}

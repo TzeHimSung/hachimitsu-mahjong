@@ -7,9 +7,45 @@ import (
 )
 
 type Me struct {
-	UserID       string `json:"user_id"`
-	TournamentID string `json:"tournament_id"`
-	ActiveGames  []Game `json:"active_games"`
+	UserID       string   `json:"user_id"`
+	TournamentID string   `json:"tournament_id"`
+	ActiveGames  []Game   `json:"active_games"`
+	ELO          *ELOInfo `json:"elo,omitempty"`
+}
+
+type ELOInfo struct {
+	Rating      int    `json:"rating"`
+	DanRank     int    `json:"dan_rank"`
+	DanLabel    string `json:"dan_label"`
+	DanShort    string `json:"dan_short"`
+	Provisional bool   `json:"provisional"`
+	GamesPlayed int    `json:"games_played"`
+	IsTianyuan  bool   `json:"is_tianyuan"`
+}
+
+func (m *Me) UnmarshalJSON(b []byte) error {
+	type identity Me
+	var wire struct {
+		identity
+		ELO json.RawMessage `json:"elo"`
+	}
+	if err := json.Unmarshal(b, &wire); err != nil {
+		return err
+	}
+	*m = Me(wire.identity)
+	// ELO is optional for identity-only commands. Missing/null decision inputs
+	// are unknown, not zero points or a new player's first game.
+	var elo struct {
+		ELOInfo
+		Rating      *int `json:"rating"`
+		GamesPlayed *int `json:"games_played"`
+	}
+	if len(wire.ELO) != 0 && json.Unmarshal(wire.ELO, &elo) == nil &&
+		elo.Rating != nil && elo.GamesPlayed != nil && *elo.GamesPlayed >= 0 {
+		elo.ELOInfo.Rating, elo.ELOInfo.GamesPlayed = *elo.Rating, *elo.GamesPlayed
+		m.ELO = &elo.ELOInfo
+	}
+	return nil
 }
 
 type Game struct {
@@ -96,6 +132,7 @@ type Snapshot struct {
 	Discards        [][]string          `json:"discards"`
 	Melds           [][]json.RawMessage `json:"melds"`
 	LastDiscard     string              `json:"last_discard"`
+	LastDiscardSeat *int                `json:"last_discard_seat,omitempty"`
 	Scores          []int               `json:"scores"`
 	HandCounts      []int               `json:"hand_counts"`
 	God             *GodState           `json:"god"`
@@ -105,11 +142,31 @@ func (s *Snapshot) UnmarshalJSON(data []byte) error {
 	// Missing/null seats must never grant seat zero permission to act.
 	type wire Snapshot
 	v := wire{Seat: -1, Turn: -1, Dealer: -1}
-	if err := json.Unmarshal(data, &v); err != nil {
+	board := struct {
+		*wire
+		Scores []*int `json:"scores"`
+	}{wire: &v}
+	if err := json.Unmarshal(data, &board); err != nil {
 		return err
 	}
+	v.Scores = completeScores(board.Scores)
 	*s = Snapshot(v)
 	return nil
+}
+
+// A null in []int would silently become zero and could fabricate a tie.
+func completeScores(values []*int) []int {
+	var scores [4]int
+	if len(values) != len(scores) {
+		return nil
+	}
+	for seat, value := range values {
+		if value == nil {
+			return nil
+		}
+		scores[seat] = *value
+	}
+	return scores[:]
 }
 
 type Event struct {

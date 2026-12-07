@@ -462,18 +462,26 @@ func (e *Engine) DeviceSummary() string {
 }
 
 func (e *Engine) KernelStats() string {
+	if e == nil || e.closed || e.cu == nil {
+		return "kernel statistics unavailable: no open CUDA context"
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	_ = e.bindCtx()
-	get := func(fn uintptr, attr int32) int32 {
-		var v int32
-		_, _, _ = e.cu.cuFuncGetAttribute.Call(uintptr(unsafe.Pointer(&v)), uintptr(attr), fn)
-		return v
+	if err := e.bindCtx(); err != nil {
+		return fmt.Sprintf("kernel statistics unavailable: %v", err)
 	}
 	// CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK=0, SHARED_SIZE_BYTES=1, LOCAL_SIZE_BYTES=2, NUM_REGS=4
+	var values [2][4]int32
+	for i, fn := range [...]uintptr{e.fnSim, e.fnEval} {
+		for j, attr := range [...]uintptr{4, 1, 2, 0} {
+			if r, _, _ := e.cu.cuFuncGetAttribute.Call(uintptr(unsafe.Pointer(&values[i][j])), attr, fn); r != 0 {
+				return fmt.Sprintf("kernel statistics unavailable: cuFuncGetAttribute(kernel=%d, attr=%d): %d", i, attr, r)
+			}
+		}
+	}
 	return fmt.Sprintf("sim(regs=%d shmem=%dB local=%dB maxThr=%d) eval(regs=%d shmem=%dB local=%dB maxThr=%d)",
-		get(e.fnSim, 4), get(e.fnSim, 1), get(e.fnSim, 2), get(e.fnSim, 0),
-		get(e.fnEval, 4), get(e.fnEval, 1), get(e.fnEval, 2), get(e.fnEval, 0))
+		values[0][0], values[0][1], values[0][2], values[0][3],
+		values[1][0], values[1][1], values[1][2], values[1][3])
 }
 
 func (e *Engine) bindCtx() error {

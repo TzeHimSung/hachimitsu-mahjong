@@ -1,0 +1,31 @@
+{
+  "gain": {
+    "phase": "response_chi", "round_no": 1, "seat": 0, "dealer": 3, "turn": 3,
+    "responding_seats": [0], "wall_remaining": 83, "last_discard": "2w", "last_discard_seat": 3,
+    "discards": [[], [], [], ["2w"]], "scores": [0, 0, 0, 0],
+    "my_hand": ["1w", "1w", "3w", "4w", "4w", "1b", "2b", "4b", "8b", "3t", "4t", "5t", "\u767d"]
+  },
+  "tie": {
+    "phase": "response_chi", "round_no": 1, "seat": 0, "dealer": 3, "turn": 3,
+    "responding_seats": [0], "wall_remaining": 83, "last_discard": "2w", "last_discard_seat": 3,
+    "discards": [[], [], [], ["2w"]], "scores": [0, 0, 0, 0],
+    "my_hand": ["1w", "2w", "3w", "3w", "4w", "7w", "1b", "1b", "3b", "4t", "5t", "6t", "\u767d"]
+  },
+  "discount": {
+    "phase": "response_chi", "round_no": 1, "seat": 0, "dealer": 3, "turn": 3,
+    "responding_seats": [0], "wall_remaining": 83, "last_discard": "3w", "last_discard_seat": 3,
+    "discards": [[], [], [], ["3w"]], "scores": [0, 0, 0, 0],
+    "my_hand": ["1w", "1w", "1w", "2w", "3w", "4w", "1b", "1b", "3b", "4t", "5t", "6t", "\u767d"]
+  },
+  "partition_tie": {
+    "phase": "response_chi", "round_no": 4, "seat": 1, "dealer": 1, "turn": 0,
+    "responding_seats": [1], "wall_remaining": 63, "last_discard": "2w", "last_discard_seat": 0,
+    "scores": [-11, 7, -7, 11],
+    "my_hand": ["1w", "3w", "4w", "9w", "3b", "4b", "6t", "8t", "\u897f", "\u897f"],
+    "melds": [[], [{"kind":"peng","tiles":["\u5317","\u5317","\u5317"],"from_seat":2}],
+                 [{"kind":"peng","tiles":["8w","8w","8w"],"from_seat":3}],
+                 [{"kind":"chi","tiles":["5w","7w","6w"],"from_seat":2}]],
+    "discards": [["9w","7b","8b","2t","2w"], ["4b","\u5357","\u4e2d","\u53d1","\u5357","9t"],
+                 ["\u4e2d","9t","8t","2w","4w"], ["\u4e2d","\u4e1c","2w","4b","9w"]]
+  }
+}

@@ -1,0 +1,15 @@
+[
+  {"name":"retain chi","hand":"1w 2w 2w 3w 4w 7w 1b 2b 3b 4t 5t 6t 白","target":"2w","from":3,"wall":51,"peng":"pass","chi":"1w 3w"},
+  {"name":"no double peng hurdle","hand":"1w 3w 3w 4w 5w 7w 1b 2b 3b 4t 5t 6t 白","target":"3w","from":3,"wall":51,"peng":"peng","chi":"4w 5w"},
+  {"name":"own active circle","hand":"1w 2w 2w 3w 4w 7w 1b 2b 3b 4t 5t 6t 白","target":"2w","from":3,"wall":51,"circle":"own","peng":"pass","chi":"1w 3w"},
+  {"name":"restricted by another seat","hand":"1w 2w 2w 3w 4w 7w 1b 2b 3b 4t 5t 6t 白","target":"2w","from":3,"wall":51,"circle":"other","peng":"pass","chi":"pass"},
+  {"name":"zero live wall","hand":"1w 2w 2w 3w 4w 7w 1b 2b 3b 4t 5t 6t 白","target":"2w","from":3,"wall":20,"peng":"pass","chi":"pass"},
+  {"name":"opposite seat has no chi window","hand":"1w 2w 2w 3w 4w 7w 1b 2b 3b 4t 5t 6t 白","target":"2w","from":2,"wall":51,"peng":"peng"},
+  {"name":"chi beats both peng and kong","hand":"4w 6w 6w 7w 7w 7w 8w 9w 9w 3t 4t 5t 白","target":"7w","from":3,"wall":24,"peng":"pass","chi":"8w 9w"},
+  {"name":"no double kong hurdle","hand":"2w 3w 4w 4w 4w 5w 5w 7b 8b 9b 4t 5t 6t","target":"4w","from":3,"wall":33,"discards":[["3b"],["6w"],["5t"],["5w","4w"]],"peng":"ming_gang","chi":"2w 3w"},
+  {"name":"two-away chi stays below entry margin","hand":"1w 1w 2w 3w 4w 4w 5w 6w 5b 7b 5t 8t 南","target":"4w","from":3,"wall":68,"peng":"pass","chi":"pass"},
+  {"name":"tied peng and best chi prefers pass","hand":"3w 4w 4w 4w 5w 6w 2b 3b 4b 4t 5t 6t 白","target":"4w","from":3,"wall":65,"peng":"pass","chi":"5w 6w"},
+  {"name":"last discard still opens a chi window","hand":"1w 2w 2w 3w 4w 7w 1b 2b 3b 4t 5t 6t 白","target":"2w","from":3,"wall":20,"margins":[-0.20,-0.20],"peng":"pass","chi":"3w 4w"},
+  {"name":"unaccepted chi is not a fallback","hand":"1w 2w 2w 3w 4w 7w 1b 2b 3b 4t 5t 6t 白","target":"2w","from":3,"wall":51,"margins":[0.15,3.25],"peng":"peng","chi":"pass"},
+  {"name":"higher peng entry hurdle survives","hand":"1w 3w 3w 4w 5w 7w 1b 2b 3b 4t 5t 6t 白","target":"3w","from":3,"wall":51,"margins":[1.10,0.20],"peng":"pass","chi":"4w 5w"}
+]

@@ -81,25 +81,44 @@ type GpuSolverParams struct {
 	EnableQiduiDeadSwap          int32
 
 	// V6 First-Principles Upgrades (reserved & active slots)
-	ExactWinnerDealerBonus int32   // V6-0: 谁胡谁坐庄 exact continuation utility & opp loss
-	TenpaiMeldBTScale      float32 // V6-A: scale for S2 opponent-discard Peng/Chi -> Baotou in evalTenpai13 (0 -> use V1MeldScale)
-	OpenBTLastRateBoost    float32 // V6-A: boost to pLastBT/pMidBT when openMelds>=1 && j>=1 in evalBaotouBranchOnly/V0
-	CalibrateV0StdSpeed    int32   // V6-B: empirically calibrated (J, sh, openMelds) Std transition rates in evalAnalyticalV0
-	QiduiRateScale         float32 // V6-B: calibration scale on Qidui/QiduiBT transition rates (0 -> 1.0)
-	SmartMeldBonusQidui    int32   // V6-B: only apply 0.45x meldBonus penalty when QiduiShanten < StdShanten && deadSingles==0
-	JokerPengBonus         float32 // V6-C: selective J>=1 Peng evaluation calibration (0 = pure Bellman)
-	JokerChiBonus          float32 // V6-C: selective J>=1 Chi evaluation calibration (0 = pure Bellman)
-	BaotouSkipPeng         int32   // V6-C: accurate already-Baotou peng evaluation skipping oppDrawsBeforeMe
-	CalibrateLive240Hazard int32   // V6-D: 240-table empirical fast opponent hazard curve
-	ProtectTenpaiFeed      int32   // V6-D: cap feeding penalty so J>=2 / tenpai hands never break tenpai unless opp m>=3/piao
-	LateUpgradeBTScale     float32 // V6-E: extra margin on J=1 non-piao UpgradeBaotou against m>=2 late opponents (0 = off)
-	QiduiDisableAtJ1M0     int32   // V6-B2 / LiveTopBot: suppress speculative Qidui detour on J>=1 when QiduiShanten >= 2
-	LiveTopAggroMeld       int32   // LiveTopBot archetype calibration switch (used strictly for realistic opponent modeling)
-	EnableFullTenpaiInV0   int32   // V6-M1: full evalTenpai13 (draw-BT + S2) inside evalV0WithEval when sh=0 && BTSh=1
-	EnableV1MeldAtSh2      int32   // V6-M2: depth-matched evalV1 for sh=2 post-meld hands in Peng/Chi
-	EnableExactV2Sh1       int32   // V6-M3: exact Depth-2 Bellman V2=T(evalV1) on close sh=1 discards
-	QiduiScaleJ1Only       int32   // V6-M4: apply QiduiRateScale strictly when j >= 1
-	Pad1                   int32
+	ExactWinnerDealerBonus     int32   // V6-0: 谁胡谁坐庄 exact continuation utility & opp loss
+	TenpaiMeldBTScale          float32 // V6-A: scale for S2 opponent-discard Peng/Chi -> Baotou in evalTenpai13 (0 -> use V1MeldScale)
+	OpenBTLastRateBoost        float32 // V6-A: boost to pLastBT/pMidBT when openMelds>=1 && j>=1 in evalBaotouBranchOnly/V0
+	CalibrateV0StdSpeed        int32   // V6-B: empirically calibrated (J, sh, openMelds) Std transition rates in evalAnalyticalV0
+	QiduiRateScale             float32 // V6-B: calibration scale on Qidui/QiduiBT transition rates (0 -> 1.0)
+	SmartMeldBonusQidui        int32   // V6-B: only apply 0.45x meldBonus penalty when QiduiShanten < StdShanten && deadSingles==0
+	JokerPengBonus             float32 // V6-C: selective J>=1 Peng evaluation calibration (0 = pure Bellman)
+	JokerChiBonus              float32 // V6-C: selective J>=1 Chi evaluation calibration (0 = pure Bellman)
+	BaotouSkipPeng             int32   // V6-C: accurate already-Baotou peng evaluation skipping oppDrawsBeforeMe
+	CalibrateLive240Hazard     int32   // V6-D: 240-table empirical fast opponent hazard curve
+	ProtectTenpaiFeed          int32   // V6-D: cap feeding penalty so J>=2 / tenpai hands never break tenpai unless opp m>=3/piao
+	LateUpgradeBTScale         float32 // V6-E: extra margin on J=1 non-piao UpgradeBaotou against m>=2 late opponents (0 = off)
+	QiduiDisableAtJ1M0         int32   // V6-B2 / LiveTopBot: suppress speculative Qidui detour on J>=1 when QiduiShanten >= 2
+	LiveTopAggroMeld           int32   // LiveTopBot archetype calibration switch (used strictly for realistic opponent modeling)
+	EnableFullTenpaiInV0       int32   // V6-M1: full evalTenpai13 (draw-BT + S2) inside evalV0WithEval when sh=0 && BTSh=1
+	EnableV1MeldAtSh2          int32   // V6-M2: depth-matched evalV1 for sh=2 post-meld hands in Peng/Chi
+	EnableExactV2Sh1           int32   // V6-M3: exact Depth-2 Bellman V2=T(evalV1) on close sh=1 discards
+	QiduiScaleJ1Only           int32   // V6-M4: apply QiduiRateScale strictly when j >= 1
+	EnablePostMeldGang         int32
+	EnableExactFiniteWall      int32
+	EnableExactCompetingRisk   int32
+	EnableExactBreakCircleFeed int32
+	EnableExactPiaoStock       int32
+	UseExactDealerPotential    int32
+	ExactDealerPotentialVal    float32
+	EnableExactMeldBaotou      int32
+	UsePassSh1S1Scale          int32
+	PassSh1S1Scale             float32
+	EnableImmDrawTenpaiSwitch  int32
+	EnableTenpaiMeldExactUnion int32
+	V2ChildTopK                int32
+	QiduiFirstStepScale        float32
+	QiduiRateScaleJ2           float32
+	EnableCondWhiteCircle      int32
+	EnableNonHomogeneousHazard int32
+	NonHomogSlope              float32
+	EnablePassPengChiOption    int32 // reuses the final reserved 4-byte ABI slot
+	EnableExactChiArgmax       int32
 }
 
 func b2i(v bool) int32 {
@@ -173,24 +192,44 @@ func ParamsToGPU(p mathai.SolverParams) GpuSolverParams {
 		EnableExactGangEval:          b2i(p.EnableExactGangEval),
 		EnableQiduiDeadSwap:          b2i(p.EnableQiduiDeadSwap),
 
-		ExactWinnerDealerBonus: b2i(p.ExactWinnerDealerBonus),
-		TenpaiMeldBTScale:      float32(p.TenpaiMeldBTScale),
-		OpenBTLastRateBoost:    float32(p.OpenBTLastRateBoost),
-		CalibrateV0StdSpeed:    b2i(p.CalibrateV0StdSpeed),
-		QiduiRateScale:         float32(p.QiduiRateScale),
-		SmartMeldBonusQidui:    b2i(p.SmartMeldBonusQidui),
-		JokerPengBonus:         float32(p.JokerPengBonus),
-		JokerChiBonus:          float32(p.JokerChiBonus),
-		BaotouSkipPeng:         b2i(p.BaotouSkipPeng),
-		CalibrateLive240Hazard: b2i(p.CalibrateLive240Hazard),
-		ProtectTenpaiFeed:      b2i(p.ProtectTenpaiFeed),
-		LateUpgradeBTScale:     float32(p.LateUpgradeBTScale),
-		QiduiDisableAtJ1M0:     b2i(p.QiduiDisableAtJ1M0),
-		LiveTopAggroMeld:       b2i(p.LiveTopAggroMeld),
-		EnableFullTenpaiInV0:   b2i(p.EnableFullTenpaiInV0),
-		EnableV1MeldAtSh2:      b2i(p.EnableV1MeldAtSh2),
-		EnableExactV2Sh1:       b2i(p.EnableExactV2Sh1),
-		QiduiScaleJ1Only:       b2i(p.QiduiScaleJ1Only),
+		ExactWinnerDealerBonus:     b2i(p.ExactWinnerDealerBonus),
+		TenpaiMeldBTScale:          float32(p.TenpaiMeldBTScale),
+		OpenBTLastRateBoost:        float32(p.OpenBTLastRateBoost),
+		CalibrateV0StdSpeed:        b2i(p.CalibrateV0StdSpeed),
+		QiduiRateScale:             float32(p.QiduiRateScale),
+		SmartMeldBonusQidui:        b2i(p.SmartMeldBonusQidui),
+		JokerPengBonus:             float32(p.JokerPengBonus),
+		JokerChiBonus:              float32(p.JokerChiBonus),
+		BaotouSkipPeng:             b2i(p.BaotouSkipPeng),
+		CalibrateLive240Hazard:     b2i(p.CalibrateLive240Hazard),
+		ProtectTenpaiFeed:          b2i(p.ProtectTenpaiFeed),
+		LateUpgradeBTScale:         float32(p.LateUpgradeBTScale),
+		QiduiDisableAtJ1M0:         b2i(p.QiduiDisableAtJ1M0),
+		LiveTopAggroMeld:           b2i(p.LiveTopAggroMeld),
+		EnableFullTenpaiInV0:       b2i(p.EnableFullTenpaiInV0),
+		EnableV1MeldAtSh2:          b2i(p.EnableV1MeldAtSh2),
+		EnableExactV2Sh1:           b2i(p.EnableExactV2Sh1),
+		QiduiScaleJ1Only:           b2i(p.QiduiScaleJ1Only),
+		EnablePostMeldGang:         b2i(p.EnablePostMeldGang),
+		EnableExactFiniteWall:      b2i(p.EnableExactFiniteWall),
+		EnableExactCompetingRisk:   b2i(p.EnableExactCompetingRisk),
+		EnableExactBreakCircleFeed: b2i(p.EnableExactBreakCircleFeed),
+		EnableExactPiaoStock:       b2i(p.EnableExactPiaoStock),
+		UseExactDealerPotential:    b2i(p.UseExactDealerPotential),
+		ExactDealerPotentialVal:    float32(p.ExactDealerPotentialVal),
+		EnableExactMeldBaotou:      b2i(p.EnableExactMeldBaotou),
+		UsePassSh1S1Scale:          b2i(p.UsePassSh1S1Scale),
+		PassSh1S1Scale:             float32(p.PassSh1S1Scale),
+		EnableImmDrawTenpaiSwitch:  b2i(p.EnableImmDrawTenpaiSwitch),
+		EnableTenpaiMeldExactUnion: b2i(p.EnableTenpaiMeldExactUnion),
+		V2ChildTopK:                int32(p.V2ChildTopK),
+		QiduiFirstStepScale:        float32(p.QiduiFirstStepScale),
+		QiduiRateScaleJ2:           float32(p.QiduiRateScaleJ2),
+		EnableCondWhiteCircle:      b2i(p.EnableCondWhiteCircle),
+		EnablePassPengChiOption:    b2i(p.EnablePassPengChiOption),
+		EnableExactChiArgmax:       b2i(p.EnableExactChiArgmax),
+		EnableNonHomogeneousHazard: b2i(p.EnableNonHomogeneousHazard),
+		NonHomogSlope:              float32(p.NonHomogSlope),
 	}
 }
 

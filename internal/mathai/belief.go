@@ -41,13 +41,13 @@ func (v *GameView) Restricted() bool {
 
 // TableBelief encapsulates the analytical Bayesian inference derived purely from GameView.
 type TableBelief struct {
-	Rem              Counts      // exact remaining unseen copies of each tile (0..4)
-	TotalUnseen      int         // sum(Rem)
-	WallProb         [34]float64 // Bayesian probability that next wall draw is tile t
-	ExpOppJokers     float64     // Bayesian expected number of unseen 白板 already held by opponents
-	OppLambda        [4]float64  // per-turn zimo hazard rate per seat (0 for self)
-	OppFrozenLambda  [4]float64  // per-turn zimo hazard during MY 抓打圈
-	OppExpFan        [4]float64  // expected winning fan per opponent
+	Rem               Counts      // exact remaining unseen copies of each tile (0..4)
+	TotalUnseen       int         // sum(Rem)
+	WallProb          [34]float64 // Bayesian probability that next wall draw is tile t
+	ExpOppJokers      float64     // Bayesian expected number of unseen 白板 already held by opponents
+	OppLambda         [4]float64  // per-turn zimo hazard rate per seat (0 for self)
+	OppFrozenLambda   [4]float64  // per-turn zimo hazard during MY 抓打圈
+	OppExpFan         [4]float64  // expected winning fan per opponent
 	OppHandSize       [4]int      // closed tile count per opponent
 	OppDiscardedTile  [4][34]bool // whether seat o has already discarded tile t
 	OppDiscardedEarly [4][34]bool // whether seat o discarded tile t within first 4 discards (idx < 4)
@@ -296,6 +296,16 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 		// Ryukyoku lets Dealer stay Dealer; minor negative continuation value for non-dealers.
 		b.DrawValue = -0.33 * b.DealerKeepBonus
 	}
+	if p.UseExactDealerPotential {
+		// Absolute next-hand value, relative to being a nondealer. Zero is a valid experiment.
+		b.DealerKeepBonus, b.DrawValue = 0, 0
+		if remRounds > 0 {
+			b.DealerKeepBonus = p.ExactDealerPotentialVal * base
+			if v.Seat == v.Dealer {
+				b.DrawValue = b.DealerKeepBonus
+			}
+		}
+	}
 
 	// 5. End-of-match rank-based risk adjustment (Pairwise ELO / tournament score ranking).
 	b.RiskScale = 1.0
@@ -385,7 +395,11 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 		nhActivePiao  [4]bool
 	)
 
-	for s := range 4 {
+	for i := range 4 {
+		s := i
+		if p.EnableExactCompetingRisk {
+			s = (v.Seat + i) % 4
+		}
 		if s == v.Seat {
 			continue
 		}
@@ -539,6 +553,14 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 			lamF = 0.85
 			piaoCount := max(1, oppBaiDiscards[s])
 			fan = 4.0 * float64(int(1)<<min(piaoCount-1, 2))
+			if p.EnableCondWhiteCircle && dCnt <= 2 && mCnt == 0 && oppBaiDiscards[s] == 1 && earlyRiver(v, s, dCnt) {
+				// Symmetric prior over a real piao and an ordinary early white discard.
+				// The ordinary component's 1% hazard and 1.25 fan are hypotheses.
+				const q, normal = 0.5, 0.01
+				eventCost := q*lam*fan + (1-q)*normal*1.25
+				lam = q*lam + (1-q)*normal
+				lamF, fan = lam, eventCost/lam
+			}
 			nhActivePiao[s] = true
 			nhCondWin[s] = 0.25
 			nhHazScale[s] = 1.0
@@ -672,36 +694,17 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 		b.OppFrozenLambda[s] = lamF
 		b.OppExpFan[s] = fan
 
+		lossCost := b.opponentWinCost(v, s, fan, true)
+		nhLossCost[s] = lossCost
+		if p.EnableExactCompetingRisk {
+			b.OppLossTurn += b.SurvTurn * lam * lossCost
+			b.OppLossFrozen += b.SurvFrozen * lamF * lossCost
+		} else {
+			b.OppLossTurn += lam * lossCost
+			b.OppLossFrozen += lamF * lossCost
+		}
 		b.SurvTurn *= (1.0 - lam)
 		b.SurvFrozen *= (1.0 - lamF)
-
-		lossCost := b.LossMult[s] * fan
-		// Include dealer-rotation continuation effect in opponent win cost:
-		if p.ExactWinnerDealerBonus {
-			// V6-0 (verified 3,360/3,360 live rounds): 谁胡谁坐庄 (winner becomes next dealer).
-			if v.Seat == v.Dealer {
-				lossCost += b.DealerKeepBonus
-			} else {
-				lossCost += 0.33 * b.DealerKeepBonus
-			}
-		} else if v.Seat == v.Dealer {
-			// Any opponent winning knocks me off Dealer!
-			lossCost += b.DealerKeepBonus
-		} else if s == v.Dealer {
-			// Dealer winning keeps Dealer!
-			lossCost += 0.5 * b.DealerKeepBonus
-		} else {
-			// Another non-dealer winning breaks Dealer's renchan!
-			if (v.Dealer+1)%4 == v.Seat {
-				lossCost -= 0.65 * b.DealerKeepBonus // I become next Dealer!
-			} else {
-				lossCost -= 0.20 * b.DealerKeepBonus
-			}
-		}
-
-		nhLossCost[s] = lossCost
-		b.OppLossTurn += lam * lossCost
-		b.OppLossFrozen += lamF * lossCost
 	}
 
 	// V5-N5: Mahjong river-mobility reading — 上家 suit-dumping raises our Chi availability;
@@ -768,7 +771,11 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 		for k := 1; k < len(b.SurvFuture); k++ {
 			survK := 1.0
 			lossK := 0.0
-			for s := range 4 {
+			for i := range 4 {
+				s := i
+				if p.EnableExactCompetingRisk {
+					s = (v.Seat + i) % 4
+				}
 				if s == v.Seat {
 					continue
 				}
@@ -783,8 +790,12 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 				if oppBaiDiscards[s] > 0 || nhActivePiao[s] {
 					lamK = math.Max(lamK, 0.25)
 				}
+				if p.EnableExactCompetingRisk {
+					lossK += survK * lamK * nhLossCost[s]
+				} else {
+					lossK += lamK * nhLossCost[s]
+				}
 				survK *= (1.0 - lamK)
-				lossK += lamK * nhLossCost[s]
 			}
 			b.SurvFuture[k] = survK
 			b.OppLossFuture[k] = lossK
@@ -794,10 +805,47 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 	return b
 }
 
+// Claimed tiles leave the river, but are still public evidence of a previous discard.
+func earlyRiver(v *GameView, seat, discards int) bool {
+	for o, melds := range v.Melds {
+		if o == seat {
+			continue
+		}
+		for _, m := range melds {
+			if int(m.FromSeat) == seat && m.Kind != MeldAnGang {
+				discards++
+			}
+		}
+	}
+	return discards <= 2
+}
+
+// The old tail evaluator omitted the clockwise nondealer bonus. Preserve it only
+// in frozen modes; the ordered-risk model uses the same payout on every horizon.
+func (b *TableBelief) opponentWinCost(v *GameView, o int, fan float64, fullRotation bool) float64 {
+	loss := b.LossMult[o] * fan
+	switch {
+	case b.params.UseExactDealerPotential:
+		return loss
+	case v.Seat == v.Dealer:
+		return loss + b.DealerKeepBonus
+	case b.params.ExactWinnerDealerBonus:
+		return loss + .33*b.DealerKeepBonus
+	case o == v.Dealer:
+		return loss + .5*b.DealerKeepBonus
+	case !fullRotation:
+		return loss
+	case (v.Dealer+1)%4 == v.Seat:
+		return loss - .65*b.DealerKeepBonus
+	default:
+		return loss - .20*b.DealerKeepBonus
+	}
+}
+
 // WinUtility returns the expected utility of winning immediately with fan.
 func (b *TableBelief) WinUtility(v *GameView, fan int) float64 {
 	u := b.WinMult * float64(fan)
-	if b.params.ExactWinnerDealerBonus {
+	if b.params.UseExactDealerPotential || b.params.ExactWinnerDealerBonus {
 		// V6-0: Whoever wins becomes next dealer (谁胡谁坐庄) -> full DealerKeepBonus for ALL seats!
 		u += b.DealerKeepBonus
 	} else if v.Seat == v.Dealer {
@@ -827,18 +875,7 @@ func (b *TableBelief) EndgameLoss(v *GameView, remOppDraws int, frozen bool) flo
 		if frozen {
 			lam = b.OppFrozenLambda[o]
 		}
-		lossCost := b.LossMult[o] * b.OppExpFan[o]
-		if b.params.ExactWinnerDealerBonus {
-			if v.Seat == v.Dealer {
-				lossCost += b.DealerKeepBonus
-			} else {
-				lossCost += 0.33 * b.DealerKeepBonus
-			}
-		} else if v.Seat == v.Dealer {
-			lossCost += b.DealerKeepBonus
-		} else if o == v.Dealer {
-			lossCost += 0.5 * b.DealerKeepBonus
-		}
+		lossCost := b.opponentWinCost(v, o, b.OppExpFan[o], b.params.EnableExactCompetingRisk)
 		expLoss += surv * lam * lossCost
 		surv *= (1.0 - lam)
 	}
@@ -870,7 +907,8 @@ func (b *TableBelief) FeedingPenaltyDynamic(v *GameView, d Tile, selfDefenseMult
 		if o == v.Seat {
 			continue
 		}
-		if v.CatchPlay && v.GodDiscarderSeat >= 0 && v.GodDiscarderSeat != o {
+		if v.CatchPlay && v.GodDiscarderSeat >= 0 && v.GodDiscarderSeat != o &&
+			!(b.params.EnableExactBreakCircleFeed && v.GodDiscarderSeat == v.Seat) {
 			continue // opponent o is frozen and cannot chi/peng/ming-gang
 		}
 		h := float64(b.OppHandSize[o])

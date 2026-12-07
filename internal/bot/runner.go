@@ -157,8 +157,14 @@ type Runner struct {
 	cacheState         bool
 	strategy           string
 	roomPause          time.Duration
+	tableFinishGrace   time.Duration
 	matchDelay         time.Duration
 	replayDir          string
+	targetELO          int
+	eloPollInterval    time.Duration
+	eloTimeout         time.Duration
+	drainCtx           context.Context
+	stopAdmission      context.CancelFunc
 }
 
 const DefaultPollMode = "adaptive"
@@ -199,17 +205,45 @@ func (r *Runner) SetReplayDir(dir string) {
 	r.replayDir = dir
 }
 
+// SetTargetELO controls public admissions. Zero disables rating checks.
+func (r *Runner) SetTargetELO(target int) error {
+	if target < 0 {
+		return errors.New("target-elo must be >= 0")
+	}
+	r.targetELO = target
+	return nil
+}
+
+// RequestDrain prevents further match admissions without canceling a room
+// already requested from the server, its workers, or its replay archive.
+func (r *Runner) RequestDrain() { r.stopAdmission() }
+
+func (r *Runner) admissionContext(ctx context.Context) (context.Context, func()) {
+	admissions, cancel := context.WithCancel(ctx)
+	unlink := context.AfterFunc(r.drainCtx, cancel)
+	if r.drainCtx.Err() != nil {
+		cancel()
+	}
+	return admissions, func() { unlink(); cancel() }
+}
+
 func NewRunner(c *platform.Client, log *slog.Logger) *Runner {
+	drainCtx, stopAdmission := context.WithCancel(context.Background())
 	return &Runner{
-		client:     c,
-		log:        log,
-		fallback:   220 * time.Millisecond,
-		roomPoll:   450 * time.Millisecond,
-		pollMode:   DefaultPollMode,
-		cacheState: DefaultStateCache == "etag",
-		strategy:   StrategyTsumogiri,
-		roomPause:  7 * time.Second,
-		matchDelay: 6 * time.Second,
+		client:           c,
+		log:              log,
+		fallback:         220 * time.Millisecond,
+		roomPoll:         450 * time.Millisecond,
+		pollMode:         DefaultPollMode,
+		cacheState:       DefaultStateCache == "etag",
+		strategy:         StrategyTsumogiri,
+		roomPause:        7 * time.Second,
+		tableFinishGrace: 5 * time.Second,
+		matchDelay:       6 * time.Second,
+		eloPollInterval:  2 * time.Second,
+		eloTimeout:       25 * time.Second,
+		drainCtx:         drainCtx,
+		stopAdmission:    stopAdmission,
 	}
 }
 
@@ -388,6 +422,10 @@ func (r *Runner) state(ctx context.Context, id string, seq int64, cache *snapsho
 }
 
 func (r *Runner) stateWithPriority(ctx context.Context, id string, seq int64, cache *snapshotCache, prio readPriority) (platform.State, time.Time, error) {
+	return r.readState(ctx, id, seq, cache, prio, true)
+}
+
+func (r *Runner) readState(ctx context.Context, id string, seq int64, cache *snapshotCache, prio readPriority, retry bool) (platform.State, time.Time, error) {
 	op, stage := "state.full", "state_full"
 	if seq != 0 {
 		op, stage = "state.delta", "state_delta"
@@ -458,6 +496,10 @@ func (r *Runner) stateWithPriority(ctx context.Context, id string, seq int64, ca
 			r.coolReads(delayFor(err, time.Second))
 		}
 		return s, err
+	}
+	if !retry {
+		st, err := read(timing.WithAttempt(ctx, 1))
+		return st, dispatched, err
 	}
 	st, err := retryRead(ctx, op, read)
 	if retryUnconditional && errors.Is(err, platform.ErrUnmatchedValidator) && ctx.Err() == nil {

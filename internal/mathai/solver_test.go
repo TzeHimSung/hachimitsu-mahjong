@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -568,13 +569,13 @@ func TestV4MeldToPiaoUnlocksChiPengPiao(t *testing.T) {
 	vPeng := &GameView{
 		Seat: 0, Dealer: 0, RoundNo: 1, TotalRounds: 8,
 		Phase: "response_peng", Hand: hand, DrawnTile: NoTile,
-		Melds:           [4][]Meld{{openMeld}, nil, nil, nil},
-		LastDiscard:     mustTile(t, "5w"),
-		LastDiscardSeat: 1,
-		WallRemaining:   54, // 34 live tiles remaining
-		CatchPlay:       false,
+		Melds:            [4][]Meld{{openMeld}, nil, nil, nil},
+		LastDiscard:      mustTile(t, "5w"),
+		LastDiscardSeat:  1,
+		WallRemaining:    54, // 34 live tiles remaining
+		CatchPlay:        false,
 		GodDiscarderSeat: -1,
-		Config:          cfg,
+		Config:           cfg,
 	}
 	actPeng := v4.Decide(vPeng)
 	if actPeng.Kind != ActPeng || actPeng.Tile != mustTile(t, "5w") {
@@ -633,14 +634,14 @@ func TestV4Depth2LatencyAndMonotonicity(t *testing.T) {
 		t.Fatalf("V4 Depth-2 decision too slow even under -race: %v", elapsed)
 	}
 
-	// Verify production V4 solver runs ultra-fast (<50ms even under -race) and stays legal.
-	prod := NewFullMathSolver()
+	// Keep this historical check on the frozen V4 policy.
+	prod := NewV4MathSolver()
 	pStart := time.Now()
 	pAct := prod.Decide(v)
 	pElapsed := time.Since(pStart)
-	t.Logf("V4 production decision (warm): %+v in %v", pAct, pElapsed)
+	t.Logf("Frozen V4 decision (warm): %+v in %v", pAct, pElapsed)
 	if pAct.Kind != ActDiscard || hClose[pAct.Tile] == 0 {
-		t.Fatalf("illegal V4 production discard: %+v", pAct)
+		t.Fatalf("illegal frozen V4 discard: %+v", pAct)
 	}
 }
 
@@ -661,7 +662,7 @@ func TestV5PublicInfoAndBellmanUpgrades(t *testing.T) {
 		Phase: "draw", Hand: baseHand, DrawnTile: mustTile(t, "白"),
 		WallRemaining: 56, GodDiscarderSeat: -1, Config: cfg,
 		Discards: [4][]Tile{
-			{mustTile(t, "7w"), mustTile(t, "南")},                                                                 // seat 0 (self): passed 7w
+			{mustTile(t, "7w"), mustTile(t, "南")}, // seat 0 (self): passed 7w
 			{mustTile(t, "东"), mustTile(t, "西"), mustTile(t, "1b"), mustTile(t, "4w"), mustTile(t, "5w"), mustTile(t, "6w")}, // seat 1 (Dealer): 3 late mid cuts!
 			{mustTile(t, "1w"), mustTile(t, "9w"), mustTile(t, "1t"), mustTile(t, "9t"), mustTile(t, "北"), mustTile(t, "中")}, // seat 2: slow honor/term cuts
 			{mustTile(t, "9b"), mustTile(t, "发")},
@@ -845,10 +846,10 @@ func TestLosslessAccelBitIdentical(t *testing.T) {
 }
 
 type timedPlayer struct {
-	name      string
-	solver    *MathSolver
-	drawDurs  []time.Duration
-	respDurs  []time.Duration
+	name     string
+	solver   *MathSolver
+	drawDurs []time.Duration
+	respDurs []time.Duration
 }
 
 func (tp *timedPlayer) Name() string { return tp.name }
@@ -929,7 +930,7 @@ func TestV5ChampionMonotonicityAndLatency(t *testing.T) {
 }
 
 func TestV6ChampionMonotonicityAndLatency(t *testing.T) {
-	// 1. Verify V5SolverParams remains strictly frozen while V6SolverParams & NewFullMathSolver lock the 4 certified pillars.
+	// 1. Verify frozen V5 and the four certified pillars in the named V6 solver.
 	v5 := V5SolverParams()
 	v6 := V6SolverParams()
 	if v5.EnableTenpaiMeldBT || v5.TenpaiMeldBTScale != 0 || v5.QiduiRateScale != 0 ||
@@ -944,9 +945,9 @@ func TestV6ChampionMonotonicityAndLatency(t *testing.T) {
 		v6.ExactWinnerDealerBonus || v6.CalibrateLive240Hazard || v6.EnableFullTenpaiInV0 || v6.EnableExactV2Sh1 {
 		t.Fatalf("V6SolverParams must keep pruned/rejected flags disabled: %+v", v6)
 	}
-	s := NewFullMathSolver()
+	s := NewV6MathSolver()
 	if s.Params != v6 {
-		t.Fatalf("NewFullMathSolver must use V6SolverParams")
+		t.Fatalf("NewV6MathSolver must use V6SolverParams")
 	}
 
 	// 2. Verify strict Bellman monotonicity across Baotou > sh=0 > sh=1 > sh=2 > sh=3.
@@ -973,7 +974,7 @@ func TestV6ChampionMonotonicityAndLatency(t *testing.T) {
 	}
 
 	// 3. Measure real single-decision latency across 5 full 8-round matches (40 rounds) under V6!
-	tp := &timedPlayer{name: "V6", solver: NewFullMathSolver()}
+	tp := &timedPlayer{name: "V6", solver: NewV6MathSolver()}
 	opp := NewMathPlayer("V5", NewV5MathSolver())
 	sim := NewSimulator(DefaultRuleConfig())
 	for i := range 5 {
@@ -996,5 +997,65 @@ func TestV6ChampionMonotonicityAndLatency(t *testing.T) {
 		len(tp.respDurs), pct(tp.respDurs, 0.50), pct(tp.respDurs, 0.95), respP99, pct(tp.respDurs, 1.0))
 	if drawP99 > 400*time.Millisecond || respP99 > 300*time.Millisecond {
 		t.Fatalf("V6 decision P99 latency exceeded safety ceiling (even under -race): draw=%v resp=%v", drawP99, respP99)
+	}
+}
+
+func TestV7ChampionMonotonicityAndLatency(t *testing.T) {
+	want := V6SolverParams()
+	want.EnablePostMeldGang, want.EnableExactFiniteWall = true, true
+	want.EnableExactCompetingRisk, want.EnableExactBreakCircleFeed, want.EnableExactPiaoStock = true, true, true
+	s := NewFullMathSolver()
+	if s.Params != want || V7SolverParams() != want || *NewV7MathSolver() != *s {
+		t.Fatal("both production and the named V7 solver must use exactly frozen V6 plus the five clean-core fixes")
+	}
+	cfg := DefaultRuleConfig()
+	v := GameView{Seat: 0, Dealer: 0, RoundNo: 2, TotalRounds: 8, WallRemaining: 64, Phase: "draw", Config: cfg}
+	b := BuildBeliefWithParams(&v, &s.Params)
+	var ev [5]float64
+	var exactSh2 float64
+	for i, tiles := range []string{
+		"1w 2w 3w 4w 5w 6w 7w 8w 9w 1b 2b 3b 白",
+		"1w 2w 3w 4w 5w 6w 7w 8w 9w 1b 2b 5t 白",
+		"1w 2w 3w 4w 5w 6w 7w 8w 1b 2b 5t 9t 白",
+		"1w 2w 3w 4w 5w 7w 8w 1b 2b 5t 9t 东 白",
+		"1w 2w 3w 4w 6w 8w 1b 3b 5b 7t 9t 东 南",
+	} {
+		h := mustHand(t, strings.Fields(tiles))
+		e := s.evalHand(&h, 0)
+		if e.Baotou != (i == 0) || e.MinShanten != max(0, i-1) {
+			t.Fatalf("reference hand %d: baotou=%t shanten=%d", i, e.Baotou, e.MinShanten)
+		}
+		ev[i] = s.evalV1(&v, &b, &h, 0, 0, v.LiveWall())
+		if math.IsNaN(ev[i]) || math.IsInf(ev[i], 0) || (i > 0 && !(ev[i-1] > ev[i])) {
+			t.Fatalf("V7 Bellman ordering on reference hands failed at %d: %v", i, ev[:i+1])
+		}
+		if i == 3 {
+			exactSh2 = s.evalExactV2Sh2(&v, &b, &h, &e, 0, 0, v.LiveWall())
+		}
+	}
+	if !(ev[2] > exactSh2 && exactSh2 > ev[4]) {
+		t.Fatalf("V7 two-step sh2 not between sh1 and sh3: %v vs %v", exactSh2, ev)
+	}
+	t.Logf("V7 reference-hand EVs (baotou, sh0, sh1, sh2, sh3): %.4f", ev)
+
+	// A short race-safe smoke check. The non-race same-frame benchmark enforces
+	// the tighter production budgets without making them depend on race overhead.
+	tp := &timedPlayer{name: "V7", solver: s}
+	wall := shuffledDeck(rand.New(rand.NewPCG(500001, 500001^0x9e3779b97f4a7c15)))
+	NewSimulator(cfg).PlayRoundWithWall([4]Player{tp, tp, tp, tp}, wall, 0, 1, [4]int{})
+	for _, phase := range []struct {
+		name    string
+		samples []time.Duration
+		ceiling time.Duration
+	}{{"draw", tp.drawDurs, 400 * time.Millisecond}, {"response", tp.respDurs, 300 * time.Millisecond}} {
+		if len(phase.samples) == 0 {
+			t.Fatalf("no %s decisions", phase.name)
+		}
+		slices.Sort(phase.samples)
+		p99 := phase.samples[(99*len(phase.samples)-1)/100]
+		if p99 >= phase.ceiling {
+			t.Fatalf("V7 %s P99 %s exceeds smoke ceiling %s", phase.name, p99, phase.ceiling)
+		}
+		t.Logf("V7 smoke %s: n=%d p99=%s", phase.name, len(phase.samples), p99)
 	}
 }

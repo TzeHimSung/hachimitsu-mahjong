@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/mathai"
+	"github.com/TzeHimSung/hachimitsu-mahjong/internal/mathai/gpubench"
 )
 
 type teamMetrics struct {
@@ -34,19 +35,20 @@ type teamMetrics struct {
 	bigLoss60  int
 
 	// Stratified counters (per player-round): exact 0 / 1 / 2+ Joker + Dealer / NonDlr
-	j0Rounds, j0Wins int
-	j0Delta, j0Fan   int
-	j1Rounds, j1Wins int
-	j1Delta, j1Fan   int
-	j2Rounds, j2Wins int
-	j2Delta, j2Fan   int
+	j0Rounds, j0Wins   int
+	j0Delta, j0Fan     int
+	j1Rounds, j1Wins   int
+	j1Delta, j1Fan     int
+	j2Rounds, j2Wins   int
+	j2Delta, j2Fan     int
 	dlrRounds, dlrWins int
-	dlrDelta         int
+	dlrDelta           int
 	nonRounds, nonWins int
-	nonDelta         int
+	nonDelta           int
 }
 
 type match2v2Summary struct {
+	gpubench.RoomStats
 	title        string
 	seedCount    int
 	matches      int
@@ -74,6 +76,8 @@ func run2v2Duplicate(title string, pA, pB mathai.Player, cfg mathai.RuleConfig, 
 	_ = mathai.EvaluateHand13(&dummy, 0)
 
 	type seedOut struct {
+		seedIndex  int
+		scores     [2][4]int
 		a, b       teamMetrics
 		ryukyoku   int
 		rounds     int
@@ -93,7 +97,7 @@ func run2v2Duplicate(title string, pA, pB mathai.Player, cfg mathai.RuleConfig, 
 			sim := mathai.NewSimulator(cfg)
 			for sIdx := range jobs {
 				seed := baseSeed + uint64(sIdx)*1000003 + 97
-				var out seedOut
+				out := seedOut{seedIndex: sIdx}
 				// Mirror 0: [A, B, A, B] -> A is seats {0, 2}, B is seats {1, 3}
 				// Mirror 1: [B, A, B, A] -> A is seats {1, 3}, B is seats {0, 2}
 				for mirror := range 2 {
@@ -107,6 +111,7 @@ func run2v2Duplicate(title string, pA, pB mathai.Player, cfg mathai.RuleConfig, 
 						isA = [4]bool{false, true, false, true}
 					}
 					ms := sim.PlayMatch(seated, seed)
+					out.scores[mirror] = ms.Scores
 
 					var sumA, sumB float64
 					for pos := range 4 {
@@ -248,7 +253,11 @@ func run2v2Duplicate(title string, pA, pB mathai.Player, cfg mathai.RuleConfig, 
 	diffs := make([]float64, 0, seedCount)
 	var h2hWinA float64
 	var h2hPairs int
+	rooms := gpubench.New2v2Rooms(seedCount)
 	for r := range results {
+		for lane, scores := range r.scores {
+			rooms.AddTable(r.seedIndex, lane, scores)
+		}
 		mergeTeam(&sum.a, &r.a)
 		mergeTeam(&sum.b, &r.b)
 		sum.ryukyoku += r.ryukyoku
@@ -257,6 +266,7 @@ func run2v2Duplicate(title string, pA, pB mathai.Player, cfg mathai.RuleConfig, 
 		h2hPairs += r.h2hPairs
 		diffs = append(diffs, r.blockDiffA)
 	}
+	sum.RoomStats = rooms.Stats()
 	sum.matches = seedCount * 2
 	sum.elapsed = time.Since(start)
 
@@ -334,6 +344,7 @@ func print2v2Summary(s match2v2Summary) {
 		s.title, s.matches, s.rounds, s.seedCount, float64(s.ryukyoku)/float64(max(s.rounds, 1))*100, s.elapsed.Round(time.Millisecond), rps)
 	fmt.Printf("Paired Diff (A - B): %+.3f ± %.3f pts/match  |  t = %+.2f  (p = %.4g)  |  H2H PairW(A vs B) = %.2f%%  (ELO500 = %+.1f)\n",
 		s.pairedDiff, s.pairedSE, s.tStat, s.pValue, s.pairWinRateA*100, s.h2hElo500)
+	fmt.Print(s.FormatRoomReport())
 	fmt.Printf("--------------------------------------------------------------------------------------------------------\n")
 	fmt.Printf("%-18s %8s %7s %6s %7s %7s %6s %6s %7s %6s %6s %5s %5s %7s\n",
 		"Team", "AvgScore", "AvgRank", "1st%", "PairW%", "Win%", "AvgFan", "BT%", "Piao/2P", "Gang", "7p", "4Bai", "MaxF", ">=60/<=-60")
@@ -905,6 +916,8 @@ func presetParams(name string) (mathai.SolverParams, bool) {
 		return mathai.V5SolverParams(), true
 	case "v6":
 		return mathai.V6SolverParams(), true
+	case "v7", "v7_final":
+		return mathai.V7SolverParams(), true
 	case "live_style_v2":
 		// Empirically calibrated to ALL 1,600 real live rounds (200 tables, 4,800 opponent player-rounds):
 		// ~73.5% peng rate, ~41.4% chi rate, meld-to-piao, strong J=1 open-Baotou speed.
@@ -1258,7 +1271,10 @@ func presetParams(name string) (mathai.SolverParams, bool) {
 		p.EnableExactV2Sh2 = true
 		return p, true
 	default:
-		return v6PresetParams(name)
+		if p, ok := v6PresetParams(name); ok {
+			return p, true
+		}
+		return v7PresetParams(name)
 	}
 }
 
@@ -1424,7 +1440,7 @@ func main() {
 		// 2) 32,000 rounds V4 vs LiveStyleBot
 		// 3) 16,000 rounds V4 vs frozen V3 under YouCaiBiKao=true
 		// 4) 16,000 rounds V4 vs StandardEVBot
-		v4Player := mathai.NewMathPlayer("V4_Final", mathai.NewFullMathSolver())
+		v4Player := mathai.NewMathPlayer("V4_Final", mathai.NewV4MathSolver())
 		v3Player := mathai.NewMathPlayer("Frozen_V3", mathai.NewV3MathSolver())
 		liveP, _ := presetParams("live_style")
 		liveBot := mathai.NewMathPlayer("LiveStyle", mathai.NewMathSolverWithParams(liveP))
@@ -1440,7 +1456,7 @@ func main() {
 		// 1) 300,000 rounds (or -rounds): V5 vs Frozen V4 (YCBK=false)
 		// 2) 200,000 rounds: V5 vs LiveStyleV2 (1,600-round empirically calibrated online opponent pool)
 		// 3) 40,000 rounds: V5 vs Frozen V4 (YouCaiBiKao=true)
-		v5Player := mathai.NewMathPlayer("V5_Final", mathai.NewFullMathSolver())
+		v5Player := mathai.NewMathPlayer("V5_Final", mathai.NewV5MathSolver())
 		v4Player := mathai.NewMathPlayer("Frozen_V4", mathai.NewV4MathSolver())
 		liveP, _ := presetParams("live_style_v2")
 		liveBot := mathai.NewMathPlayer("LiveStyleV2", mathai.NewMathSolverWithParams(liveP))
