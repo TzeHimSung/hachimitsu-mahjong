@@ -1,14 +1,18 @@
 package gpubench_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"unsafe"
 
+	"github.com/TzeHimSung/hachimitsu-mahjong/internal/benchpreset"
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/mathai"
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/mathai/gpubench"
 )
@@ -26,6 +30,11 @@ func openTestEngine(t *testing.T) *gpubench.Engine {
 
 func TestGPUAbiStructSizes(t *testing.T) {
 	eng := openTestEngine(t)
+	stats := eng.KernelStats()
+	t.Log(stats)
+	if strings.Contains(eng.DeviceSummary(), "RTX 5080") && strings.Count(stats, "local=0B") != 2 {
+		t.Fatalf("expected zero reported local bytes for both production entry points: %s", stats)
+	}
 	gpuSizes, err := eng.QueryABISizes()
 	if err != nil {
 		t.Fatalf("QueryABISizes: %v", err)
@@ -102,7 +111,7 @@ type namedSolver struct {
 	solver *mathai.MathSolver
 }
 
-func (n namedSolver) Name() string                       { return n.name }
+func (n namedSolver) Name() string                            { return n.name }
 func (n namedSolver) Decide(v *mathai.GameView) mathai.Action { return n.solver.Decide(v) }
 
 type recordingPlayer struct {
@@ -168,15 +177,72 @@ func TestGPUVsCPUDecisionParity(t *testing.T) {
 	v6All.EnableV1MeldAtSh2 = true
 	v6All.EnableExactV2Sh1 = true
 	v6All.QiduiScaleJ1Only = true
+	v7 := benchpreset.V7Phase1()
+	v7.EnablePassPengChiOption = true
+	v7.EnableExactChiArgmax = true
+	v7.EnableExactMeldBaotou, v7.UsePassSh1S1Scale, v7.EnableImmDrawTenpaiSwitch, v7.EnableTenpaiMeldExactUnion = true, true, true, true
+	v7.PassSh1S1Scale = .25
+	v7.V2ChildTopK, v7.QiduiFirstStepScale, v7.QiduiRateScaleJ2, v7.EnableCondWhiteCircle = 2, .85, .50, true
+	t.Run("V7_PassChi", func(t *testing.T) { testPassChiParity(t, eng) })
+	t.Run("V7_ChiArgmax", func(t *testing.T) { testChiArgmaxParity(t, eng) })
+	t.Run("V7_GoldenPostMeld", func(t *testing.T) {
+		raw, err := os.ReadFile("../testdata/v7_postmeld.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cases []struct {
+			Source, Gang, Kind string
+			Snapshot           mathai.WireSnapshot
+		}
+		if err := json.Unmarshal(raw, &cases); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range cases {
+			v, eligible, err := c.Snapshot.DecisionView(mathai.DefaultRuleConfig())
+			if err != nil || !eligible {
+				t.Fatalf("snapshot %s: %v", c.Source, err)
+			}
+			gang, err := mathai.ParseTile(c.Gang)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := mathai.ActBuGang
+			if c.Kind == "an" {
+				want = mathai.ActAnGang
+			}
+			for _, mode := range []string{"frozen", "enabled", "no-replacement"} {
+				p := v7
+				if mode == "frozen" {
+					p = mathai.V6SolverParams()
+				}
+				if mode == "no-replacement" {
+					v.WallRemaining = mathai.DeadWallTiles
+				}
+				cpu := mathai.NewMathSolverWithParams(p).Decide(&v)
+				gpu, err := eng.EvalViews([]gpubench.GpuView{gpubench.ViewToGPU(&v)}, gpubench.ParamsToGPU(p))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !actionsEqual(cpu, gpu[0]) || mode == "enabled" && (cpu.Kind != want || cpu.Tile != gang) || mode != "enabled" && cpu.Kind != mathai.ActDiscard {
+					t.Fatalf("%s %s CPU=%+v GPU=%+v", c.Source, mode, cpu, gpu[0])
+				}
+			}
+		}
+	})
 
 	cases := []struct {
-		name   string
-		params mathai.SolverParams
+		name     string
+		params   mathai.SolverParams
+		tieLimit float64 // nonzero: any difference must be a value-equivalent discard
 	}{
-		{"V4_Frozen", mathai.V4SolverParams()},
-		{"V5_Frozen", mathai.V5SolverParams()},
-		{"V6_Champion", mathai.V6SolverParams()},
-		{"V6_AllFlags", v6All},
+		{"V4_Frozen", mathai.V4SolverParams(), 0},
+		{"V5_Frozen", mathai.V5SolverParams(), 0},
+		{"V6_Champion", mathai.V6SolverParams(), 0},
+		{"V7_Champion", mathai.V7SolverParams(), 1e-9},
+		{"V6_AllFlags", v6All, 0},
+		{"V7_AllFlags", v7, 1e-5},
+		{"v7_cand", benchpreset.V7Candidate(), 1e-9},
+		{"v7_clean_k2_chi", benchpreset.V7CleanK2Chi(), 1e-9},
 	}
 
 	cfg := mathai.DefaultRuleConfig()
@@ -187,12 +253,23 @@ func TestGPUVsCPUDecisionParity(t *testing.T) {
 			var views []mathai.GameView
 			var cpuActs []mathai.Action
 			baseSolver := namedSolver{name: tc.name, solver: mathai.NewMathSolverWithParams(tc.params)}
-			rec := &recordingPlayer{inner: baseSolver, views: &views, acts: &cpuActs}
-			players := [4]mathai.Player{rec, rec, rec, rec}
-
-			// Simulate 8 full matches (64 rounds -> ~2,500-3,500 real GameViews covering draw/peng/chi/gang/piao/baotou/qidui)
-			for m := range 8 {
-				sim.PlayMatch(players, uint64(500001+m*17))
+			// Independent CPU tables share the immutable policy, as in the live runner.
+			// Join in seed order so the diagnostic view IDs do not depend on scheduling.
+			var seedViews [8][]mathai.GameView
+			var seedActs [8][]mathai.Action
+			var wg sync.WaitGroup
+			for m := range seedViews {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					rec := &recordingPlayer{inner: baseSolver, views: &seedViews[m], acts: &seedActs[m]}
+					sim.PlayMatch([4]mathai.Player{rec, rec, rec, rec}, uint64(500001+m*17))
+				}()
+			}
+			wg.Wait()
+			for m := range seedViews {
+				views = append(views, seedViews[m]...)
+				cpuActs = append(cpuActs, seedActs[m]...)
 			}
 
 			gviews := make([]gpubench.GpuView, len(views))
@@ -208,10 +285,19 @@ func TestGPUVsCPUDecisionParity(t *testing.T) {
 			phaseMatch := map[string]int{}
 			totalMatch := 0
 			mismatchLogged := 0
+			var maxGap float64
 			for i := range views {
 				ph := views[i].Phase
 				phaseTotal[ph]++
-				if actionsEqual(cpuActs[i], gpuActs[i]) {
+				match := actionsEqual(cpuActs[i], gpuActs[i])
+				if tc.tieLimit > 0 && !match {
+					gap, ok := baseSolver.solver.DiscardValueGap(&views[i], cpuActs[i].Tile, mathai.Tile(gpuActs[i].Tile))
+					maxGap = math.Max(maxGap, math.Abs(gap))
+					if cpuActs[i].Kind != mathai.ActDiscard || gpuActs[i].Kind != int32(mathai.ActDiscard) || !ok || !(math.Abs(gap) <= tc.tieLimit) {
+						t.Errorf("non-tie divergence view=%d phase=%s CPU=%+v GPU=%+v CPU final EV gap=%g comparable=%t", i, ph, cpuActs[i], gpuActs[i], gap, ok)
+					}
+				}
+				if match {
 					phaseMatch[ph]++
 					totalMatch++
 				} else if mismatchLogged < 15 {
@@ -225,6 +311,9 @@ func TestGPUVsCPUDecisionParity(t *testing.T) {
 			}
 
 			pct := 100.0 * float64(totalMatch) / float64(len(views))
+			if tc.tieLimit > 0 {
+				t.Logf("max CPU final-tier EV difference across unequal decisions: %.12g", maxGap)
+			}
 			t.Logf("[%s] Decision Parity: %d/%d = %.3f%% (draw=%d/%d, peng=%d/%d, chi=%d/%d)",
 				tc.name, totalMatch, len(views), pct,
 				phaseMatch["draw"], phaseTotal["draw"],
@@ -282,9 +371,9 @@ func TestGPUVsCPUMatchDistribution(t *testing.T) {
 	close(jobs)
 
 	type cpuAcc struct {
-		sumA, sumB                   float64
-		winsA, winsB, pengA, chiA    int
-		exactMatches, totalMatches   int
+		sumA, sumB                 float64
+		winsA, winsB, pengA, chiA  int
+		exactMatches, totalMatches int
 	}
 	accs := make([]cpuAcc, workers)
 	var wg sync.WaitGroup

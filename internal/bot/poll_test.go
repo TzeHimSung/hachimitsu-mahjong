@@ -240,7 +240,7 @@ func TestAdaptiveNeverActsOnPendingSnapshot(t *testing.T) {
 			jsonOut(w, f)
 			return
 		}
-		jsonOut(w, map[string]bool{"finished": true})
+		jsonOut(w, finalFrame(5))
 	})
 	r.pollMode = "adaptive"
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -272,7 +272,7 @@ func TestAdaptiveUnknownRoundCannotReopenAcknowledgedPass(t *testing.T) {
 		}
 		reads++
 		if reads > 4 {
-			jsonOut(w, map[string]bool{"finished": true})
+			jsonOut(w, finalFrame(11))
 			return
 		}
 		f := frame(10, 1, "response_peng", "")
@@ -515,7 +515,7 @@ func TestAdaptiveInflightFullCoversPendingStreamBatch(t *testing.T) {
 		default:
 			t.Error("duplicate read solely for a covered notification")
 		}
-		jsonOut(w, map[string]bool{"finished": true})
+		jsonOut(w, finalFrame(10))
 	})
 	r.pollMode = "adaptive"
 	r.fallback = 2 * time.Second
@@ -582,7 +582,7 @@ func TestAdaptiveReconnectSameSeqConfirmsBeforeWatchdog(t *testing.T) {
 			close(first)
 			return
 		}
-		jsonOut(w, map[string]bool{"finished": true})
+		jsonOut(w, finalFrame(5))
 	})
 	r.pollMode = "adaptive"
 	r.fallback = 3 * time.Second

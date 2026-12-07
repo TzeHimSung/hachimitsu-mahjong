@@ -62,29 +62,29 @@ type SolverParams struct {
 	DefenseFeedScale       float64 // V4-E: extra feeding multiplier for slow 0-joker hands against high-threat opponents
 
 	// --- V5 Mahjong World Knowledge, Unused Public Info & Bellman DP Upgrades (grounded in 1,600 live rounds) ---
-	EnablePassedTileBayes          bool    // H1: own-river & global passed-discard feeding discount + Bayesian WallProb duality
-	EnablePassedTileFeedOnly       bool    // H1b: own-river & global passed-discard feeding discount ONLY (keeps WallProb unbiased)
-	EnableSujiKabeReading          bool    // H2: exact same/adj1/adj2/suji3 opponent river feeding + kabe WallProb posterior
-	EnableZeroMeanRiverTenpai      bool    // H3: strictly zero-mean (mCnt,dCnt)-conditioned river speed reading (lateMidCuts/earlyMid)
-	EnableMeldDepletionSeatJokers  bool    // H4: fix reverse-sign suitMelds (-0.25 depletion) + non-uniform per-seat OppExpJokers[s]
-	EnableNonHomogeneousHazard     bool    // H5: time-inhomogeneous future hazard SurvFuture[k]/OppLossFuture[k] in Markov chains
-	NonHomogSlope                  float64 // H5: per-turn effProg slope for future horizon (0 -> default 1.15)
-	EnableMeldEvalConsistency      bool    // H6: Qidui-safe S1 meld backup inside evalV1Core(sh=1) + DealerKeepBonus & dynamic feed in meld decisions
-	J1OpenBaotouBoost              float64 // H7: targeted pMidBT/pLastBT boost strictly for j==1 && openMelds>=1 (fixes J=1 speed/fan gap)
-	DisableSingleTableRiskAverse   bool    // H8: optimize pure total expected score (matches 10-table sum ranking on aihangma.com)
-	ExpandDynamicDefenseToDealer   bool    // H8b: extend dynamic feeding defense against high-threat Dealer (2+ melds or lateMid>=2)
-	EnableRiverMobility            bool    // N5: use 上家 river for Chi mobility & 3-opp rivers for Peng mobility in evalV1/measureBranchAcceptance
-	SameShantenV1Core              bool    // N2b: include exact 1->1 same-shanten upgrades inside evalV1Core(sh=1) for depth-matched meld eval
+	EnablePassedTileBayes         bool    // H1: own-river & global passed-discard feeding discount + Bayesian WallProb duality
+	EnablePassedTileFeedOnly      bool    // H1b: own-river & global passed-discard feeding discount ONLY (keeps WallProb unbiased)
+	EnableSujiKabeReading         bool    // H2: exact same/adj1/adj2/suji3 opponent river feeding + kabe WallProb posterior
+	EnableZeroMeanRiverTenpai     bool    // H3: strictly zero-mean (mCnt,dCnt)-conditioned river speed reading (lateMidCuts/earlyMid)
+	EnableMeldDepletionSeatJokers bool    // H4: fix reverse-sign suitMelds (-0.25 depletion) + non-uniform per-seat OppExpJokers[s]
+	EnableNonHomogeneousHazard    bool    // H5: time-inhomogeneous future hazard SurvFuture[k]/OppLossFuture[k] in Markov chains
+	NonHomogSlope                 float64 // H5: per-turn effProg slope for future horizon (0 -> default 1.15)
+	EnableMeldEvalConsistency     bool    // H6: Qidui-safe S1 meld backup inside evalV1Core(sh=1) + DealerKeepBonus & dynamic feed in meld decisions
+	J1OpenBaotouBoost             float64 // H7: targeted pMidBT/pLastBT boost strictly for j==1 && openMelds>=1 (fixes J=1 speed/fan gap)
+	DisableSingleTableRiskAverse  bool    // H8: optimize pure total expected score (matches 10-table sum ranking on aihangma.com)
+	ExpandDynamicDefenseToDealer  bool    // H8b: extend dynamic feeding defense against high-threat Dealer (2+ melds or lateMid>=2)
+	EnableRiverMobility           bool    // N5: use 上家 river for Chi mobility & 3-opp rivers for Peng mobility in evalV1/measureBranchAcceptance
+	SameShantenV1Core             bool    // N2b: include exact 1->1 same-shanten upgrades inside evalV1Core(sh=1) for depth-matched meld eval
 
 	// --- V5 Stage 3 First-Principles Structural Upgrades ---
-	EnableJokerConditionedV0       bool    // M1: exact Joker- & meld-conditioned transition rates & expected fan in evalAnalyticalV0
-	JokerV0KeepJ1Baseline          bool    // M1b: keep V4's fast J=1 baseline rates (avoid J=1 slowdown) while keeping J=0 & J=2+ calibration
-	EnableQiduiDeadSwap            bool    // M2: dead odd-single (Rem==0) live-swap transitions inside evalV1 for Qidui hands
-	DisablePiaoFan8Tax             bool    // M4: remove arbitrary +0.14 margin tax on Fan>=8 Piao (exact linear score stopping)
-	EnableExactGangEval            bool    // M5: depth-matched evalV1Core for post-gang sh=1 hands + zero info tax on free Bu-Gang
-	EnableCenteredSujiKabe         bool    // M6: mean-preserving Suji/Kabe defense (1.22x fresh uncut middle tiles + safe/suji discounts)
-	SmartQiduiProtect              bool    // P7: protect Qidui in S1 only when QiduiShanten <= StdShanten (eliminates Std=1/Q=2 cliff)
-	EnableExactV2Sh2               bool    // P8: exact depth-matched Bellman contraction V2 = T(evalV1) on close shanten==2 discards
+	EnableJokerConditionedV0 bool // M1: exact Joker- & meld-conditioned transition rates & expected fan in evalAnalyticalV0
+	JokerV0KeepJ1Baseline    bool // M1b: keep V4's fast J=1 baseline rates (avoid J=1 slowdown) while keeping J=0 & J=2+ calibration
+	EnableQiduiDeadSwap      bool // M2: dead odd-single (Rem==0) live-swap transitions inside evalV1 for Qidui hands
+	DisablePiaoFan8Tax       bool // M4: remove arbitrary +0.14 margin tax on Fan>=8 Piao (exact linear score stopping)
+	EnableExactGangEval      bool // M5: depth-matched evalV1Core for post-gang sh=1 hands + zero info tax on free Bu-Gang
+	EnableCenteredSujiKabe   bool // M6: mean-preserving Suji/Kabe defense (1.22x fresh uncut middle tiles + safe/suji discounts)
+	SmartQiduiProtect        bool // P7: protect Qidui in S1 only when QiduiShanten <= StdShanten (eliminates Std=1/Q=2 cliff)
+	EnableExactV2Sh2         bool // P8: exact depth-matched Bellman contraction V2 = T(evalV1) on close shanten==2 discards
 
 	// --- V6 First-Principles Pure-Math Upgrades (grounded in 240-table open-hand live forensic audit) ---
 	ExactWinnerDealerBonus bool    // V6-0: 谁胡谁坐庄 (dealer = winner) exact continuation utility & opp loss cost
@@ -108,6 +108,26 @@ type SolverParams struct {
 
 	// --- Safe Hot-Path Acceleration ---
 	PruneDominatedV1 bool // skip expensive 260-state V1 lookahead on strictly dominated discards
+
+	// V7 opt-in candidates. Zero values preserve the frozen V2-V6 policies.
+	EnablePostMeldGang         bool
+	EnableExactFiniteWall      bool
+	EnableExactCompetingRisk   bool
+	EnableExactBreakCircleFeed bool
+	EnableExactPiaoStock       bool
+	UseExactDealerPotential    bool
+	ExactDealerPotentialVal    float64 // next dealer premium in base units, flat before the last hand
+	EnableExactMeldBaotou      bool
+	UsePassSh1S1Scale          bool
+	PassSh1S1Scale             float64 // absolute S1 discard weight for just the pass/stay backup; 0 disables it
+	EnableImmDrawTenpaiSwitch  bool
+	EnableTenpaiMeldExactUnion bool
+	V2ChildTopK                int     // wall-draw discards refined by V1; <=1 is frozen, maximum 3
+	QiduiFirstStepScale        float64 // positive first-step rate multiplier at J>=1; zero is neutral
+	QiduiRateScaleJ2           float64 // positive override for later seven-pairs rates at J>=2
+	EnableCondWhiteCircle      bool
+	EnablePassPengChiOption    bool // value the reachable chi window when passing an upstream peng
+	EnableExactChiArgmax       bool // apply the chi margin once, after ranking legal chi options
 }
 
 // V2SolverParams returns the exact frozen parameters deployed in the 20-room live benchmark
@@ -244,10 +264,10 @@ func NewV5MathSolver() *MathSolver {
 //   - V6-M2 (EnableV1MeldAtSh2): depth-matched evalV1 (vs flat V0) for sh=2 post-meld hands in Peng/Chi
 //     (+0.064 standalone; +0.078 LOO)
 //   - Zero latency overhead vs V5 (1,439 rds/s == V5 1,440 rds/s). Unseen-seed 4-track verification:
-//     * vs Frozen V5 (1M rds):        +0.685 ± 0.143 pts/match (t=+4.78, p=1.77e-06, +4.9 ELO500)
-//     * vs LiveTopV6_Fast (1M rds):   +2.119 ± 0.170 pts/match (t=+12.46, p=1.27e-35, +10.6 ELO500, 5/5 strata)
-//     * 1v3 Mixed Table (1M rds):     +0.747 ± 0.231 pts/match vs field (t=+3.23, p=0.00122, +4.9 ELO500)
-//     * vs Frozen V5 YCBK=true (200k):+1.688 ± 0.428 pts/match (t=+3.94, p=8.18e-05, +7.6 ELO500)
+//   - vs Frozen V5 (1M rds):        +0.685 ± 0.143 pts/match (t=+4.78, p=1.77e-06, +4.9 ELO500)
+//   - vs LiveTopV6_Fast (1M rds):   +2.119 ± 0.170 pts/match (t=+12.46, p=1.27e-35, +10.6 ELO500, 5/5 strata)
+//   - 1v3 Mixed Table (1M rds):     +0.747 ± 0.231 pts/match vs field (t=+3.23, p=0.00122, +4.9 ELO500)
+//   - vs Frozen V5 YCBK=true (200k):+1.688 ± 0.428 pts/match (t=+3.94, p=8.18e-05, +7.6 ELO500)
 func V6SolverParams() SolverParams {
 	p := V5SolverParams()
 	p.EnableTenpaiMeldBT = true
@@ -262,6 +282,24 @@ func V6SolverParams() SolverParams {
 // NewV6MathSolver returns the V6 pure-mathematical Hangzhou Mahjong solver.
 func NewV6MathSolver() *MathSolver {
 	return NewMathSolverWithParams(V6SolverParams())
+}
+
+// V7SolverParams is the locked clean-core policy: V6 plus legal post-meld
+// gangs, finite-wall transitions, ordered opponent losses, break-circle feed
+// and depletion of white tiles along recursive piao paths.
+func V7SolverParams() SolverParams {
+	p := V6SolverParams()
+	p.EnablePostMeldGang = true
+	p.EnableExactFiniteWall = true
+	p.EnableExactCompetingRisk = true
+	p.EnableExactBreakCircleFeed = true
+	p.EnableExactPiaoStock = true
+	return p
+}
+
+// NewV7MathSolver returns the locked V7 solver independently of the live default.
+func NewV7MathSolver() *MathSolver {
+	return NewMathSolverWithParams(V7SolverParams())
 }
 
 // NewV2MathSolver returns the immutable frozen V2 solver used as the 2v2 control baseline.

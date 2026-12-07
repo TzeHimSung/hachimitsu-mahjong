@@ -44,6 +44,12 @@ func frame(seq int, round int, phase, tile string) map[string]any {
 	return map[string]any{"seq": seq, "snapshot": map[string]any{"round_no": round, "phase": phase, "seat": 0, "turn": 0, "drawn_tile": tile, "responding_seats": []int{0}}}
 }
 
+func finalFrame(seq int64) platform.State {
+	return platform.State{Seq: seq, Finished: true, Snapshot: &platform.Snapshot{
+		RoundNo: 1, Seat: 0, Phase: "finished", Scores: []int{0, 0, 0, 0},
+	}}
+}
+
 func silentStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.(http.Flusher).Flush()

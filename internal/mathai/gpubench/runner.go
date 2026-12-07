@@ -162,6 +162,7 @@ func (t *TeamStats) addSeat(m *GpuMatchOut, seat int) {
 
 // Summary2v2 holds complete statistical results for a 2v2 duplicate GPU benchmark.
 type Summary2v2 struct {
+	RoomStats
 	Title        string
 	SeedCount    int
 	Matches      int
@@ -205,6 +206,7 @@ func (s Summary2v2) FormatReport() string {
 	fmt.Fprintf(&sb, "--------------------------------------------------------------------------------\n")
 	fmt.Fprintf(&sb, " Paired Diff (%s - %s) = %+.3f ± %.3f pts/match  |  t = %+.2f  p = %.4g  |  H2H PairW = %.2f%%  ELO500 = %+.1f\n",
 		s.A.Name, s.B.Name, s.PairedDiff, s.PairedSE, s.TStat, s.PValue, 100.0*s.PairWinRateA, s.H2HElo500)
+	sb.WriteString(s.FormatRoomReport())
 	fmt.Fprintf(&sb, " Stratified Δ(A - B) per seat-round:\n")
 	for j, lbl := range []string{"TotJ=0", "TotJ=1", "TotJ=2+"} {
 		aAvg := float64(s.A.JScore[j]) / float64(max(1, s.A.JCount[j]))
@@ -256,6 +258,7 @@ func (e *Engine) Run2v2Duplicate(title, nameA, nameB string, pA, pB GpuSolverPar
 	var sumDiff, sumDiffSq float64
 	var h2hWinA float64
 	h2hPairs := 0
+	rooms := New2v2Rooms(seedCount)
 
 	for sIdx := range seedCount {
 		m0 := &outs[2*sIdx]
@@ -264,6 +267,7 @@ func (e *Engine) Run2v2Duplicate(title, nameA, nameB string, pA, pB GpuSolverPar
 
 		var blockDiff float64
 		for mirror, m := range []*GpuMatchOut{m0, m1} {
+			rooms.addGPUMatch(sIdx, mirror, m)
 			var isA [4]bool
 			if mirror == 0 {
 				isA = [4]bool{true, false, true, false}
@@ -302,6 +306,7 @@ func (e *Engine) Run2v2Duplicate(title, nameA, nameB string, pA, pB GpuSolverPar
 		sumDiffSq += blockDiff * blockDiff
 	}
 
+	sum.RoomStats = rooms.Stats()
 	sum.Elapsed = time.Since(start)
 	n := float64(seedCount)
 	mean := sumDiff / n
@@ -333,6 +338,7 @@ func (e *Engine) Run2v2Duplicate(title, nameA, nameB string, pA, pB GpuSolverPar
 
 // Summary1v3 holds complete statistical results for a 1v3 4-seat rotated mixed-table GPU benchmark.
 type Summary1v3 struct {
+	RoomStats
 	Title     string
 	SeedCount int
 	Matches   int
@@ -378,6 +384,7 @@ func (s Summary1v3) FormatReport() string {
 	fmt.Fprintf(&sb, "--------------------------------------------------------------------------------\n")
 	fmt.Fprintf(&sb, " Candidate (%s) vs Field Mean = %+.3f ± %.3f pts/match  |  t = %+.2f  p = %.4g  |  PairW = %.2f%%  ELO500 = %+.1f\n",
 		s.Players[0].Name, s.CandDiff, s.CandSE, s.TStat, s.PValue, 100.0*s.CandPairW, s.Elo500)
+	sb.WriteString(s.FormatRoomReport())
 	fmt.Fprintf(&sb, "================================================================================\n")
 	return sb.String()
 }
@@ -409,11 +416,13 @@ func (e *Engine) Run1v3Rotational(title string, names [4]string, params [4]GpuSo
 	var sumDiff, sumDiffSq float64
 	var candPairW float64
 	candPairs := 0
+	rooms := new1v3Rooms(seedCount)
 
 	for sIdx := range seedCount {
 		var blockDiff float64
 		for lane := range 4 {
 			m := &outs[4*sIdx+lane]
+			rooms.addGPUMatch(sIdx, lane, m)
 			sum.Ryukyoku += int(m.Ryukyoku)
 			// In mode=1: params[offset] sits at seat (lane + offset) % 4
 			candSeat := lane
@@ -435,6 +444,7 @@ func (e *Engine) Run1v3Rotational(title string, names [4]string, params [4]GpuSo
 		sumDiffSq += blockDiff * blockDiff
 	}
 
+	sum.RoomStats = rooms.Stats()
 	sum.Elapsed = time.Since(start)
 	n := float64(seedCount)
 	mean := sumDiff / n
@@ -462,4 +472,12 @@ func (e *Engine) Run1v3Rotational(title string, names [4]string, params [4]GpuSo
 		sum.Elo500 = 500.0 * math.Log10(p/(1.0-p))
 	}
 	return sum, nil
+}
+
+func (r *RoomAccumulator) addGPUMatch(seed, lane int, m *GpuMatchOut) {
+	var scores [4]int
+	for i, score := range m.Scores {
+		scores[i] = int(score)
+	}
+	r.AddTable(seed, lane, scores)
 }

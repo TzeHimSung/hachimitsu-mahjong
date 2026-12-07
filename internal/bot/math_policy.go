@@ -18,7 +18,7 @@ const (
 type TableStats struct {
 	Seat      int
 	Rounds    int
-	HasScore  bool
+	HasScore  bool // Score and Rank are from a confirmed final snapshot.
 	Score     int
 	Rank      float64 // 1..4 (averaged on ties)
 	Hu        int
@@ -105,6 +105,7 @@ type tablePolicy struct {
 	cfg      mathai.RuleConfig
 
 	round           int
+	highSeq         int64 // latest observed sequence in stats.Rounds
 	prevRiverLen    [4]int
 	lastDiscardSeat int
 	chainPiao       int
@@ -123,9 +124,13 @@ func newTablePolicy(strategy string, cfg platform.Config) *tablePolicy {
 	if strategy == "" {
 		strategy = StrategyTsumogiri
 	}
+	rounds := cfg.Rounds
+	if rounds <= 0 {
+		rounds = 8
+	}
 	rc := mathai.RuleConfig{
 		BaseScore:   max(cfg.BaseScore, 1),
-		Rounds:      max(cfg.Rounds, 8),
+		Rounds:      rounds,
 		YouCaiBiKao: cfg.YouCaiBiKao,
 	}
 	p := &tablePolicy{
@@ -140,8 +145,8 @@ func newTablePolicy(strategy string, cfg platform.Config) *tablePolicy {
 	return p
 }
 
-// observe updates per-round public trackers and captures latest score/rank state.
-func (p *tablePolicy) observe(s *platform.Snapshot) {
+// observe updates per-round public trackers, not final outcome metrics.
+func (p *tablePolicy) observe(s *platform.Snapshot, seq int64) {
 	if s == nil {
 		return
 	}
@@ -149,25 +154,10 @@ func (p *tablePolicy) observe(s *platform.Snapshot) {
 		p.stats.Seat = s.Seat
 	}
 	if s.RoundNo > p.stats.Rounds {
-		p.stats.Rounds = s.RoundNo
+		p.stats.Rounds, p.highSeq = s.RoundNo, seq
+	} else if s.RoundNo == p.stats.Rounds {
+		p.highSeq = max(p.highSeq, seq)
 	}
-	if s.Seat >= 0 && s.Seat <= 3 && len(s.Scores) == 4 {
-		p.stats.HasScore = true
-		p.stats.Score = s.Scores[s.Seat]
-		better, tied := 0, 0
-		for i := range 4 {
-			if i == s.Seat {
-				continue
-			}
-			if s.Scores[i] > s.Scores[s.Seat] {
-				better++
-			} else if s.Scores[i] == s.Scores[s.Seat] {
-				tied++
-			}
-		}
-		p.stats.Rank = float64(better+1) + 0.5*float64(tied)
-	}
-
 	if s.RoundNo > 0 && s.RoundNo != p.round {
 		p.round = s.RoundNo
 		p.prevRiverLen = [4]int{}
@@ -197,6 +187,41 @@ func (p *tablePolicy) observe(s *platform.Snapshot) {
 			p.lastDiscardSeat = grewSeat
 		}
 	}
+}
+
+// A finished envelope may still contain a previous draw. Only accept a
+// settled snapshot after the terminal watermark, from the same seat/round or later.
+func (p *tablePolicy) observeFinal(st platform.State, minSeq int64) bool {
+	s := st.Snapshot
+	if st.Pending || st.Gap || st.Seq < 0 || st.Seq < minSeq || s == nil || s.RoundNo < 1 || s.RoundNo < p.stats.Rounds ||
+		s.RoundNo == p.stats.Rounds && st.Seq < p.highSeq ||
+		s.Seat < 0 || s.Seat > 3 || p.stats.Seat >= 0 && s.Seat != p.stats.Seat || len(s.Scores) != 4 {
+		return false
+	}
+	switch s.Phase {
+	case "finished":
+	case "settled":
+		if s.RoundNo != p.cfg.Rounds {
+			return false
+		}
+	default:
+		return false
+	}
+	p.observe(s, st.Seq)
+	p.stats.Score = s.Scores[s.Seat]
+	better, tied := 0, 0
+	for i, score := range s.Scores {
+		if i != s.Seat {
+			if score > p.stats.Score {
+				better++
+			} else if score == p.stats.Score {
+				tied++
+			}
+		}
+	}
+	p.stats.Rank = float64(better+1) + 0.5*float64(tied)
+	p.stats.HasScore = true
+	return true
 }
 
 func (p *tablePolicy) inferLastDiscardSeat(s *platform.Snapshot) int {
@@ -355,7 +380,7 @@ func (p *tablePolicy) decide(s *platform.Snapshot, seq int64, missingCount int) 
 		view.PreDrawBaotou = true
 	}
 
-	act := p.solver.Decide(&view)
+	act := p.solver.DecideWithPengEvidence(&view, s.LastDiscardSeat, s.Discards)
 	return toPlatformAction(act, s), nil
 }
 

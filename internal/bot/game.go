@@ -92,7 +92,7 @@ func (r *Runner) notices(ctx context.Context, id string, wake *inbox, finish fun
 	r.noticesTracked(ctx, id, wake, nil, nil, finish)
 }
 
-func (r *Runner) noticesTracked(ctx context.Context, id string, wake *inbox, sseHealthy, sseClosed *atomic.Bool, finish func()) {
+func (r *Runner) noticesTracked(ctx context.Context, id string, wake *inbox, sseHealthy *atomic.Bool, closedSeq *atomic.Int64, finish func()) {
 	const initialDelay = 250 * time.Millisecond
 	delay := initialDelay
 	protocolErrors := 0
@@ -110,8 +110,8 @@ func (r *Runner) noticesTracked(ctx context.Context, id string, wake *inbox, sse
 			closed = n.Closed
 			if closed {
 				setHealthy(false)
-				if sseClosed != nil {
-					sseClosed.Store(true)
+				if closedSeq != nil {
+					closedSeq.Store(n.Seq)
 				}
 				finish()
 				return
@@ -179,8 +179,10 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 	wake.filter = adaptive
 	plan := newPollPlan(r.fallback, peng)
 	policy := newTablePolicy(r.strategy, cfg)
-	var sseHealthy, sseClosed atomic.Bool
-	go func() { defer close(stopped); r.noticesTracked(ctx, id, wake, &sseHealthy, &sseClosed, endReads) }()
+	var sseHealthy atomic.Bool
+	var closedSeq atomic.Int64
+	closedSeq.Store(-1)
+	go func() { defer close(stopped); r.noticesTracked(ctx, id, wake, &sseHealthy, &closedSeq, endReads) }()
 	defer func() { cancel(); endReads(); <-stopped }()
 	var last *attempt
 	var carry *continuation
@@ -193,8 +195,8 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 		cache = &snapshotCache{}
 	}
 	finishOnClosed := func() (TableStats, error) {
-		if ctx.Err() == nil && sseClosed.Load() {
-			r.captureFinalSnapshot(ctx, id, policy)
+		if seq := closedSeq.Load(); ctx.Err() == nil && seq >= 0 {
+			r.captureFinalSnapshot(ctx, id, policy, seq)
 		}
 		return policy.stats, ctx.Err()
 	}
@@ -261,6 +263,9 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 		st, dispatched, err := r.stateWithPriority(readCycle, id, 0, cache, prio)
 		observed := time.Now()
 		if reads.Err() != nil {
+			if seq := closedSeq.Load(); ctx.Err() == nil && seq >= 0 && err == nil && policy.observeFinal(st, seq) {
+				return policy.stats, nil
+			}
 			return finishOnClosed()
 		}
 		if err != nil {
@@ -271,10 +276,10 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 			return policy.stats, err
 		}
 		if terminal(st) {
-			if st.Snapshot != nil {
-				policy.observe(st.Snapshot)
+			if !policy.observeFinal(st, st.Seq) {
+				r.captureFinalSnapshot(ctx, id, policy, st.Seq)
 			}
-			return policy.stats, nil
+			return policy.stats, ctx.Err()
 		}
 		// Even a populated pending snapshot may belong to an earlier window.
 		if st.Pending {
@@ -306,10 +311,10 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 		}
 		s := st.Snapshot
 		if s == nil {
-			return policy.stats, errors.New("full state is missing snapshot")
+			return policy.stats, fmt.Errorf("%w: full state is missing snapshot", platform.ErrProtocol)
 		}
 		lastPhase = s.Phase
-		policy.observe(s)
+		policy.observe(s, st.Seq)
 		decisionAt := time.Now()
 		action, err := policy.decide(s, st.Seq, missing)
 		addStage(readCycle, "decide", time.Since(decisionAt))
@@ -358,13 +363,14 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 				cache.clear()
 				result, err := r.reconcile(readCycle, id, last, st)
 				if reads.Err() != nil {
-					return policy.stats, ctx.Err()
+					return finishOnClosed()
 				}
 				if err != nil {
 					return policy.stats, err
 				}
 				if result == gameClosed {
-					return policy.stats, nil
+					r.captureFinalSnapshot(ctx, id, policy, last.checked)
+					return policy.stats, ctx.Err()
 				}
 				if result != newDiscard {
 					immediate = result == refresh
@@ -376,7 +382,7 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 			}
 		}
 		if reads.Err() != nil {
-			return policy.stats, ctx.Err()
+			return finishOnClosed()
 		}
 		last = &attempt{key: key, submitted: st.Seq, checked: st.Seq}
 		attrs := []any{"game", id, "round", s.RoundNo, "seat", s.Seat, "seq", st.Seq, "phase", s.Phase, "action", action.Action}
@@ -387,7 +393,7 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 			attrs = append(attrs, "tiles", action.Tiles)
 		}
 		if reads.Err() != nil {
-			return policy.stats, ctx.Err()
+			return finishOnClosed()
 		}
 		attemptNo := 1
 		if clock != nil {
@@ -431,7 +437,7 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 			d := delayFor(err, 250*time.Millisecond)
 			r.coolReads(d)
 			if err = timedBackoff(timing.WithAttempt(readCycle, attemptNo), "action."+action.Action, d); err != nil {
-				return policy.stats, ctx.Err()
+				return finishOnClosed()
 			}
 			last = nil // explicitly rejected; decide again from a fresh snapshot
 			carry = clock.hold(key, st.Seq, firstAt, true)
@@ -440,7 +446,7 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 			last.uncertain = true
 			if d := delayFor(err, 0); d > 0 {
 				if err = timedBackoff(readCycle, "action."+action.Action, d); err != nil {
-					return policy.stats, ctx.Err()
+					return finishOnClosed()
 				}
 			}
 			immediate = true
@@ -450,19 +456,20 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 	}
 }
 
-// captureFinalSnapshot performs one bounded read after SSE closed:true so per-table
-// score/rank stats capture the final round's settlement without blocking on rate-limit cooldowns.
-func (r *Runner) captureFinalSnapshot(ctx context.Context, id string, policy *tablePolicy) {
-	if !policy.stats.HasScore {
-		return
-	}
-	if time.Duration(r.cooldown.Load())-time.Since(readEpoch) > 0 {
+// One unconditional, paced GET. It must never retry ahead of a live table
+// or delay room completion to wait out an existing rate-limit cooldown.
+func (r *Runner) captureFinalSnapshot(ctx context.Context, id string, policy *tablePolicy, minSeq int64) {
+	if ctx.Err() != nil || time.Duration(r.cooldown.Load()) > time.Since(readEpoch) {
 		return
 	}
 	finalCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
-	if st, err := r.client.State(finalCtx, id, 0); err == nil && st.Snapshot != nil {
-		policy.observe(st.Snapshot)
+	if timing.Enabled(finalCtx) {
+		finalCtx = timing.WithCycle(finalCtx, timing.NextID(finalCtx))
+		timing.Emit(finalCtx, timing.Event{Kind: "wake", Op: "final_snapshot", Source: "final_snapshot"})
+	}
+	if st, _, err := r.readState(finalCtx, id, 0, nil, readBackground, false); err == nil {
+		policy.observeFinal(st, minSeq)
 	}
 }
 
@@ -496,6 +503,7 @@ func (r *Runner) reconcile(ctx context.Context, id string, last *attempt, full p
 	}
 	if terminal(d) {
 		reason = "terminal"
+		last.checked = d.Seq
 		return gameClosed, nil
 	}
 	if d.Pending {

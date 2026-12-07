@@ -1,0 +1,21 @@
+[
+  {
+    "source":"a_277f4f2b708e_r1_b8_t0 round 1 seq 168-171", "seq":168,
+    "snapshot":{"phase":"draw","round_no":1,"seat":2,"turn":2,"dealer":0,"wall_remaining":58,"scores":[0,0,0,0],"my_hand":["白","3b","7w","6w","东","2b","4b","5w"],"melds":[[{"kind":"chi","tiles":["7w","8w","6w"],"from_seat":3}],[{"kind":"peng","tiles":["西","西","西"],"from_seat":3},{"kind":"peng","tiles":["8b","8b","8b"],"from_seat":3}],[{"kind":"peng","tiles":["东","东","东"],"from_seat":3},{"kind":"chi","tiles":["3t","4t","2t"],"from_seat":1}],[]],"discards":[["北","9b","1b","1w","1w","2w"],["中","发","9w","9b","3b","8w","4t"],["9t","6b","1t","南","6t","2b","9w","8w"],["中","8t","9b","7b"]]},
+    "gang":"东","kind":"bu","replacement":"7b","fan":4,"scores":[-32,-4,40,-4]
+  },
+  {
+    "source":"a_40031945279e_r1_b7_t0 round 2 seq 395-398", "seq":395,
+    "snapshot":{"phase":"draw","round_no":2,"seat":2,"turn":2,"dealer":1,"wall_remaining":54,"scores":[-8,10,-1,-1],"my_hand":["中","白","4b","中","4b","中","中","白"],"melds":[[{"kind":"peng","tiles":["1t","1t","1t"],"from_seat":1}],[{"kind":"chi","tiles":["2b","3b","1b"],"from_seat":0}],[{"kind":"chi","tiles":["7w","9w","8w"],"from_seat":1},{"kind":"chi","tiles":["4t","5t","3t"],"from_seat":1}],[{"kind":"chi","tiles":["6b","8b","7b"],"from_seat":2},{"kind":"peng","tiles":["2b","2b","2b"],"from_seat":2}]],"discards":[["9w","9b","东","5t","西","5t","3b","7t"],["南","9w","9t","9t","8w","7b","7b"],["南","西","北","7t","发","9w"],["南","北","7t","3t","1b","7w","8b","7w"]]},
+    "gang":"中","kind":"an","replacement":"8w","fan":4,"scores":[-4,-32,40,-4]
+  },
+  {
+    "source":"a_abc29da831cc_r1_b4_t0 round 7 seq 1380-1385", "seq":1382,
+    "before":{
+      "seq":1380,"action":{"action":"peng","tile":"3w"},
+      "snapshot":{"phase":"response_peng","round_no":7,"seat":0,"turn":2,"dealer":3,"last_discard":"3w","last_discard_seat":2,"responding_seats":[0,1,3],"wall_remaining":38,"scores":[32,-14,-29,11],"my_hand":["白","3w","3w","9w"],"melds":[[{"kind":"peng","tiles":["9w","9w","9w"],"from_seat":1},{"kind":"chi","tiles":["1b","3b","2b"],"from_seat":3},{"kind":"peng","tiles":["8w","8w","8w"],"from_seat":3}],[{"kind":"chi","tiles":["4w","5w","6w"],"from_seat":0},{"kind":"chi","tiles":["6b","7b","5b"],"from_seat":0}],[{"kind":"peng","tiles":["1b","1b","1b"],"from_seat":0},{"kind":"chi","tiles":["2t","4t","3t"],"from_seat":1}],[]],"discards":[["东","西","1t","7b","6t","1w","8t","3b","2t","6b","4w"],["北","南","发","1w","9t","5w","9b","西","发","6b","7w"],["北","东","南","8w","发","9t","9b","1w","8t","北","6t","2b","3w"],["北","3t","5w","白","5t","8t","东","1w","6t","西","8t"]]}
+    },
+    "snapshot":{"phase":"draw","round_no":7,"seat":0,"turn":0,"dealer":3,"wall_remaining":38,"scores":[32,-14,-29,11],"my_hand":["白","9w"],"melds":[[{"kind":"peng","tiles":["9w","9w","9w"],"from_seat":1},{"kind":"chi","tiles":["1b","3b","2b"],"from_seat":3},{"kind":"peng","tiles":["8w","8w","8w"],"from_seat":3},{"kind":"peng","tiles":["3w","3w","3w"],"from_seat":2}],[{"kind":"chi","tiles":["4w","5w","6w"],"from_seat":0},{"kind":"chi","tiles":["6b","7b","5b"],"from_seat":0}],[{"kind":"peng","tiles":["1b","1b","1b"],"from_seat":0},{"kind":"chi","tiles":["2t","4t","3t"],"from_seat":1}],[]],"discards":[["东","西","1t","7b","6t","1w","8t","3b","2t","6b","4w"],["北","南","发","1w","9t","5w","9b","西","发","6b","7w"],["北","东","南","8w","发","9t","9b","1w","8t","北","6t","2b"],["北","3t","5w","白","5t","8t","东","1w","6t","西","8t"]]},
+    "gang":"9w","kind":"bu","replacement":"5b","fan":4,"scores":[40,-4,-4,-32]
+  }
+]

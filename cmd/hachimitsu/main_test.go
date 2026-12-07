@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/timing"
 )
@@ -81,6 +82,9 @@ func TestSpeedFlagsDoNotAdmitByAccident(t *testing.T) {
 		{[]string{"match-once", "--strategy", "math", "--rooms", "20"}, true},
 		{[]string{"check", "--strategy", "math"}, false}, {[]string{"test-room", "--strategy", "secret-strat"}, false},
 		{[]string{"match-once", "--rooms", "0"}, false}, {[]string{"match-once", "--rooms", "-2"}, false},
+		{[]string{"match-once", "--target-elo", "0"}, true}, {[]string{"match-once", "--target-elo", "1750"}, true},
+		{[]string{"match-once", "--target-elo", "-1"}, false}, {[]string{"test-room", "--target-elo", "1750"}, false},
+		{[]string{"check", "--target-elo", "1750"}, false},
 		{[]string{"test-room", "--rooms", "2"}, false}, {[]string{"check", "--rooms", "2"}, false},
 		{[]string{"test-room", "--replay-dir", "replays"}, true}, {[]string{"match-once", "--replay-dir", "replays"}, true},
 		{[]string{"check", "--replay-dir", "replays"}, false},
@@ -89,6 +93,234 @@ func TestSpeedFlagsDoNotAdmitByAccident(t *testing.T) {
 		if code := run(context.Background(), tc.args, "", &out); code != 2 || strings.Contains(out.String(), "secret-") || strings.Contains(out.String(), "not set") != tc.valid {
 			t.Fatalf("%v code=%d: %s", tc.args, code, out.String())
 		}
+	}
+}
+
+func TestTargetELOCLIStopsOnUpdatedRatingBeforeGameCount(t *testing.T) {
+	var postRoomReads, posts atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/me":
+			rating := 1600
+			if posts.Load() > 0 {
+				postRoomReads.Add(1)
+				rating = 1750
+			}
+			fmt.Fprintf(w, `{"user_id":"local","elo":{"rating":%d,"games_played":8}}`, rating)
+		case r.Method == "POST" && r.URL.Path == "/api/match":
+			if n := posts.Add(1); n != 1 {
+				t.Errorf("unexpected match %d", n)
+			}
+			fmt.Fprint(w, `{"room_id":"one"}`)
+		case r.Method == "GET" && r.URL.Path == "/api/tournaments/one":
+			fmt.Fprint(w, `{"status":"finished"}`)
+		default:
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+		}
+	}))
+	defer s.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var log bytes.Buffer
+	code := runWithOrigin(ctx, s.URL, []string{"match-once", "--rooms", "3", "--target-elo", "1750"}, "local", io.Discard, &log)
+	if code != 0 || postRoomReads.Load() != 1 || posts.Load() != 1 || !strings.Contains(log.String(), "settled=false") {
+		t.Fatalf("exit=%d post-room reads=%d posts=%d log=%s", code, postRoomReads.Load(), posts.Load(), log.String())
+	}
+}
+
+func TestTargetELOCLIExitsWithoutMatch(t *testing.T) {
+	var gets atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/me" || r.Method != "GET" {
+			t.Errorf("unexpected admission: %s %s", r.Method, r.URL)
+			w.WriteHeader(400)
+			return
+		}
+		gets.Add(1)
+		fmt.Fprint(w, `{"user_id":"local","elo":{"rating":1750,"games_played":0}}`)
+	}))
+	defer s.Close()
+	for _, tc := range []struct {
+		target     string
+		code, gets int
+	}{{"-1", 2, 0}, {"1750", 0, 1}} {
+		var log bytes.Buffer
+		code := runWithOrigin(t.Context(), s.URL, []string{"match-once", "--target-elo", tc.target}, "local", io.Discard, &log)
+		if code != tc.code || int(gets.Load()) != tc.gets {
+			t.Fatalf("target=%s exit=%d gets=%d log=%s", tc.target, code, gets.Load(), &log)
+		}
+	}
+}
+
+type drainObserver struct{ drained chan struct{} }
+
+func (w drainObserver) Write(b []byte) (int, error) {
+	if bytes.Contains(b, []byte("draining")) {
+		select {
+		case w.drained <- struct{}{}:
+		default:
+		}
+	}
+	return len(b), nil
+}
+
+func TestMatchInterruptsFinishOrForceCancel(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		t.Run(fmt.Sprint("force=", force), func(t *testing.T) {
+			playing, finish := make(chan struct{}), make(chan struct{})
+			var posts, archives atomic.Int32
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+				switch q.URL.Path {
+				case "/api/me":
+					fmt.Fprint(w, `{"user_id":"local"}`)
+				case "/api/match":
+					posts.Add(1)
+					fmt.Fprint(w, `{"room_id":"one"}`)
+				case "/api/tournaments/one":
+					close(playing)
+					select {
+					case <-finish:
+						fmt.Fprint(w, `{"status":"finished"}`)
+					case <-q.Context().Done():
+					}
+				case "/api/test-rooms/one/games":
+					archives.Add(1)
+					fmt.Fprint(w, `[]`)
+				default:
+					t.Errorf("unexpected %s", q.URL)
+					w.WriteHeader(404)
+				}
+			}))
+			defer s.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			sig, done := make(chan os.Signal, 2), make(chan int, 1)
+			log := drainObserver{make(chan struct{}, 1)}
+			dir := t.TempDir()
+			go func() {
+				done <- runWithSignals(ctx, s.URL, []string{"match-once", "--rooms", "3", "--replay-dir", dir}, "local", io.Discard, log, sig)
+			}()
+			select {
+			case <-playing:
+			case <-ctx.Done():
+				t.Fatal("no admitted room")
+			}
+			sig <- os.Interrupt
+			select {
+			case <-log.drained:
+			case <-ctx.Done():
+				t.Fatal("first interrupt not processed")
+			}
+			want, wantArchived := 0, int32(1)
+			if force {
+				sig <- os.Interrupt
+				want, wantArchived = 130, 0
+			} else {
+				close(finish)
+			}
+			if code := <-done; code != want || posts.Load() != 1 || archives.Load() != wantArchived || ctx.Err() != nil {
+				t.Fatalf("exit=%d posts=%d archives=%d ctx=%v", code, posts.Load(), archives.Load(), ctx.Err())
+			}
+		})
+	}
+}
+
+func TestPrivateRoomInterruptBoundaries(t *testing.T) {
+	for _, stage := range []string{"identity", "before_ready", "ready_in_flight", "ready_reply_lost", "already_running", "force_running"} {
+		t.Run(stage, func(t *testing.T) {
+			interruptAt, release := make(chan struct{}), make(chan struct{})
+			var roomGET, ready, archived atomic.Int32
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+				pause := func() {
+					close(interruptAt)
+					select {
+					case <-release:
+					case <-q.Context().Done():
+					}
+				}
+				switch q.URL.Path {
+				case "/api/me":
+					if stage == "identity" {
+						pause()
+					}
+					fmt.Fprint(w, `{"user_id":"local","tournament_id":"private"}`)
+				case "/api/tournaments/private":
+					n := roomGET.Add(1)
+					status := "registering"
+					if stage == "already_running" || stage == "force_running" {
+						status = "running"
+						if n > 1 {
+							status = "finished"
+						}
+					}
+					if ready.Load() > 0 {
+						status = "finished"
+					}
+					if stage == "before_ready" && n == 2 {
+						pause()
+					}
+					fmt.Fprintf(w, `{"kind":"test","status":"%s","config":{"M":1}}`, status)
+				case "/api/tournaments/me/rules":
+					if stage == "already_running" || stage == "force_running" {
+						pause()
+					}
+					fmt.Fprint(w, `{"config":{"M":1}}`)
+				case "/api/tournaments/me/ready":
+					ready.Add(1)
+					if stage == "ready_in_flight" || stage == "ready_reply_lost" {
+						pause()
+					}
+					if stage == "ready_reply_lost" {
+						http.Error(w, "upstream reply lost", http.StatusBadGateway)
+						return
+					}
+					fmt.Fprint(w, `{}`)
+				case "/api/test-rooms/private/games":
+					archived.Add(1)
+					fmt.Fprint(w, `[]`)
+				default:
+					t.Errorf("unexpected %s", q.URL)
+					w.WriteHeader(404)
+				}
+			}))
+			defer s.Close()
+			resume := sync.OnceFunc(func() { close(release) })
+			defer resume()
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			sig, done := make(chan os.Signal, 2), make(chan int, 1)
+			log := drainObserver{make(chan struct{}, 1)}
+			dir := t.TempDir()
+			go func() {
+				done <- runWithSignals(ctx, s.URL, []string{"test-room", "--replay-dir", dir}, "local", io.Discard, log, sig)
+			}()
+			select {
+			case <-interruptAt:
+			case <-ctx.Done():
+				t.Fatal("did not reach boundary")
+			}
+			sig <- os.Interrupt
+			select {
+			case <-log.drained:
+			case <-ctx.Done():
+				t.Fatal("first interrupt not processed")
+			}
+			wantCode, wantReady, wantArchives := 0, int32(0), int32(0)
+			switch stage {
+			case "already_running", "ready_in_flight", "ready_reply_lost":
+				wantArchives = 1
+				if stage == "ready_in_flight" || stage == "ready_reply_lost" {
+					wantReady = 1
+				}
+				resume()
+			case "force_running":
+				wantCode = 130
+				sig <- os.Interrupt
+			}
+			if code := <-done; code != wantCode || ready.Load() != wantReady || archived.Load() != wantArchives || ctx.Err() != nil {
+				t.Fatalf("exit=%d ready=%d archives=%d ctx=%v", code, ready.Load(), archived.Load(), ctx.Err())
+			}
+		})
 	}
 }
 
