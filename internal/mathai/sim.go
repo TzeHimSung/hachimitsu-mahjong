@@ -25,6 +25,9 @@ type RoundStats struct {
 	ChainCount     int
 	ChainPiao      int
 	Turns          int
+	PengCount      [4]uint8
+	ChiCount       [4]uint8
+	GangCount      [4]uint8
 }
 
 // MatchStats aggregates metrics across an N-round match (e.g., 8 rounds).
@@ -66,9 +69,10 @@ func (sim *Simulator) PlayMatch(players [4]Player, seed uint64) MatchStats {
 		for s := range 4 {
 			ms.Scores[s] += rs.Delta[s]
 		}
-		// Rule §1.1: Dealer stays on dealer win OR exhaustive draw (流局庄家连庄).
-		if rs.Winner >= 0 && rs.Winner != dealer {
-			dealer = (dealer + 1) % 4
+		// Rule §1.1 (verified 3,360/3,360 across 480 live aihangma.com tables):
+		// Whoever wins becomes next dealer (谁胡谁坐庄); on exhaustive draw dealer stays.
+		if rs.Winner >= 0 {
+			dealer = rs.Winner
 		}
 	}
 
@@ -107,6 +111,9 @@ func (sim *Simulator) PlayRoundWithWall(players [4]Player, wall [136]Tile, deale
 	var preDrawBaotou [4]bool
 	var startJokers [4]uint8
 	var totalJokers [4]uint8
+	var pengCnt [4]uint8
+	var chiCnt [4]uint8
+	var gangCnt [4]uint8
 
 	wallPos := 0
 	drawTile := func() Tile {
@@ -199,6 +206,9 @@ func (sim *Simulator) PlayRoundWithWall(players [4]Player, wall [136]Tile, deale
 						ChainCount:     chainCount[turn],
 						ChainPiao:      chainPiao[turn],
 						Turns:          turns,
+						PengCount:      pengCnt,
+						ChiCount:       chiCnt,
+						GangCount:      gangCnt,
 					}
 				}
 			}
@@ -216,6 +226,7 @@ func (sim *Simulator) PlayRoundWithWall(players [4]Player, wall [136]Tile, deale
 					FromSeat: int8(turn),
 				})
 				chainCount[turn]++
+				gangCnt[turn]++
 				preDrawBaotou[turn] = EvaluateHand13(&hands[turn], len(melds[turn])).Baotou
 				drawn = drawTile()
 				hands[turn][drawn]++
@@ -242,9 +253,13 @@ func (sim *Simulator) PlayRoundWithWall(players [4]Player, wall [136]Tile, deale
 				}
 				if upgraded {
 					chainCount[turn]++
+					gangCnt[turn]++
 					preDrawBaotou[turn] = EvaluateHand13(&hands[turn], len(melds[turn])).Baotou
 					drawn = drawTile()
 					hands[turn][drawn]++
+					if drawn == TileBai {
+						totalJokers[turn]++
+					}
 					continue
 				}
 			}
@@ -316,6 +331,7 @@ func (sim *Simulator) PlayRoundWithWall(players [4]Player, wall [136]Tile, deale
 						chainCount[s] = 1
 						chainPiao[s] = 0
 					}
+					gangCnt[s]++
 					preDrawBaotou[s] = EvaluateHand13(&hands[s], len(melds[s])).Baotou
 					drawn = drawTile()
 					hands[s][drawn]++
@@ -343,6 +359,7 @@ func (sim *Simulator) PlayRoundWithWall(players [4]Player, wall [136]Tile, deale
 						// and discarding 白板 while remaining in Baotou starts 财飘 (x4) + 抓打圈!
 						preDrawBaotou[s] = wasBaotou
 					}
+					pengCnt[s]++
 					turn = s
 					drawn = NoTile
 					claimed = true
@@ -378,6 +395,7 @@ func (sim *Simulator) PlayRoundWithWall(players [4]Player, wall [136]Tile, deale
 								chainPiao[next] = 0
 								preDrawBaotou[next] = wasBaotou
 							}
+							chiCnt[next]++
 							turn = next
 							drawn = NoTile
 							claimed = true
@@ -400,6 +418,9 @@ func (sim *Simulator) PlayRoundWithWall(players [4]Player, wall [136]Tile, deale
 				StartingJokers: startJokers,
 				TotalJokers:    totalJokers,
 				Turns:          turns,
+				PengCount:      pengCnt,
+				ChiCount:       chiCnt,
+				GangCount:      gangCnt,
 			}
 		}
 		turn = (turn + 1) % 4

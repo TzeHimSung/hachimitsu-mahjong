@@ -878,9 +878,9 @@ func TestV5ChampionMonotonicityAndLatency(t *testing.T) {
 		!v5.ExpandDynamicDefenseToDealer || !v5.DisableSingleTableRiskAverse {
 		t.Fatalf("V5SolverParams missing expected champion pillars: %+v", v5)
 	}
-	s := NewFullMathSolver()
+	s := NewV5MathSolver()
 	if s.Params != v5 {
-		t.Fatalf("NewFullMathSolver must use V5SolverParams")
+		t.Fatalf("NewV5MathSolver must use V5SolverParams")
 	}
 
 	// 2. Verify strict Bellman monotonicity across Baotou > sh=0 > sh=1 > sh=2 > sh=3.
@@ -907,7 +907,7 @@ func TestV5ChampionMonotonicityAndLatency(t *testing.T) {
 	}
 
 	// 3. Measure real single-decision latency across 5 full 8-round matches (40 rounds) under V5!
-	tp := &timedPlayer{name: "V5", solver: NewFullMathSolver()}
+	tp := &timedPlayer{name: "V5", solver: NewV5MathSolver()}
 	opp := NewMathPlayer("V4", NewV4MathSolver())
 	sim := NewSimulator(DefaultRuleConfig())
 	for i := range 5 {
@@ -926,4 +926,75 @@ func TestV5ChampionMonotonicityAndLatency(t *testing.T) {
 		len(tp.drawDurs), pct(tp.drawDurs, 0.50), pct(tp.drawDurs, 0.95), pct(tp.drawDurs, 0.99), pct(tp.drawDurs, 1.0))
 	t.Logf("V5 resp latency (n=%d): P50=%v P95=%v P99=%v Max=%v",
 		len(tp.respDurs), pct(tp.respDurs, 0.50), pct(tp.respDurs, 0.95), pct(tp.respDurs, 0.99), pct(tp.respDurs, 1.0))
+}
+
+func TestV6ChampionMonotonicityAndLatency(t *testing.T) {
+	// 1. Verify V5SolverParams remains strictly frozen while V6SolverParams & NewFullMathSolver lock the 4 certified pillars.
+	v5 := V5SolverParams()
+	v6 := V6SolverParams()
+	if v5.EnableTenpaiMeldBT || v5.TenpaiMeldBTScale != 0 || v5.QiduiRateScale != 0 ||
+		v5.QiduiScaleJ1Only || v5.SmartMeldBonusQidui || v5.EnableV1MeldAtSh2 {
+		t.Fatalf("frozen V5SolverParams must not enable V6 flags: %+v", v5)
+	}
+	if !v6.EnableTenpaiMeldBT || v6.TenpaiMeldBTScale != 0.65 || v6.QiduiRateScale != 0.65 ||
+		!v6.QiduiScaleJ1Only || !v6.SmartMeldBonusQidui || !v6.EnableV1MeldAtSh2 {
+		t.Fatalf("V6SolverParams missing expected champion pillars: %+v", v6)
+	}
+	if v6.BaotouSkipPeng || v6.SameShantenV1MaxSh != 0 || v6.SameShantenImmDraw ||
+		v6.ExactWinnerDealerBonus || v6.CalibrateLive240Hazard || v6.EnableFullTenpaiInV0 || v6.EnableExactV2Sh1 {
+		t.Fatalf("V6SolverParams must keep pruned/rejected flags disabled: %+v", v6)
+	}
+	s := NewFullMathSolver()
+	if s.Params != v6 {
+		t.Fatalf("NewFullMathSolver must use V6SolverParams")
+	}
+
+	// 2. Verify strict Bellman monotonicity across Baotou > sh=0 > sh=1 > sh=2 > sh=3.
+	v := &GameView{
+		Seat: 0, Dealer: 0, RoundNo: 2, TotalRounds: 8, WallRemaining: 64,
+		Phase: "draw", Config: DefaultRuleConfig(),
+	}
+	b := BuildBeliefWithParams(v, &v6)
+	hBT := mustHand(t, []string{"1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w", "1b", "2b", "3b", "白"})
+	hSh0 := mustHand(t, []string{"1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w", "1b", "2b", "5t", "白"})
+	hSh1 := mustHand(t, []string{"1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "1b", "2b", "5t", "9t", "白"})
+	hSh2 := mustHand(t, []string{"1w", "2w", "3w", "4w", "5w", "7w", "8w", "1b", "2b", "5t", "9t", "东", "白"})
+	hSh3 := mustHand(t, []string{"1w", "2w", "4w", "6w", "8w", "1b", "3b", "5b", "7t", "9t", "东", "南", "西"})
+	ev := func(h Counts) float64 { return s.evalV1(v, &b, &h, 0, 0, v.LiveWall()) }
+	vBT, v0, v1, v2, v3 := ev(hBT), ev(hSh0), ev(hSh1), ev(hSh2), ev(hSh3)
+	if !(vBT > v0 && v0 > v1 && v1 > v2 && v2 > v3) {
+		t.Fatalf("V6 Bellman monotonicity violated: BT=%.2f > sh0=%.2f > sh1=%.2f > sh2=%.2f > sh3=%.2f",
+			vBT, v0, v1, v2, v3)
+	}
+	e2 := s.evalHand(&hSh2, 0)
+	v2Exact := s.evalExactV2Sh2(v, &b, &hSh2, &e2, 0, 0, v.LiveWall())
+	if math.IsNaN(v2Exact) || math.IsInf(v2Exact, 0) || !(v1 > v2Exact && v2Exact > v3) {
+		t.Fatalf("V6 evalExactV2Sh2 consistency failed: sh1=%.2f v2Exact=%.2f sh3=%.2f", v1, v2Exact, v3)
+	}
+
+	// 3. Measure real single-decision latency across 5 full 8-round matches (40 rounds) under V6!
+	tp := &timedPlayer{name: "V6", solver: NewFullMathSolver()}
+	opp := NewMathPlayer("V5", NewV5MathSolver())
+	sim := NewSimulator(DefaultRuleConfig())
+	for i := range 5 {
+		sim.PlayMatch([4]Player{tp, opp, tp, opp}, uint64(2026120799+i*997))
+	}
+	slices.Sort(tp.drawDurs)
+	slices.Sort(tp.respDurs)
+	pct := func(ds []time.Duration, q float64) time.Duration {
+		if len(ds) == 0 {
+			return 0
+		}
+		idx := min(len(ds)-1, int(float64(len(ds)-1)*q))
+		return ds[idx]
+	}
+	drawP99 := pct(tp.drawDurs, 0.99)
+	respP99 := pct(tp.respDurs, 0.99)
+	t.Logf("V6 draw latency (n=%d): P50=%v P95=%v P99=%v Max=%v",
+		len(tp.drawDurs), pct(tp.drawDurs, 0.50), pct(tp.drawDurs, 0.95), drawP99, pct(tp.drawDurs, 1.0))
+	t.Logf("V6 resp latency (n=%d): P50=%v P95=%v P99=%v Max=%v",
+		len(tp.respDurs), pct(tp.respDurs, 0.50), pct(tp.respDurs, 0.95), respP99, pct(tp.respDurs, 1.0))
+	if drawP99 > 400*time.Millisecond || respP99 > 300*time.Millisecond {
+		t.Fatalf("V6 decision P99 latency exceeded safety ceiling (even under -race): draw=%v resp=%v", drawP99, respP99)
+	}
 }
