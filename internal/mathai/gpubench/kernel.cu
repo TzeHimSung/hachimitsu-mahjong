@@ -1,6 +1,7 @@
 // Exact Hangzhou Mahjong Pure-Mathematical Simulator & Solver for NVIDIA RTX 5080 (Blackwell sm_120).
 // Compiled at runtime via NVRTC with zero external headers and zero recursion.
 
+#ifdef __CUDACC_RTC__
 typedef unsigned char uint8_t;
 typedef signed char int8_t;
 typedef short int16_t;
@@ -9,6 +10,9 @@ typedef int int32_t;
 typedef unsigned int uint32_t;
 typedef long long int64_t;
 typedef unsigned long long uint64_t;
+#else
+#include <stdint.h>
+#endif
 
 #define NUM_TILES 34
 #define TILE_EAST 27
@@ -141,6 +145,20 @@ struct GpuSolverParams {
     float NonHomogSlope;
     int32_t EnablePassPengChiOption;
     int32_t EnableExactChiArgmax;
+    int32_t EnableBranchWiseDrawImp;
+    int32_t EnableBranchWiseS1Imp;
+    int32_t EnableResponsePostMeldGang;
+    int32_t EnableFreeMingGang;
+    int32_t DisableHistoricalGangFanTax;
+    int32_t EnableExactMeld4Belief;
+    int32_t CalibrateLive50Fan;
+    int32_t CalibrateLive50Hazard;
+    int32_t EnablePassV1AtSh2;
+    int32_t EnableS1AtSh3;
+    int32_t EnableV1MeldAndPassAtSh3;
+    int32_t EnableBaotouPostMeldGang;
+    int32_t SameShantenV1Core;
+    int32_t EnableRiverMobility;
 };
 
 struct GpuMeld {
@@ -532,6 +550,11 @@ struct Hand13Eval {
     bool Baotou;
 };
 
+__device__ __forceinline__ bool branchGain(const Hand13Eval& e, const Hand13Eval& child, bool closedQ) {
+    return child.StdShanten < e.StdShanten || child.StdBTShanten < e.StdBTShanten ||
+           (closedQ && child.QiduiBTShan < e.QiduiBTShan);
+}
+
 __device__ __forceinline__ Hand13Eval makeEvalFromDefs(int stdDefRaw, int btDefRaw, int j, int pairs, int odds, int quads, int openMelds) {
     int stdDef = stdDefRaw - j;
     if (stdDef < 1) stdDef = 1;
@@ -712,6 +735,8 @@ __device__ __noinline__ bool isPiaoDiscard(const uint64_t* __restrict__ suitTbl,
 
 // -------------------- TableBelief (exact port of belief.go) --------------------
 
+struct BareOdds { float win, fan; };
+struct TurnEstimate { float surv, loss; };
 struct TableBelief {
     uint8_t Rem[34];
     int32_t TotalUnseen;
@@ -720,10 +745,15 @@ struct TableBelief {
     float OppLambda[4];
     float OppFrozenLambda[4];
     float OppExpFan[4];
+    float frozenFanDelta[4];
+    int bareMask, bareRootLive;
+    BareOdds bareNext[3][4];
+    TurnEstimate bareEdge[3][3];
     int32_t OppHandSize[4];
     uint64_t OppDiscMask[4];
     int32_t OppLateMidCuts[4];
     float OppSuitWeight[4][4];
+    float TableSuitMob[4], LeftSuitMob[4];
     float WinMult;
     float LossMult[4];
     float DealerKeepBonus;
@@ -741,12 +771,16 @@ __device__ __forceinline__ int hazardOffset(const GpuView& v, int liveWall) {
     return imax(0, (viewLiveWall(v) - liveWall) / 4);
 }
 
-__device__ __forceinline__ void turnRisk(const TableBelief& b, const GpuSolverParams& p, int step,
+__device__ __forceinline__ void turnRisk(const TableBelief& b, const GpuSolverParams& p, int step, int live,
                                           bool frozen, float& surv, float& loss) {
-    if (frozen) {
+    if (b.bareMask && live >= 4 && live <= 6) {
+        int mode = frozen ? 1 : (p.EnableNonHomogeneousHazard && step >= 0 ? 2 : 0);
+        TurnEstimate z = b.bareEdge[mode][live-4];
+        surv = z.surv; loss = z.loss;
+    } else if (frozen) {
         surv = b.SurvFrozen;
         loss = b.OppLossFrozen;
-    } else if (p.EnableNonHomogeneousHazard) {
+    } else if (p.EnableNonHomogeneousHazard && step >= 0) {
         int idx = imin(step, 19);
         surv = b.SurvFuture[idx];
         loss = b.OppLossFuture[idx];
@@ -754,6 +788,12 @@ __device__ __forceinline__ void turnRisk(const TableBelief& b, const GpuSolverPa
         surv = b.SurvTurn;
         loss = b.OppLossTurn;
     }
+}
+
+__device__ __forceinline__ float homogeneousBackup(const TableBelief& b,const GpuSolverParams& p,int live,float child) {
+    float sv,ls;
+    turnRisk(b,p,-1,live,false,sv,ls);
+    return sv*child-ls;
 }
 
 __device__ __forceinline__ float beliefWinUtility(const TableBelief& b, const GpuView& v, const GpuSolverParams& p, int fan) {
@@ -801,6 +841,25 @@ __device__ __forceinline__ float beliefOppLossCost(const TableBelief& b, const G
     return lossCost;
 }
 
+__device__ __forceinline__ void opponentDrawRisk(const TableBelief& b, int first, int s, int live, bool frozen,
+                                                  float& lam, float& fan) {
+    if (b.bareMask & (1 << s)) {
+        int distance = (s-first)&3;
+        live = imin(live,b.bareRootLive);
+        if (live <= distance) { lam = fan = 0; return; }
+        int n=0, eligible=0;
+        for (int i=0; i<=distance; ++i) if (b.bareMask & (1 << ((first+i)&3))) {
+            ++n;
+            if (live-i >= 5) ++eligible;
+        }
+        BareOdds o = b.bareNext[n-1][eligible];
+        lam = o.win; fan = o.fan;
+        return;
+    }
+    lam = frozen ? b.OppFrozenLambda[s] : b.OppLambda[s];
+    fan = b.OppExpFan[s] + (frozen ? b.frozenFanDelta[s] : 0.0f);
+}
+
 __device__ float beliefEndgameLoss(const TableBelief& b, const GpuView& v, const GpuSolverParams& p, int remOppDraws, bool frozen) {
     if (remOppDraws <= 0) return b.DrawValue;
     if (remOppDraws > 3) remOppDraws = 3;
@@ -808,10 +867,11 @@ __device__ float beliefEndgameLoss(const TableBelief& b, const GpuView& v, const
     float expLoss = 0.0f;
     for (int step = 1; step <= remOppDraws; ++step) {
         int o = (v.Seat + step) & 3;
-        float lam = frozen ? b.OppFrozenLambda[o] : b.OppLambda[o];
-        float lossCost = b.LossMult[o] * b.OppExpFan[o];
+        float lam, fan;
+        opponentDrawRisk(b,(v.Seat+1)&3,o,remOppDraws,frozen,lam,fan);
+        float lossCost = b.LossMult[o] * fan;
         if (p.EnableExactCompetingRisk || p.UseExactDealerPotential) {
-            lossCost = beliefOppLossCost(b, v, p, o, b.OppExpFan[o]);
+            lossCost = beliefOppLossCost(b, v, p, o, fan);
         } else if (p.ExactWinnerDealerBonus) {
             if (v.Seat == v.Dealer) lossCost += b.DealerKeepBonus;
             else lossCost += 0.33f * b.DealerKeepBonus;
@@ -836,13 +896,167 @@ __device__ __forceinline__ bool earlyRiver(const GpuView& v, int s, int count) {
     return count <= 2;
 }
 
+struct Meld4Posterior {
+    float held, wall, otherPerSlot, doubleWhite, plainWhite, plainPair;
+
+    __device__ void risk(bool ycbk, int liveBeforeDraw, float& lambda, float& fan) const {
+        if (liveBeforeDraw <= 0) { lambda = fan = 0; return; }
+        float bt = held - (liveBeforeDraw >= 5 ? 0.10f * doubleWhite : 0.0f);
+        float plain = plainPair + (ycbk ? 0.0f : plainWhite);
+        lambda = bt + plain;
+        fan = lambda > 0 ? (2.0f * bt + plain) / lambda : 0.0f;
+    }
+};
+
+__device__ __forceinline__ int chooseStock(int n, int k) {
+    if (k < 0 || k > n) return 0;
+    int c = 1;
+    for (int i = 1; i <= k; ++i) c = c * (n - i + 1) / i;
+    return c;
+}
+
+// Three exchangeable pools of labeled slots; mirror meld4Stock in belief.go.
+__device__ Meld4Posterior meld4Stock(const uint8_t* rem, int wall, int hand, int discards, int singles) {
+    Meld4Posterior p{};
+    if (hand < singles || singles <= 0 || wall <= 0) return p;
+    int other = hand - singles, j = rem[TILE_BAI];
+    float rho = (float)(hand + discards) / (float)hand;
+    float z = 0, sameColor = 0, pwBare = 1;
+    for (int a = 0; a <= imin(singles, j); ++a) {
+        float pref = chooseStock(singles, a) * pwBare, pwOther = 1;
+        for (int b = 0; b <= imin(other, j-a); ++b) {
+            int c = j-a-b;
+            float w = pref * chooseStock(other, b) * pwOther * chooseStock(wall, c);
+            z += w;
+            float x = (float)a / singles, y = (float)c / wall;
+            p.held += w*x; p.wall += w*y; p.otherPerSlot += w*b;
+            p.doubleWhite += w*x*y;
+            p.plainWhite += w*(1-x)*y;
+            sameColor += w*(1-x)*(1-y);
+            pwOther *= rho;
+        }
+        pwBare *= 16*rho;
+    }
+    if (z == 0) return Meld4Posterior{};
+    p.held /= z; p.wall /= z; p.doubleWhite /= z; p.plainWhite /= z;
+    if (other > 0) p.otherPerSlot /= z*other;
+    int n = 0, pairs = 0;
+    for (int t = 0; t < TILE_BAI; ++t) {
+        int r = rem[t];
+        n += r; pairs += r*(r-1);
+    }
+    if (n >= 2) p.plainPair = (sameColor/z) * (float)pairs/(float)(n*(n-1));
+    return p;
+}
+
+__device__ double whitePartition(int singles, int other, int wall, int j, double rho) {
+    if (j < 0) return 0;
+    double z=0, sa=1;
+    for (int a=0; a<=imin(singles,j); ++a) {
+        double sb=1;
+        for (int b=0; b<=imin(other,j-a); ++b) {
+            z+=sa*chooseStock(singles,a)*sb*chooseStock(other,b)*chooseStock(wall,j-a-b);
+            sb*=rho;
+        }
+        sa*=16*rho;
+    }
+    return z;
+}
+
+// Exact conditional first win/fan for the next bare seat in a rotation.
+// This small enumeration only runs for >=2 predictable four-open opponents.
+__device__ __noinline__ void populateBare(TableBelief& b, int wall, int hand, int discards, int singles, bool ycbk,
+                                          const Meld4Posterior& one) {
+    for (int e=0; e<2; ++e) one.risk(ycbk,1+4*e,b.bareNext[0][e].win,b.bareNext[0][e].fan);
+    int nBare=__popc(b.bareMask);
+    if (nBare<2) return;
+    double pair[4]={1,0,0,0};
+    int total=0;
+    for (int t=0;t<TILE_BAI;++t) {
+        int r=b.Rem[t]; total+=r;
+        double two=r*(r-1),four=r*(r-1)*(r-2)*(r-3)/2.0;
+        pair[3]+=two*pair[2]+four*pair[1]; pair[2]+=two*pair[1]+four; pair[1]+=two;
+    }
+    double den=1,f=1;
+    for (int k=1;k<=3;++k) {
+        if (total<2*k) {pair[k]=0;continue;}
+        f*=k; den*=(total-2*k+2)*(total-2*k+1); pair[k]*=f/den;
+    }
+    int j=b.Rem[TILE_BAI], other=hand-singles;
+    double rho=(double)(hand+discards)/hand, z=whitePartition(singles,other,wall,j,rho);
+    double previous[4]={1.0-b.bareNext[0][0].win,1.0-b.bareNext[0][1].win,0,0};
+    for (int n=2;n<=nBare;++n) {
+        double first[4]={},extra[4]={},tailZ[5]={};
+        for (int fixed=0;fixed<=j;++fixed) tailZ[fixed]=z>0 ? whitePartition(singles-n,other,wall-n,j-fixed,rho)/z : 0;
+        int last=1<<(n-1),pre=last-1;
+        for (int x=0;x<2*last;++x) {
+            int nx=__popc(x);
+            double sel=1;
+            for (int k=0;k<nx;++k) sel*=16*rho;
+            for (int y=0;y<2*last;++y) {
+                int fixed=nx+__popc(y);
+                if (fixed>j || tailZ[fixed]==0 || (pre&x&~y) || (!ycbk && (pre&y&~x))) continue;
+                bool lastX=(x&last)!=0,lastY=(y&last)!=0;
+                if (!lastX && lastY && ycbk) continue;
+                int mustMatch=(!lastX && !lastY), fails=__popc(pre&~(x|y));
+                double labelProb=0;
+                for (int k=0;k<=fails;++k) labelProb+=((k&1)?-1.0:1.0)*chooseStock(fails,k)*pair[mustMatch+k];
+                double mass=sel*tailZ[fixed]*labelProb;
+                int prevBT=pre&x;
+                for (int k=prevBT;k;k&=k-1) mass*=0.10;
+                for (int e=0;e<=n;++e) {
+                    if (prevBT&~((1<<e)-1)) continue;
+                    double take=mass*(lastX && lastY && e==n ? .90 : 1.0);
+                    first[e]+=take;
+                    if (lastX) extra[e]+=take;
+                }
+            }
+        }
+        double next[4]={};
+        for (int e=0;e<=n;++e) {
+            double reach=previous[imin(e,n-1)];
+            BareOdds o{};
+            if (first[e]>0 && reach>0) {
+                o.win=(float)fmin(1.0,first[e]/reach);
+                o.fan=(float)(1.0+fmin(1.0,fmax(0.0,extra[e]/first[e])));
+            }
+            b.bareNext[n-1][e]=o;
+            next[e]=fmax(0.0,reach-first[e]);
+        }
+        for(int e=0;e<4;++e) previous[e]=next[e];
+    }
+}
+
+__device__ __noinline__ void readClaimMobility(const GpuView& v, int totalDiscards, TableBelief& b) {
+    int table[4] = {}, left[4] = {};
+    for (int s = 0; s < 4; ++s) {
+        if (s == v.Seat) continue;
+        for (int i = 0; i < v.DiscLen[s]; ++i) {
+            int t = v.Discards[s][i];
+            if (t < 0 || t >= NUM_TILES) continue;
+            int su = tileSuit(t);
+            table[su]++;
+            if (s == ((v.Seat + 3) & 3)) left[su]++;
+        }
+    }
+    float td = (float)(table[0] + table[1] + table[2]) + 9.0f;
+    float ld = (float)(left[0] + left[1] + left[2]) + 4.5f;
+    for (int su = 0; su < 3; ++su) {
+        b.TableSuitMob[su] = clampf(1.0f + .75f*((table[su]+3.0f)/td - 1.0f/3), .78f, 1.28f);
+        b.LeftSuitMob[su] = clampf(1.0f + .85f*((left[su]+1.5f)/ld - 1.0f/3), .72f, 1.35f);
+    }
+    if (totalDiscards >= 6) b.TableSuitMob[3] = clampf(1.0f + .60f*((float)table[3]/totalDiscards - .22f), .82f, 1.22f);
+}
+
 __device__ __noinline__ void buildBelief(const GpuView& v, const GpuSolverParams& p, TableBelief& b) {
     for (int s = 0; s < 4; ++s) {
+        b.TableSuitMob[s] = b.LeftSuitMob[s] = 1.0f;
         b.OppDiscMask[s] = 0ULL;
         b.OppLateMidCuts[s] = 0;
         b.OppLambda[s] = 0.0f;
         b.OppFrozenLambda[s] = 0.0f;
         b.OppExpFan[s] = 0.0f;
+        b.frozenFanDelta[s] = 0.0f;
         b.OppHandSize[s] = 0;
         b.LossMult[s] = 0.0f;
         for (int su = 0; su < 4; ++su) b.OppSuitWeight[s][su] = 1.0f;
@@ -889,6 +1103,7 @@ __device__ __noinline__ void buildBelief(const GpuView& v, const GpuSolverParams
         }
     }
 
+    if (p.EnableRiverMobility) readClaimMobility(v, totalOppDiscards, b);
     float W = (float)imax(v.WallRemaining, 1);
     float oppSeen = (float)imax(totalOppHand + totalOppDiscards, 1);
     float qBaiWall = W / (W + oppSeen);
@@ -975,7 +1190,32 @@ __device__ __noinline__ void buildBelief(const GpuView& v, const GpuSolverParams
         }
     }
 
-    float perOppJokers = b.ExpOppJokers / 3.0f;
+    Meld4Posterior bare{};
+    b.bareMask = 0;
+    b.bareRootLive = viewLiveWall(v);
+    if (p.EnableExactMeld4Belief) {
+        int singles = 0;
+        for (int s=0; s<4; ++s) if (b.OppHandSize[s] == 1) {
+            ++singles;
+            if (!v.CatchPlay || v.GodDiscarderSeat != s) b.bareMask |= 1<<s;
+        }
+        if (b.bareMask) {
+            bare = meld4Stock(b.Rem, v.WallRemaining, totalOppHand, totalOppDiscards, singles);
+            populateBare(b,v.WallRemaining,totalOppHand,totalOppDiscards,singles,v.Config.YouCaiBiKao,bare);
+            int j = b.Rem[TILE_BAI];
+            b.ExpOppJokers = (float)j - (float)v.WallRemaining*bare.wall;
+            float old=b.WallProb[TILE_BAI];
+            if (j>0 && old!=bare.wall) {
+                if(old<1.0f) {
+                    float scale=(1.0f-bare.wall)/(1.0f-old);
+                    for(int t=0;t<TILE_BAI;++t) b.WallProb[t]*=scale;
+                }
+                b.WallProb[TILE_BAI]=bare.wall;
+            }
+            for(int mode=0;mode<3;++mode) for(int w=0;w<3;++w) b.bareEdge[mode][w]={1.0f,0.0f};
+        }
+    }
+    bool ordered = p.EnableExactCompetingRisk || (b.bareMask & (b.bareMask-1));
     b.SurvTurn = 1.0f;
     b.SurvFrozen = 1.0f;
     b.OppLossTurn = 0.0f;
@@ -985,9 +1225,11 @@ __device__ __noinline__ void buildBelief(const GpuView& v, const GpuSolverParams
     }
 
     for (int i = 0; i < 4; ++i) {
-        int s = p.EnableExactCompetingRisk ? (v.Seat + i) & 3 : i;
+        int s = ordered ? (v.Seat + i) & 3 : i;
         if (s == v.Seat) continue;
         int mCnt = v.MeldCnt[s];
+        float perOppJokers = b.bareMask ?
+            (b.OppHandSize[s] == 1 ? bare.held : bare.otherPerSlot*b.OppHandSize[s]) : b.ExpOppJokers/3.0f;
         int gCnt = 0, chiCnt = 0;
         int suitMelds[4] = {0, 0, 0, 0};
         for (int i = 0; i < mCnt; ++i) {
@@ -1049,7 +1291,8 @@ __device__ __noinline__ void buildBelief(const GpuView& v, const GpuSolverParams
         }
 
         float lam, lamF, fan;
-        float futureProg, futureShift, futureTemp, futureCond, futureScale;
+        float futureProg = 0, futureShift = 0, futureTemp = 1, futureCond = 0, futureScale = 1;
+        bool exactBare = false, live50 = false;
         if (v.CatchPlay && v.GodDiscarderSeat == s) {
             lam = 0.85f;
             lamF = 0.85f;
@@ -1066,6 +1309,10 @@ __device__ __noinline__ void buildBelief(const GpuView& v, const GpuSolverParams
             futureTemp = 2.7f;
             futureCond = 0.25f;
             futureScale = 1.0f;
+        } else if (p.EnableExactMeld4Belief && mCnt >= 4) {
+            exactBare = true;
+            bare.risk(v.Config.YouCaiBiKao, viewLiveWall(v), lam, fan);
+            lamF = lam;
         } else {
             float progShift = p.OppProgShift > 0.0f ? p.OppProgShift : 12.5f;
             float meldProgWeight = 2.4f;
@@ -1124,14 +1371,36 @@ __device__ __noinline__ void buildBelief(const GpuView& v, const GpuSolverParams
 
             float fanBase = p.OppFanBase > 0.0f ? p.OppFanBase : 1.25f;
             float fanPerJ = p.OppFanPerJoker > 0.0f ? p.OppFanPerJoker : 0.65f;
-            fan = (fanBase + fanPerJ * perOppJokers) * (1.0f + 0.45f * (float)gCnt);
+            bool ordinary = !v.CatchPlay && oppBaiDiscards[s] == 0;
+            float historical = 1.0f+0.45f*gCnt, closed = .20f;
+            fan = (fanBase + fanPerJ * perOppJokers) * historical;
+            if (ordinary && (p.DisableHistoricalGangFanTax || (mCnt < 4 && p.CalibrateLive50Fan))) {
+                float legacy = fan;
+                if (p.CalibrateLive50Fan && mCnt < 4) {
+                    fanBase = 1.05f; fanPerJ = .52f; closed = .12f;
+                }
+                if (p.DisableHistoricalGangFanTax) historical = 1.0f;
+                fan = (fanBase + fanPerJ*perOppJokers)*historical;
+                b.frozenFanDelta[s] = legacy-fan;
+                if (mCnt == 0) b.frozenFanDelta[s] += .20f-closed;
+            }
             if (mCnt == 0) {
-                fan += 0.20f;
+                fan += closed;
                 if (p.EnableRiverReading && !p.ZeroMeanRiver && dCnt >= 7 && lateMidCuts >= 2) fan += 0.18f;
             }
             if (oppBaiDiscards[s] > 0) {
                 lam = fmaxf(lam, 0.25f);
                 fan = fmaxf(fan, 2.5f);
+            }
+            if (ordinary && mCnt < 4 && p.CalibrateLive50Hazard) {
+                live50 = true;
+                futureProg = (float)dCnt + 2.20f*mCnt + 1.1f*perOppJokers + riverSignal;
+                futureShift = 9.8f; futureTemp = 2.35f;
+                float baseCond = (mCnt == 0) ? .108f : (mCnt == 3 ? .112f : .102f);
+                futureCond = (1.0f-pBaotouGivenTenpai)*baseCond + .78f*pBaotouGivenTenpai;
+                float tp = 1.0f/(1.0f+expf(-(futureProg-futureShift)/futureTemp));
+                if (mCnt == 3) tp = fmaxf(tp, fminf(.88f, .45f+.035f*dCnt));
+                lam = clampf(tp*futureCond*hazScale, .002f,.32f);
             }
         }
 
@@ -1139,28 +1408,61 @@ __device__ __noinline__ void buildBelief(const GpuView& v, const GpuSolverParams
         b.OppFrozenLambda[s] = lamF;
         b.OppExpFan[s] = fan;
         float lossCost = beliefOppLossCost(b, v, p, s, fan);
+        float frozenCost = lossCost + b.LossMult[s]*b.frozenFanDelta[s];
+        if (exactBare) {
+            opponentDrawRisk(b,(v.Seat+1)&3,s,viewLiveWall(v),false,lam,fan);
+            lamF = lam;
+            lossCost = beliefOppLossCost(b, v, p, s, fan);
+            frozenCost = lossCost;
+        }
+        float slope = p.NonHomogSlope > 0.0f ? p.NonHomogSlope : 1.15f;
+        bool white = oppBaiDiscards[s] > 0 || (v.CatchPlay && v.GodDiscarderSeat == s);
+        auto futureSeat = [&](int k,int live,float& hazard,float& cost) {
+                cost=lossCost;
+                if (exactBare) {
+                    float fk;
+                    opponentDrawRisk(b,(v.Seat+1)&3,s,live,false,hazard,fk);
+                    cost=beliefOppLossCost(b,v,p,s,fk);
+                } else if (k==0) hazard=lam;
+                else {
+                    float advance = (float)k*slope;
+                    float z = futureProg + advance;
+                    float tp = 1.0f / (1.0f + expf(-(z - futureShift) / futureTemp));
+                    if (mCnt >= 4) tp = fmaxf(tp, 0.80f);
+                    else if (mCnt == 3) {
+                        float lb = live50 ? .45f+.035f*((float)dCnt+advance) : 0.40f+0.040f*(float)(dCnt+k);
+                        tp = fmaxf(tp, fminf(0.88f, lb));
+                    }
+                    hazard = clampf(tp * futureCond * futureScale, 0.002f, 0.32f);
+                    if (white) hazard = fmaxf(hazard, 0.25f);
+                }
+        };
         if (p.EnableNonHomogeneousHazard) {
-            // Accumulate each offset in the same seat order as the current turn.
-            float slope = p.NonHomogSlope > 0.0f ? p.NonHomogSlope : 1.15f;
-            bool white = oppBaiDiscards[s] > 0 || (v.CatchPlay && v.GodDiscarderSeat == s);
             for (int k = 1; k < 20; ++k) {
-                float z = futureProg + (float)k * slope;
-                float tp = 1.0f / (1.0f + expf(-(z - futureShift) / futureTemp));
-                if (mCnt >= 4) tp = fmaxf(tp, 0.80f);
-                else if (mCnt == 3) tp = fmaxf(tp, fminf(0.88f, 0.40f + 0.040f * (float)(dCnt + k)));
-                float hazard = clampf(tp * futureCond * futureScale, 0.002f, 0.32f);
-                if (white) hazard = fmaxf(hazard, 0.25f);
+                float hazard,cost;
+                futureSeat(k,viewLiveWall(v)-4*k,hazard,cost);
                 float reach = b.SurvFuture[k];
-                b.OppLossFuture[k] += (p.EnableExactCompetingRisk ? reach * hazard : hazard) * lossCost;
+                b.OppLossFuture[k] += (ordered ? reach * hazard : hazard) * cost;
                 b.SurvFuture[k] = reach * (1.0f - hazard);
             }
         }
-        if (p.EnableExactCompetingRisk) {
+        if (b.bareMask) {
+            for(int mode=0;mode<(p.EnableNonHomogeneousHazard?3:2);++mode) {
+                for(int w=4;w<=6;++w) {
+                    float l,c;
+                    if(mode==1 && !exactBare) {l=lamF;c=frozenCost;}
+                    else futureSeat(mode==2 ? imin(19,imax(0,(viewLiveWall(v)-w)/4)) : 0,w,l,c);
+                    TurnEstimate& r=b.bareEdge[mode][w-4];
+                    r.loss+=(ordered ? r.surv*l : l)*c; r.surv*=1.0f-l;
+                }
+            }
+        }
+        if (ordered) {
             b.OppLossTurn += b.SurvTurn * lam * lossCost;
-            b.OppLossFrozen += b.SurvFrozen * lamF * lossCost;
+            b.OppLossFrozen += b.SurvFrozen * lamF * frozenCost;
         } else {
             b.OppLossTurn += lam * lossCost;
-            b.OppLossFrozen += lamF * lossCost;
+            b.OppLossFrozen += lamF * frozenCost;
         }
         b.SurvTurn *= (1.0f - lam);
         b.SurvFrozen *= (1.0f - lamF);
@@ -1169,6 +1471,30 @@ __device__ __noinline__ void buildBelief(const GpuView& v, const GpuSolverParams
         b.SurvFuture[0] = b.SurvTurn;
         b.OppLossFuture[0] = b.OppLossTurn;
     }
+}
+
+extern "C" __global__ void v8_belief_probe_kernel(GpuView v, GpuSolverParams p, float* out) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    __shared__ TableBelief b;
+    buildBelief(v,p,b);
+    for (int i=0; i<4; ++i) *out++ = b.OppLambda[i];
+    for (int i=0; i<4; ++i) *out++ = b.OppFrozenLambda[i];
+    for (int i=0; i<4; ++i) *out++ = b.OppExpFan[i];
+    for (int t=0; t<NUM_TILES; ++t) *out++ = b.WallProb[t];
+    *out++ = b.ExpOppJokers;
+    *out++ = b.SurvTurn; *out++ = b.OppLossTurn;
+    *out++ = b.SurvFrozen; *out++ = b.OppLossFrozen;
+    for (int k=0; k<20; ++k) *out++ = p.EnableNonHomogeneousHazard ? b.SurvFuture[k] : 0.0f;
+    for (int k=0; k<20; ++k) *out++ = p.EnableNonHomogeneousHazard ? b.OppLossFuture[k] : 0.0f;
+    for (int r=1; r<=3; ++r) *out++ = beliefEndgameLoss(b,v,p,r,false);
+    for (int r=1; r<=3; ++r) *out++ = beliefEndgameLoss(b,v,p,r,true);
+    for (int frozen=0; frozen<2; ++frozen) for (int w=4; w<=7; ++w) {
+        float sv,ls;
+        turnRisk(b,p,hazardOffset(v,w),w,frozen!=0,sv,ls);
+        *out++=sv; *out++=ls;
+    }
+    for (int s=0; s<4; ++s) *out++ = b.TableSuitMob[s];
+    for (int s=0; s<4; ++s) *out++ = b.LeftSuitMob[s];
 }
 
 __device__ __noinline__ float feedingPenaltyDynamic(const TableBelief& b, const GpuView& v, const GpuSolverParams& p, int d, float selfDefMult) {
@@ -1312,16 +1638,16 @@ __device__ float evalShapeQuality(const uint8_t* h, const TableBelief& b) {
 
 template<bool future>
 __device__ float solveLinearChain(int T, int s, float pFirst, float pMid, float pLast, float pTenpaiWin,
-                                  const TableBelief& b, int offset, float winUtil, float endVal) {
+                                  const TableBelief& b, const GpuSolverParams& p, int offset, int liveWall, float winUtil, float endVal) {
     if (T <= 0) return endVal;
     float surv = b.SurvTurn, oppLoss = b.OppLossTurn;
     if (s > T) {
         if (future) {
             float reach = 1.0f, total = 0.0f;
             for (int k = 0; k < T; ++k) {
-                int idx = imin(offset + k, 19);
-                total -= reach * b.OppLossFuture[idx];
-                reach *= b.SurvFuture[idx];
+                turnRisk(b,p,offset+k,liveWall-4*k,false,surv,oppLoss);
+                total-=reach*oppLoss;
+                reach*=surv;
             }
             return total + reach * endVal;
         }
@@ -1345,9 +1671,7 @@ __device__ float solveLinearChain(int T, int s, float pFirst, float pMid, float 
         for (int k = 0; k <= s; ++k) alive += prob[k];
         if (alive < (future ? 1e-9f : 1e-7f)) break;
         if (future) {
-            int idx = imin(offset + step, 19);
-            surv = b.SurvFuture[idx];
-            oppLoss = b.OppLossFuture[idx];
+            turnRisk(b,p,offset+step,liveWall-4*step,false,surv,oppLoss);
         }
         totalVal -= alive * oppLoss;
 
@@ -1371,9 +1695,9 @@ __device__ float solveLinearChain(int T, int s, float pFirst, float pMid, float 
 
 __device__ __forceinline__ float solveLinearChainBelief(const GpuView& v, const TableBelief& b, const GpuSolverParams& p,
         int liveWall, int T, int sh, float first, float mid, float last, float win, float utility, float endVal) {
-    if (p.EnableNonHomogeneousHazard)
-        return solveLinearChain<true>(T, sh, first, mid, last, win, b, hazardOffset(v, liveWall), utility, endVal);
-    return solveLinearChain<false>(T, sh, first, mid, last, win, b, 0, utility, endVal);
+    if (p.EnableNonHomogeneousHazard || b.bareMask)
+        return solveLinearChain<true>(T, sh, first, mid, last, win, b, p, hazardOffset(v, liveWall), liveWall, utility, endVal);
+    return solveLinearChain<false>(T, sh, first, mid, last, win, b, p, 0, liveWall, utility, endVal);
 }
 
 __device__ float evalBaotouFast(const GpuView& v, const TableBelief& b, const GpuSolverParams& p,
@@ -1392,7 +1716,7 @@ __device__ float evalBaotouFast(const GpuView& v, const TableBelief& b, const Gp
     }
     float winUtil = b.WinMult * fan * piaoBoost + (beliefWinUtility(b, v, p, 1) - b.WinMult);
     float surv, oppLoss;
-    turnRisk(b, p, hazardOffset(v, liveWall), false, surv, oppLoss);
+    turnRisk(b, p, hazardOffset(v, liveWall), liveWall, false, surv, oppLoss);
     return surv * winUtil - oppLoss;
 }
 
@@ -1412,7 +1736,7 @@ __device__ __noinline__ float evalBaotou13_d0(const uint64_t* __restrict__ suitT
                                  const uint8_t* hand13, int openMelds, int chainCount, int chainPiao, int liveWall, bool frozen, int usedBai = 0) {
     if (liveWall < 4) return beliefEndgameLoss(b, v, p, liveWall, frozen);
     float surv, oppLoss;
-    turnRisk(b, p, hazardOffset(v, liveWall), frozen, surv, oppLoss);
+    turnRisk(b, p, hazardOffset(v, liveWall), liveWall, frozen, surv, oppLoss);
     int nextWall = liveWall - 4;
     float expDrawVal = 0.0f, sumP = 0.0f;
     HandSuitCtx ctx13;
@@ -1446,7 +1770,7 @@ __device__ __noinline__ float evalBaotou13_d1(const uint64_t* __restrict__ suitT
                                  const uint8_t* hand13, int openMelds, int chainCount, int chainPiao, int liveWall, bool frozen, int usedBai = 0) {
     if (liveWall < 4) return beliefEndgameLoss(b, v, p, liveWall, frozen);
     float surv, oppLoss;
-    turnRisk(b, p, hazardOffset(v, liveWall), frozen, surv, oppLoss);
+    turnRisk(b, p, hazardOffset(v, liveWall), liveWall, frozen, surv, oppLoss);
     int nextWall = liveWall - 4;
     float expDrawVal = 0.0f, sumP = 0.0f;
     HandSuitCtx ctx13;
@@ -1490,7 +1814,7 @@ __device__ __noinline__ float evalBaotou13_d2(const uint64_t* __restrict__ suitT
                                  const uint8_t* hand13, int openMelds, int chainCount, int chainPiao, int liveWall, bool frozen, int usedBai = 0) {
     if (liveWall < 4) return beliefEndgameLoss(b, v, p, liveWall, frozen);
     float surv, oppLoss;
-    turnRisk(b, p, hazardOffset(v, liveWall), frozen, surv, oppLoss);
+    turnRisk(b, p, hazardOffset(v, liveWall), liveWall, frozen, surv, oppLoss);
     int nextWall = liveWall - 4;
     float expDrawVal = 0.0f, sumP = 0.0f;
     HandSuitCtx ctx13;
@@ -1641,8 +1965,8 @@ __device__ __noinline__ void measureBranchAcceptance(const uint64_t* __restrict_
         if (stdImp || btImp) {
             float mob = discardMobility(t);
             float meldBonus = 0.0f;
-            if (hand13[t] >= 2) meldBonus += 1.25f * pt * mob;
-            if (chiUsed < MAX_CHI_MELDS && hasChiOption(hand13, t)) meldBonus += 0.45f * pt * mob;
+            if (hand13[t] >= 2) meldBonus += 1.25f * pt * mob * b.TableSuitMob[tileSuit(t)];
+            if (chiUsed < MAX_CHI_MELDS && hasChiOption(hand13, t)) meldBonus += 0.45f * pt * mob * b.LeftSuitMob[tileSuit(t)];
             if (applyQiduiMeldDamp) meldBonus *= 0.45f;
             if (stdImp) pStd += meldBonus;
             if (btImp && j >= 1) pBT += meldBonus * 0.85f;
@@ -1685,7 +2009,7 @@ __device__ __noinline__ float evalTenpai13_static(const uint64_t* __restrict__ s
     int stepOff = p.EnableNonHomogeneousHazard ? hazardOffset(v, liveWall) : 0;
     for (int k = 1; k <= T; ++k) {
         float surv, oppLoss;
-        turnRisk(b, p, stepOff + k - 1, false, surv, oppLoss);
+        turnRisk(b, p, stepOff + k - 1, liveWall-4*(k-1), false, surv, oppLoss);
         const bool last = p.EnableExactFiniteWall && k == T;
         val += reach * (surv * (last ? sumTake : sumWinVal) - oppLoss);
         reach *= surv * (1.0f - (last ? pWin : pExit));
@@ -1863,7 +2187,7 @@ __device__ __noinline__ float evalTenpai13_full(const uint64_t* __restrict__ sui
     int stepOff = p.EnableNonHomogeneousHazard ? hazardOffset(v, liveWall) : 0;
     for (int k = 1; k <= T; ++k) {
         float surv, oppLoss;
-        turnRisk(b, p, stepOff + k - 1, false, surv, oppLoss);
+        turnRisk(b, p, stepOff + k - 1, liveWall-4*(k-1), false, surv, oppLoss);
         if (k < T) {
             val += reach * (surv * (sumWinVal + sumUpVal) - oppLoss);
             reach *= surv * (1.0f - pExit);
@@ -2102,7 +2426,7 @@ __device__ __noinline__ float evalV1(const uint64_t* __restrict__ suitTbl, const
     }
     int T = liveWall / 4;
     if (T <= 0) return beliefEndgameLoss(b, v, p, liveWall, false);
-    if (T == 1) return b.SurvTurn * beliefEndgameLoss(b, v, p, liveWall - 4, false) - b.OppLossTurn;
+    if (T == 1) return homogeneousBackup(b,p,liveWall,beliefEndgameLoss(b,v,p,liveWall-4,false));
 
     int maxV1Sh = p.EnableV1Shanten3 ? 3 : 2;
     if (e.MinShanten > maxV1Sh) {
@@ -2137,7 +2461,8 @@ __device__ __noinline__ float evalV1(const uint64_t* __restrict__ suitTbl, const
             for (int d = 0; d < TILE_BAI; ++d) {
                 if (workH[d] == 0 || d == t) continue;
                 Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, workCtx, workH, d, openMelds);
-                bool imp = (en.MinShanten < e.MinShanten) ||
+                bool imp = (p.EnableBranchWiseDrawImp && branchGain(e, en, checkQidui)) ||
+                           (en.MinShanten < e.MinShanten) ||
                            (en.Baotou || en.MinBTShanten < e.MinBTShanten) ||
                            (checkQidui && (en.QiduiShanten < e.QiduiShanten || (allowQQuad && en.QiduiShanten == e.QiduiShanten && en.Quads > e.Quads)));
                 bool sameImp = allowSame && en.MinShanten == e.MinShanten;
@@ -2157,7 +2482,8 @@ __device__ __noinline__ float evalV1(const uint64_t* __restrict__ suitTbl, const
     bool qiduiProtected = p.S1ProtectQidui && checkQidui && e.QiduiShanten <= 2 &&
                           (!p.SmartQiduiProtect || e.QiduiShanten <= e.StdShanten);
     if (p.QiduiDisableAtJ1M0 && e.Jokers >= 1 && e.QiduiShanten >= 2) qiduiProtected = false;
-    if (p.EnableV1MeldBackup && e.MinShanten <= 2 && !qiduiProtected) {
+    bool sh3Calls = p.EnableS1AtSh3 && e.MinShanten == 3;
+    if (p.EnableV1MeldBackup && (e.MinShanten <= 2 || sh3Calls) && !qiduiProtected) {
         float mScale = p.V1MeldScale > 0.0f ? p.V1MeldScale : 0.55f;
         float pClaim = 0.0f, claimVal = 0.0f;
         #pragma unroll 1
@@ -2174,7 +2500,8 @@ __device__ __noinline__ float evalV1(const uint64_t* __restrict__ suitTbl, const
                 for (int d = 0; d < TILE_BAI; ++d) {
                     if (workH[d] == 0) continue;
                     Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, workCtx, workH, d, openMelds + 1);
-                    if (en.MinShanten < e.MinShanten || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
+                    if (((p.EnableBranchWiseS1Imp || sh3Calls) && branchGain(e, en, false)) ||
+                        en.MinShanten < e.MinShanten || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
                         workH[d]--;
                         float vn = evalV0WithEval(suitTbl, honorTbl, v, b, p, workH, en, openMelds + 1, chiUsed, nextWall);
                         workH[d]++;
@@ -2183,7 +2510,7 @@ __device__ __noinline__ float evalV1(const uint64_t* __restrict__ suitTbl, const
                 }
                 workH[t] += 2;
                 if (bestM > expDraw) {
-                    float pm = fminf(0.24f, 3.0f * pt * mob * mScale);
+                    float pm = fminf(0.24f, 3.0f * pt * mob * b.TableSuitMob[tileSuit(t)] * mScale);
                     pClaim += pm;
                     claimVal += pm * bestM;
                 }
@@ -2205,7 +2532,8 @@ __device__ __noinline__ float evalV1(const uint64_t* __restrict__ suitTbl, const
                     for (int d = 0; d < TILE_BAI; ++d) {
                         if (workH[d] == 0) continue;
                         Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, workCtx, workH, d, openMelds + 1);
-                        if (en.MinShanten < e.MinShanten || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
+                        if (((p.EnableBranchWiseS1Imp || sh3Calls) && branchGain(e, en, false)) ||
+                            en.MinShanten < e.MinShanten || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
                             workH[d]--;
                             float vn = evalV0WithEval(suitTbl, honorTbl, v, b, p, workH, en, openMelds + 1, chiUsed + 1, nextWall);
                             workH[d]++;
@@ -2215,7 +2543,7 @@ __device__ __noinline__ float evalV1(const uint64_t* __restrict__ suitTbl, const
                     workH[c0]++; workH[c1]++;
                 }
                 if (bestM > expDraw) {
-                    float pm = fminf(0.10f, pt * mob * mScale);
+                    float pm = fminf(0.10f, pt * mob * b.LeftSuitMob[tileSuit(t)] * mScale);
                     pClaim += pm;
                     claimVal += pm * bestM;
                 }
@@ -2230,7 +2558,7 @@ __device__ __noinline__ float evalV1(const uint64_t* __restrict__ suitTbl, const
             expNext = claimVal + (1.0f - pClaim) * expDraw;
         }
     }
-    return b.SurvTurn * expNext - b.OppLossTurn;
+    return homogeneousBackup(b,p,liveWall,expNext);
 }
 
 __device__ __noinline__ float evalV1Core(const uint64_t* __restrict__ suitTbl, const uint64_t* __restrict__ honorTbl,
@@ -2250,7 +2578,7 @@ __device__ __noinline__ float evalV1Core(const uint64_t* __restrict__ suitTbl, c
     }
     int T = liveWall / 4;
     if (T <= 0) return beliefEndgameLoss(b, v, p, liveWall, false);
-    if (T == 1) return b.SurvTurn * beliefEndgameLoss(b, v, p, liveWall - 4, false) - b.OppLossTurn;
+    if (T == 1) return homogeneousBackup(b,p,liveWall,beliefEndgameLoss(b,v,p,liveWall-4,false));
     if (e.MinShanten > 1) return evalAnalyticalV0(suitTbl, honorTbl, v, b, p, hand13, e, openMelds, chiUsed, liveWall);
 
     int nextWall = liveWall - 4;
@@ -2278,9 +2606,10 @@ __device__ __noinline__ float evalV1Core(const uint64_t* __restrict__ suitTbl, c
             for (int d = 0; d < TILE_BAI; ++d) {
                 if (workH[d] == 0 || d == t) continue;
                 Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, workCtx, workH, d, openMelds);
-                bool imp = (en.MinShanten == 0) || (en.Baotou || en.MinBTShanten < e.MinBTShanten) ||
+                bool imp = (p.EnableBranchWiseDrawImp && branchGain(e, en, checkQidui)) ||
+                           (en.MinShanten == 0) || (en.Baotou || en.MinBTShanten < e.MinBTShanten) ||
                            (checkQidui && en.QiduiShanten < e.QiduiShanten);
-                if (!imp) continue;
+                if (!imp && !(p.SameShantenV1Core && !(checkQidui && e.QiduiShanten <= 2) && en.MinShanten == 1)) continue;
                 workH[d]--;
                 float vn = evalV0WithEval(suitTbl, honorTbl, v, b, p, workH, en, openMelds, chiUsed, nextWall);
                 workH[d]++;
@@ -2313,7 +2642,8 @@ __device__ __noinline__ float evalV1Core(const uint64_t* __restrict__ suitTbl, c
                 for (int d = 0; d < TILE_BAI; ++d) {
                     if (workH[d] == 0) continue;
                     Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, workCtx, workH, d, openMelds + 1);
-                    if (en.MinShanten == 0 || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
+                    if ((p.EnableBranchWiseS1Imp && branchGain(e, en, false)) ||
+                        en.MinShanten == 0 || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
                         workH[d]--;
                         float vn = evalV0WithEval(suitTbl, honorTbl, v, b, p, workH, en, openMelds + 1, chiUsed, nextWall);
                         workH[d]++;
@@ -2322,7 +2652,7 @@ __device__ __noinline__ float evalV1Core(const uint64_t* __restrict__ suitTbl, c
                 }
                 workH[t] += 2;
                 if (bestM > expDraw) {
-                    float pm = fminf(0.24f, 3.0f * pt * mob * mScale);
+                    float pm = fminf(0.24f, 3.0f * pt * mob * b.TableSuitMob[tileSuit(t)] * mScale);
                     pClaim += pm;
                     claimVal += pm * bestM;
                 }
@@ -2344,7 +2674,8 @@ __device__ __noinline__ float evalV1Core(const uint64_t* __restrict__ suitTbl, c
                     for (int d = 0; d < TILE_BAI; ++d) {
                         if (workH[d] == 0) continue;
                         Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, workCtx, workH, d, openMelds + 1);
-                        if (en.MinShanten == 0 || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
+                        if ((p.EnableBranchWiseS1Imp && branchGain(e, en, false)) ||
+                            en.MinShanten == 0 || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
                             workH[d]--;
                             float vn = evalV0WithEval(suitTbl, honorTbl, v, b, p, workH, en, openMelds + 1, chiUsed + 1, nextWall);
                             workH[d]++;
@@ -2354,7 +2685,7 @@ __device__ __noinline__ float evalV1Core(const uint64_t* __restrict__ suitTbl, c
                     workH[c0]++; workH[c1]++;
                 }
                 if (bestM > expDraw) {
-                    float pm = fminf(0.10f, pt * mob * mScale);
+                    float pm = fminf(0.10f, pt * mob * b.LeftSuitMob[tileSuit(t)] * mScale);
                     pClaim += pm;
                     claimVal += pm * bestM;
                 }
@@ -2370,7 +2701,7 @@ __device__ __noinline__ float evalV1Core(const uint64_t* __restrict__ suitTbl, c
         }
     }
     float surv, oppLoss;
-    turnRisk(b, p, hazardOffset(v, liveWall), false, surv, oppLoss);
+    turnRisk(b, p, hazardOffset(v, liveWall), liveWall, false, surv, oppLoss);
     return surv * expNext - oppLoss;
 }
 
@@ -2391,7 +2722,8 @@ __device__ __noinline__ float v2DrawChild(const uint64_t* suitTbl, const uint64_
     for (int d = 0; d < TILE_BAI; ++d) {
         if (!h14[d] || d == t) continue;
         Hand13Eval en = ctxEvalAfterDiscard(suitTbl,honorTbl,ctx14,h14,d,openMelds);
-        if (!(en.MinShanten < targetSh || en.Baotou || en.MinBTShanten < e.MinBTShanten ||
+        if (!((p.EnableBranchWiseDrawImp && branchGain(e, en, checkQidui)) ||
+             en.MinShanten < targetSh || en.Baotou || en.MinBTShanten < e.MinBTShanten ||
              (checkQidui && en.QiduiShanten < e.QiduiShanten))) continue;
         h14[d]--;
         float score = evalV0WithEval(suitTbl,honorTbl,v,b,p,h14,en,openMelds,chiUsed,nextWall);
@@ -2414,11 +2746,11 @@ __device__ __noinline__ float v2DrawChild(const uint64_t* suitTbl, const uint64_
     return stay;
 }
 
-__device__ __noinline__ float evalExactV2Sh2(const uint64_t* __restrict__ suitTbl, const uint64_t* __restrict__ honorTbl,
+__device__ __noinline__ float evalExactV2AtSh(const uint64_t* __restrict__ suitTbl, const uint64_t* __restrict__ honorTbl,
                                 const GpuView& v, const TableBelief& b, const GpuSolverParams& p,
-                                const uint8_t* hand13, const Hand13Eval& e, int openMelds, int chiUsed, int liveWall) {
+                                const uint8_t* hand13, const Hand13Eval& e, int openMelds, int chiUsed, int liveWall, int targetSh) {
     int T = liveWall / 4;
-    if (T <= 1 || e.MinShanten != 2) return evalV1(suitTbl, honorTbl, v, b, p, hand13, openMelds, chiUsed, liveWall);
+    if (T <= 1 || e.MinShanten != targetSh) return evalV1(suitTbl, honorTbl, v, b, p, hand13, openMelds, chiUsed, liveWall);
     int nextWall = liveWall - 4;
     bool checkQidui = (openMelds == 0);
     HandSuitCtx ctx13;
@@ -2440,7 +2772,7 @@ __device__ __noinline__ float evalExactV2Sh2(const uint64_t* __restrict__ suitTb
         if (isTileRelevant(hand13, t)) {
             workH[t]++;
             ctxWithTileAdded(suitTbl, honorTbl, ctx13, hand13, t, workCtx);
-            valT = v2DrawChild(suitTbl,honorTbl,v,b,p,e,workCtx,workH,t,openMelds,chiUsed,nextWall,2,checkQidui,valT);
+            valT = v2DrawChild(suitTbl,honorTbl,v,b,p,e,workCtx,workH,t,openMelds,chiUsed,nextWall,targetSh,checkQidui,valT);
             workH[t]--;
         }
         expDraw += pt * valT;
@@ -2469,7 +2801,8 @@ __device__ __noinline__ float evalExactV2Sh2(const uint64_t* __restrict__ suitTb
                 for (int d = 0; d < TILE_BAI; ++d) {
                     if (workH[d] == 0) continue;
                     Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, workCtx, workH, d, openMelds + 1);
-                    if (en.MinShanten < 2 || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
+                    if ((p.EnableBranchWiseS1Imp && branchGain(e, en, false)) ||
+                        en.MinShanten < targetSh || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
                         workH[d]--;
                         float v0 = evalV0WithEval(suitTbl, honorTbl, v, b, p, workH, en, openMelds + 1, chiUsed, nextWall);
                         workH[d]++;
@@ -2481,7 +2814,7 @@ __device__ __noinline__ float evalExactV2Sh2(const uint64_t* __restrict__ suitTb
                     float v1 = evalV1(suitTbl, honorTbl, v, b, p, workH, openMelds + 1, chiUsed, nextWall);
                     workH[bestMD]++;
                     if (v1 > expDraw) {
-                        float pm = fminf(0.24f, 3.0f * pt * mob * mScale);
+                        float pm = fminf(0.24f, 3.0f * pt * mob * b.TableSuitMob[tileSuit(t)] * mScale);
                         pClaim += pm;
                         claimVal += pm * v1;
                     }
@@ -2507,7 +2840,8 @@ __device__ __noinline__ float evalExactV2Sh2(const uint64_t* __restrict__ suitTb
                     for (int d = 0; d < TILE_BAI; ++d) {
                         if (workH[d] == 0) continue;
                         Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, workCtx, workH, d, openMelds + 1);
-                        if (en.MinShanten < 2 || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
+                        if ((p.EnableBranchWiseS1Imp && branchGain(e, en, false)) ||
+                            en.MinShanten < targetSh || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
                             workH[d]--;
                             float v0 = evalV0WithEval(suitTbl, honorTbl, v, b, p, workH, en, openMelds + 1, chiUsed + 1, nextWall);
                             workH[d]++;
@@ -2523,7 +2857,7 @@ __device__ __noinline__ float evalExactV2Sh2(const uint64_t* __restrict__ suitTb
                     workH[c0]++; workH[c1]++;
                 }
                 if (bestM > expDraw) {
-                    float pm = fminf(0.10f, pt * mob * mScale);
+                    float pm = fminf(0.10f, pt * mob * b.LeftSuitMob[tileSuit(t)] * mScale);
                     pClaim += pm;
                     claimVal += pm * bestM;
                 }
@@ -2538,7 +2872,7 @@ __device__ __noinline__ float evalExactV2Sh2(const uint64_t* __restrict__ suitTb
             expNext = claimVal + (1.0f - pClaim) * expDraw;
         }
     }
-    return b.SurvTurn * expNext - b.OppLossTurn;
+    return homogeneousBackup(b,p,liveWall,expNext);
 }
 
 __device__ __noinline__ float bestDiscardV0(const uint64_t* __restrict__ suitTbl, const uint64_t* __restrict__ honorTbl,
@@ -2591,9 +2925,49 @@ __device__ __noinline__ float bestDiscardV1Core(const uint64_t* __restrict__ sui
     return best;
 }
 
+// One immediate replacement draw: no opponent turn and no standalone gang
+// payment. The outer response call margin is not a replacement-draw cost.
+__device__ __forceinline__ float gangDrawValue(const uint64_t* suitTbl, const uint64_t* honorTbl,
+        const GpuView& v, const TableBelief& b, const GpuSolverParams& p, const uint8_t* h,
+        const HandSuitCtx& ctx, const Hand13Eval& e, int open, int chi, int chain, int piao,
+        int remWall, int t, bool allowPiao) {
+    HuResult hr = ctxEvalHuAfterDraw(suitTbl, honorTbl, ctx, h, t, open, chain, piao, v.Config.YouCaiBiKao);
+    if (e.Baotou) {
+        float val = beliefWinUtility(b, v, p, hr.Fan);
+        if (allowPiao && remWall >= 4 && (t == TILE_BAI || h[TILE_BAI] >= 2)) {
+            uint8_t h14[34];
+            for (int i = 0; i < 34; ++i) h14[i] = h[i];
+            h14[t]++;
+            if (isPiaoDiscard(suitTbl, honorTbl, h14, true, open)) {
+                h14[TILE_BAI]--;
+                float pv = evalBaotou13_d1(suitTbl, honorTbl, v, b, p, h14, open, chain + 1, piao + 1, remWall, true, t == TILE_BAI);
+                if (pv > val) val = pv;
+            }
+        }
+        return val;
+    }
+    float best = hr.CanHu ? beliefWinUtility(b, v, p, hr.Fan) : NEG_INF;
+    if (!hr.CanHu || hr.Fan <= 2) {
+        uint8_t h14[34];
+        for (int i = 0; i < 34; ++i) h14[i] = h[i];
+        h14[t]++;
+        float dv = p.EnableExactGangEval && e.MinShanten <= 1
+            ? bestDiscardV1Core(suitTbl, honorTbl, v, b, p, h14, open, chi, remWall)
+            : bestDiscardV0(suitTbl, honorTbl, v, b, p, h14, open, chi, remWall);
+        if (dv > best) best = dv;
+    }
+    return best;
+}
+
+__device__ __forceinline__ bool allowMingGang(const Hand13Eval& e, const Hand13Eval& cur, int open, const GpuView& v, const GpuSolverParams& p) {
+    if (e.Baotou) return true;
+    if (e.MinShanten > 0 && (!p.EnableFreeMingGang || (v.CatchPlay && v.GodDiscarderSeat != v.Seat))) return false;
+    return open != 0 || cur.QiduiShanten > (e.MinShanten > 0 ? 2 : 1);
+}
+
 __device__ __noinline__ float evalGangEV(const uint64_t* __restrict__ suitTbl, const uint64_t* __restrict__ honorTbl,
                             const GpuView& v, const TableBelief& b, const GpuSolverParams& p,
-                            int gTile, bool isAnGang) {
+                            int gTile, bool isAnGang, float chiQuotaPenalty = 0.0f, bool readyOnly = false) {
     int liveWall = viewLiveWall(v);
     if (liveWall <= 0) return NEG_INF;
     uint8_t hAfter[34];
@@ -2610,7 +2984,7 @@ __device__ __noinline__ float evalGangEV(const uint64_t* __restrict__ suitTbl, c
 
     Hand13Eval eAfter = evalHand13(suitTbl, honorTbl, hAfter, newOpenMelds);
     if (!eAfter.Baotou) {
-        if (!p.AllowFreeGang && eAfter.MinShanten > 0) return NEG_INF;
+        if ((readyOnly || !p.AllowFreeGang) && eAfter.MinShanten > 0) return NEG_INF;
         if (isAnGang && openMelds == 0) {
             int minQSh = 99;
             HandSuitCtx ctxCur;
@@ -2632,54 +3006,20 @@ __device__ __noinline__ float evalGangEV(const uint64_t* __restrict__ suitTbl, c
     HandSuitCtx ctxAfter;
     buildHandSuitCtx(suitTbl, honorTbl, hAfter, ctxAfter);
 
-    if (eAfter.Baotou) {
-        float expVal = 0.0f, sumP = 0.0f;
-        #pragma unroll 1
-        for (int t = 0; t < NUM_TILES; ++t) {
-            float pt = b.WallProb[t];
-            if (pt <= 0.0f || hAfter[t] >= 4) continue;
-            HuResult hr = ctxEvalHuAfterDraw(suitTbl, honorTbl, ctxAfter, hAfter, t, newOpenMelds, newChain, newPiao, v.Config.YouCaiBiKao);
-            float val = beliefWinUtility(b, v, p, hr.Fan);
-            if (remWall >= 4 && (t == TILE_BAI || hAfter[TILE_BAI] >= 2)) {
-                uint8_t h14[34];
-                for (int i = 0; i < 34; ++i) h14[i] = hAfter[i];
-                h14[t]++;
-                if (isPiaoDiscard(suitTbl, honorTbl, h14, true, newOpenMelds)) {
-                    h14[TILE_BAI]--;
-                    float pVal = evalBaotou13_d1(suitTbl, honorTbl, v, b, p, h14, newOpenMelds, newChain + 1, newPiao + 1, remWall, true, t == TILE_BAI);
-                    if (pVal > val) val = pVal;
-                }
-            }
-            expVal += pt * val;
-            sumP += pt;
-        }
-        return (sumP > 0.0f) ? (expVal / sumP) : expVal;
-    }
-
     float expVal = 0.0f, sumP = 0.0f;
     #pragma unroll 1
     for (int t = 0; t < NUM_TILES; ++t) {
         float pt = b.WallProb[t];
         if (pt <= 0.0f || hAfter[t] >= 4) continue;
-        float bestT = NEG_INF;
-        HuResult hr = ctxEvalHuAfterDraw(suitTbl, honorTbl, ctxAfter, hAfter, t, newOpenMelds, newChain, newPiao, v.Config.YouCaiBiKao);
-        if (hr.CanHu) bestT = beliefWinUtility(b, v, p, hr.Fan);
-        if (!hr.CanHu || hr.Fan <= 2) {
-            uint8_t h14[34];
-            for (int i = 0; i < 34; ++i) h14[i] = hAfter[i];
-            h14[t]++;
-            float dv = (p.EnableExactGangEval && eAfter.MinShanten <= 1)
-                ? bestDiscardV1Core(suitTbl, honorTbl, v, b, p, h14, newOpenMelds, chiUsed, remWall)
-                : bestDiscardV0(suitTbl, honorTbl, v, b, p, h14, newOpenMelds, chiUsed, remWall);
-            if (dv > bestT) bestT = dv;
-        }
-        expVal += pt * bestT;
+        expVal += pt * gangDrawValue(suitTbl, honorTbl, v, b, p, hAfter, ctxAfter, eAfter,
+                                    newOpenMelds, chiUsed, newChain, newPiao, remWall, t, true);
         sumP += pt;
     }
     if (sumP > 0.0f) expVal /= sumP;
     if (p.AllowFreeGang && !eAfter.Baotou && eAfter.MinShanten > 0) {
         if (!p.EnableExactGangEval || isAnGang) expVal -= 0.15f * (float)imax(v.Config.BaseScore, 1);
     }
+    if (!eAfter.Baotou && eAfter.MinShanten >= 2) expVal -= chiQuotaPenalty;
     return expVal;
 }
 
@@ -2802,7 +3142,11 @@ __device__ __noinline__ float evalImmediateDraw(const uint64_t* __restrict__ sui
     }
 
     float passScale = p.UsePassSh1S1Scale && e.MinShanten == 1 ? fmaxf(0.0f, p.PassSh1S1Scale) : -1.0f;
-    float baseNoImp = useV1 ? evalV1Core(suitTbl, honorTbl, v, b, p, hand13, e, openMelds, chiUsed, remAfterDraw, passScale)
+    const bool deepPassSh2 = useV1 && p.EnablePassV1AtSh2 && p.EnableV1MeldAtSh2;
+    const bool deepPassSh3 = useV1 && p.EnableV1MeldAndPassAtSh3 && p.EnableV1Shanten3;
+    float baseNoImp = ((deepPassSh2 && e.MinShanten == 2) || (deepPassSh3 && e.MinShanten == 3))
+                      ? evalV1(suitTbl, honorTbl, v, b, p, hand13, openMelds, chiUsed, remAfterDraw)
+                      : useV1 ? evalV1Core(suitTbl, honorTbl, v, b, p, hand13, e, openMelds, chiUsed, remAfterDraw, passScale)
                             : evalV0WithEval(suitTbl, honorTbl, v, b, p, hand13, e, openMelds, chiUsed, remAfterDraw);
     bool canSwitch = p.EnableImmDrawTenpaiSwitch && p.EnableExactTenpaiUp && e.MinShanten == 0 && remAfterDraw >= 4 &&
         narrowWinMass(suitTbl,honorTbl,v,b,ctx13,hand13,openMelds,chainCount,chainPiao);
@@ -2846,14 +3190,15 @@ __device__ __noinline__ float evalImmediateDraw(const uint64_t* __restrict__ sui
             bool allowSame = p.SameShantenImmDraw && e.MinShanten == 1 && !qiduiNear;
             bool allowQQuad = p.SameShantenImmDraw && checkQidui;
 
-            if (useV1 && e.MinShanten == 2) {
+            if (useV1 && (e.MinShanten == 2 || (deepPassSh2 && e.MinShanten == 3) || (deepPassSh3 && e.MinShanten == 4))) {
                 int bestD = -1;
                 float bestV0 = NEG_INF;
                 Hand13Eval bestEv;
                 for (int d = 0; d < TILE_BAI; ++d) {
                     if (h14[d] == 0 || d == t) continue;
                     Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, ctx14, h14, d, openMelds);
-                    bool imp = (en.MinShanten < e.MinShanten) || (en.Baotou || en.MinBTShanten < e.MinBTShanten) ||
+                    bool imp = (p.EnableBranchWiseDrawImp && branchGain(e, en, checkQidui)) ||
+                               (en.MinShanten < e.MinShanten) || (en.Baotou || en.MinBTShanten < e.MinBTShanten) ||
                                (checkQidui && en.QiduiShanten < e.QiduiShanten);
                     if (!imp) continue;
                     h14[d]--;
@@ -2863,14 +3208,18 @@ __device__ __noinline__ float evalImmediateDraw(const uint64_t* __restrict__ sui
                 }
                 if (bestD >= 0) {
                     h14[bestD]--;
-                    float vNext = evalV1Core(suitTbl, honorTbl, v, b, p, h14, bestEv, openMelds, chiUsed, remAfterDraw);
+                    float vNext = !bestEv.Baotou && ((deepPassSh2 && bestEv.MinShanten == 2) ||
+                        (deepPassSh3 && e.MinShanten == 4 && bestEv.MinShanten == 3))
+                        ? evalV1(suitTbl, honorTbl, v, b, p, h14, openMelds, chiUsed, remAfterDraw)
+                        : evalV1Core(suitTbl, honorTbl, v, b, p, h14, bestEv, openMelds, chiUsed, remAfterDraw);
                     if (vNext > val) val = vNext;
                 }
             } else {
                 for (int d = 0; d < TILE_BAI; ++d) {
                     if (h14[d] == 0 || d == t) continue;
                     Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, ctx14, h14, d, openMelds);
-                    bool imp = (en.MinShanten < e.MinShanten) || (en.Baotou || en.MinBTShanten < e.MinBTShanten) ||
+                    bool imp = (p.EnableBranchWiseDrawImp && branchGain(e, en, checkQidui)) ||
+                               (en.MinShanten < e.MinShanten) || (en.Baotou || en.MinBTShanten < e.MinBTShanten) ||
                                (checkQidui && (en.QiduiShanten < e.QiduiShanten || (allowQQuad && en.QiduiShanten == e.QiduiShanten && en.Quads > e.Quads)));
                     bool sameImp = allowSame && en.MinShanten == e.MinShanten;
                     if (!imp && !sameImp) continue;
@@ -3036,13 +3385,14 @@ __device__ __noinline__ GpuAction decideDraw(const uint64_t* __restrict__ suitTb
     }
 
     bool qiduiDom = (openMelds == 0 && bestQSh <= 2);
-    if (p.EnableExactV2Sh2 && !canHu && !qiduiDom && bestMinSh == 2 &&
-        bestAct.Kind == ACT_DISCARD && bestAct.Tile < TILE_BAI && candEval[bestAct.Tile].MinShanten == 2) {
+    bool runExactV2 = (p.EnableExactV2Sh2 && bestMinSh == 2) || (p.EnableExactV2Sh1 && bestMinSh == 1);
+    if (runExactV2 && !canHu && !qiduiDom &&
+        bestAct.Kind == ACT_DISCARD && bestAct.Tile < TILE_BAI && candEval[bestAct.Tile].MinShanten == bestMinSh) {
         float margin = 1.5f * (float)imax(v.Config.BaseScore, 1);
         int closeTiles[TILE_BAI];
         int nClose = 0;
         for (int t = 0; t < TILE_BAI; ++t) {
-            if (v.Hand[t] == 0 || candPruned[t] || candEval[t].MinShanten != 2) continue;
+            if (v.Hand[t] == 0 || candPruned[t] || candEval[t].MinShanten != bestMinSh) continue;
             if (candV1[t] >= bestDiscVal - margin) closeTiles[nClose++] = t;
         }
         if (nClose >= 2) {
@@ -3063,7 +3413,7 @@ __device__ __noinline__ GpuAction decideDraw(const uint64_t* __restrict__ suitTb
                 uint8_t h13[34];
                 for (int x = 0; x < 34; ++x) h13[x] = v.Hand[x];
                 h13[t]--;
-                float v2 = evalExactV2Sh2(suitTbl, honorTbl, v, b, p, h13, candEval[t], openMelds, chiUsed, liveWall) - candFeed[t];
+                float v2 = evalExactV2AtSh(suitTbl, honorTbl, v, b, p, h13, candEval[t], openMelds, chiUsed, liveWall, bestMinSh) - candFeed[t];
                 if (v2 > bestV2) { bestV2 = v2; bestV2Tile = t; }
             }
             bestAct = {ACT_DISCARD, bestV2Tile, NO_TILE, NO_TILE};
@@ -3112,11 +3462,135 @@ __device__ __forceinline__ ChiChoice finishChi(ChiChoice best, float passVal, fl
     return best;
 }
 
+__device__ __forceinline__ uint64_t postGangMask(const GpuView& v, const GpuSolverParams& p,
+                                                  const uint8_t* h, int kind) {
+    if (!(p.EnableResponsePostMeldGang || p.EnableBaotouPostMeldGang) || !p.EnablePostMeldGang || viewLiveWall(v) <= 0 ||
+        (v.CatchPlay && v.GodDiscarderSeat != v.Seat) || v.MeldCnt[v.Seat] >= 4) return 0;
+    uint64_t mask = 0;
+    for (int t = 0; t < TILE_BAI; ++t) {
+        if (h[t] == 4) mask |= 1ULL << t;
+    }
+    // The newly formed same-target peng must not re-enter as a bu-gang.
+    for (int i = 0; i < v.MeldCnt[v.Seat]; ++i) {
+        const GpuMeld& m = v.Melds[v.Seat][i];
+        int t = (int)m.Tiles[0];
+        if (m.Kind == MELD_PENG && t >= 0 && t < TILE_BAI && h[t] && !(kind == MELD_PENG && t == v.LastDiscard))
+            mask |= 1ULL << t;
+    }
+    return mask;
+}
+
+// A reversible public claim in private decision scratch, not a per-lane copy
+// of the entire view/belief. Rebuild the posterior: the river tail is gone.
+struct ClaimUndo {
+    int target, from, phase, drawn, preBT, chain, piao, stated;
+    GpuMeld spare;
+};
+
+__device__ __forceinline__ int postClaimSource(const GpuView& v, int kind) {
+    int from = v.LastDiscardSeat;
+    if (from == -1 && kind == MELD_CHI && v.Phase == 2) from = (v.Seat + 3) & 3;
+    if (from == -1) {
+        for (int i = 0; i < 4; ++i) {
+            if (i == v.Seat || !v.DiscLen[i] || v.Discards[i][v.DiscLen[i]-1] != v.LastDiscard) continue;
+            if (from != -1) return -1;
+            from = i;
+        }
+    }
+    if (from < 0 || from >= 4 || from == v.Seat || !v.DiscLen[from] ||
+        v.Discards[from][v.DiscLen[from]-1] != v.LastDiscard ||
+        (kind == MELD_CHI && from != ((v.Seat+3)&3))) return -1;
+    return from;
+}
+
+__device__ __forceinline__ ClaimUndo applyResponseClaim(GpuView& v, int kind, int c0, int c1, bool wasBT, int from) {
+    const int seat = v.Seat, target = v.LastDiscard;
+    const int n = v.MeldCnt[seat];
+    ClaimUndo u = {target, from, v.Phase, v.DrawnTile, v.PreDrawBaotou, v.ChainCount, v.ChainPiao, v.LastDiscardSeat, v.Melds[seat][n]};
+    --v.DiscLen[from];
+    --v.Hand[c0]; --v.Hand[c1];
+    v.Melds[seat][n] = {(uint8_t)kind, 3, (int8_t)from, 0, {(int8_t)c0, (int8_t)target, (int8_t)c1, NO_TILE}};
+    ++v.MeldCnt[seat];
+    v.Phase = 0;
+    v.DrawnTile = v.LastDiscard = v.LastDiscardSeat = NO_TILE;
+    if (!(v.CatchPlay && v.GodDiscarderSeat == seat)) {
+        v.ChainCount = v.ChainPiao = 0;
+        v.PreDrawBaotou = wasBT;
+    }
+    return u;
+}
+
+__device__ __forceinline__ void undoResponseClaim(GpuView& v, const ClaimUndo& u, int c0, int c1) {
+    ++v.DiscLen[u.from];
+    ++v.Hand[c0]; ++v.Hand[c1];
+    v.Melds[v.Seat][--v.MeldCnt[v.Seat]] = u.spare;
+    v.Phase = u.phase;
+    v.LastDiscard = u.target; v.LastDiscardSeat = u.stated; v.DrawnTile = u.drawn;
+    v.ChainCount = u.chain; v.ChainPiao = u.piao; v.PreDrawBaotou = u.preBT;
+}
+
+__device__ __noinline__ float responsePostMeldGang(const uint64_t* suitTbl, const uint64_t* honorTbl,
+        GpuView& v, TableBelief& b, const GpuSolverParams& p, const uint8_t* h,
+        int kind, int c0, int c1, bool wasBT, float chiQuotaPenalty) {
+    uint64_t mask = postGangMask(v, p, h, kind);
+    if (!mask) return NEG_INF;
+    int from = postClaimSource(v, kind);
+    if (from < 0) return NEG_INF;
+    ClaimUndo u = applyResponseClaim(v, kind, c0, c1, wasBT, from);
+    if (!p.EnableBaotouPostMeldGang) buildBelief(v, p, b);
+    float best = NEG_INF;
+    for (; mask; mask &= mask - 1) {
+        int g = __ffsll(mask) - 1;
+        best = fmaxf(best, evalGangEV(suitTbl, honorTbl, v, b, p, g, h[g] == 4, chiQuotaPenalty, p.EnableBaotouPostMeldGang));
+    }
+    undoResponseClaim(v, u, c0, c1);
+    if (!p.EnableBaotouPostMeldGang) buildBelief(v, p, b);
+    return best;
+}
+
 __device__ __noinline__ ChiChoice bestChiOption(const uint64_t* __restrict__ suitTbl, const uint64_t* __restrict__ honorTbl,
-        const GpuView& v, const TableBelief& b, const GpuSolverParams& p, int openMelds, int chiUsed, int liveWall, float passVal);
+        GpuView& v, TableBelief& b, const GpuSolverParams& p, int openMelds, int chiUsed, int liveWall, float passVal);
+
+struct W2MeldPicks {
+    uint64_t skip;
+    int first, second;
+    float vFirst, vSecond;
+};
+
+__device__ __forceinline__ void w2Consider(const GpuSolverParams& p, W2MeldPicks& picks, int d, float v0) {
+    picks.skip |= 1ULL << d;
+    if (betterV0Child(p, v0, picks.vFirst)) {
+        picks.second = picks.first; picks.vSecond = picks.vFirst;
+        picks.first = d; picks.vFirst = v0;
+    } else if (betterV0Child(p, v0, picks.vSecond)) {
+        picks.second = d; picks.vSecond = v0;
+    }
+}
+
+__device__ __forceinline__ uint64_t w2Skipped(W2MeldPicks& picks) {
+    if (picks.first >= 0) picks.skip &= ~(1ULL << picks.first);
+    if (picks.second >= 0) picks.skip &= ~(1ULL << picks.second);
+    return picks.skip;
+}
+
+__device__ __noinline__ uint64_t w2MeldSkip(const uint64_t* __restrict__ suitTbl, const uint64_t* __restrict__ honorTbl,
+        const GpuView& v, const TableBelief& b, const GpuSolverParams& p, uint8_t* h, const HandSuitCtx& ctx,
+        int open, int chi, int wall) {
+    W2MeldPicks picks = {0, -1, -1, NEG_INF, NEG_INF};
+    for (int d = 0; d < TILE_BAI; ++d) {
+        if (!h[d]) continue;
+        Hand13Eval e = ctxEvalAfterDiscard(suitTbl, honorTbl, ctx, h, d, open);
+        if (e.Baotou || e.MinShanten != 3) continue;
+        --h[d];
+        float v0 = evalV0WithEval(suitTbl, honorTbl, v, b, p, h, e, open, chi, wall);
+        ++h[d];
+        w2Consider(p, picks, d, v0);
+    }
+    return w2Skipped(picks);
+}
 
 __device__ __noinline__ GpuAction decideResponsePeng(const uint64_t* __restrict__ suitTbl, const uint64_t* __restrict__ honorTbl,
-                                        const GpuView& v, const TableBelief& b, const GpuSolverParams& p) {
+                                        GpuView& v, TableBelief& b, const GpuSolverParams& p) {
     GpuAction passAct = {ACT_PASS, NO_TILE, NO_TILE, NO_TILE};
     if (viewRestricted(v) || v.LastDiscard == NO_TILE || v.LastDiscard == TILE_BAI) return passAct;
     int target = v.LastDiscard;
@@ -3135,9 +3609,10 @@ __device__ __noinline__ GpuAction decideResponsePeng(const uint64_t* __restrict_
     float survBeforeMe = 1.0f, lossBeforeMe = 0.0f;
     for (int step = 1; step <= oppDrawsBeforeMe; ++step) {
         int o = (v.LastDiscardSeat + step) & 3;
-        float lam = inOwnCircle ? b.OppFrozenLambda[o] : b.OppLambda[o];
-        float lossCost = (p.EnableMeldEvalConsistency || p.EnableExactCompetingRisk) ? beliefOppLossCost(b, v, p, o, b.OppExpFan[o])
-                                                     : (b.LossMult[o] * b.OppExpFan[o]);
+        float lam, fan;
+        opponentDrawRisk(b,(v.LastDiscardSeat+1)&3,o,liveWall,inOwnCircle,lam,fan);
+        float lossCost = (p.EnableMeldEvalConsistency || p.EnableExactCompetingRisk) ? beliefOppLossCost(b, v, p, o, fan)
+                                                                                   : (b.LossMult[o] * fan);
         lossBeforeMe += survBeforeMe * lam * lossCost;
         survBeforeMe *= (1.0f - lam);
     }
@@ -3167,9 +3642,11 @@ __device__ __noinline__ GpuAction decideResponsePeng(const uint64_t* __restrict_
     HandSuitCtx ctxPeng;
     buildHandSuitCtx(suitTbl, honorTbl, hPeng, ctxPeng);
 
+    const bool deepMeld3 = useV1Meld && p.EnableV1MeldAndPassAtSh3 && p.EnableV1Shanten3 && liveWall >= 8;
+    uint64_t skip = deepMeld3 ? w2MeldSkip(suitTbl, honorTbl, v, b, p, hPeng, ctxPeng, openMelds+1, chiUsed, liveWall) : 0;
     float bestPengVal = NEG_INF;
     for (int d = 0; d < NUM_TILES; ++d) {
-        if (hPeng[d] == 0) continue;
+        if (hPeng[d] == 0 || (skip & (1ULL << d))) continue;
         hPeng[d]--;
         float val = NEG_INF;
         if (d == TILE_BAI) {
@@ -3193,7 +3670,8 @@ __device__ __noinline__ GpuAction decideResponsePeng(const uint64_t* __restrict_
             } else if (useV1Meld) {
                 if (!en.Baotou && en.MinShanten == 0 && en.MinBTShanten == 1 && (en.Jokers > 0 || b.Rem[TILE_BAI] > 0)) {
                     val = evalTenpai13_full(suitTbl, honorTbl, v, b, p, hPeng, en, openMelds + 1, chiUsed, liveWall);
-                } else if (h6Overlap && p.EnableV1MeldAtSh2 && !en.Baotou && en.MinShanten == 2) {
+                } else if (!en.Baotou && ((p.EnableV1MeldAtSh2 && en.MinShanten == 2) ||
+                           (deepMeld3 && en.MinShanten == 3))) {
                     val = evalV1(suitTbl, honorTbl, v, b, p, hPeng, openMelds + 1, chiUsed, liveWall);
                 } else {
                     val = evalV1Core(suitTbl, honorTbl, v, b, p, hPeng, en, openMelds + 1, chiUsed, liveWall);
@@ -3216,6 +3694,10 @@ __device__ __noinline__ GpuAction decideResponsePeng(const uint64_t* __restrict_
         if (val > bestPengVal) bestPengVal = val;
     }
 
+    if (p.EnableResponsePostMeldGang || p.EnableBaotouPostMeldGang) {
+        bestPengVal = fmaxf(bestPengVal, responsePostMeldGang(suitTbl, honorTbl, v, b, p, hPeng,
+                                                             MELD_PENG, target, target, eCur.Baotou, 0.0f));
+    }
     if (bestPengVal > bestVal + p.PengCallMargin && bestPengVal > chiFloor) {
         bestVal = bestPengVal;
         bestAct = {ACT_PENG, target, NO_TILE, NO_TILE};
@@ -3227,42 +3709,22 @@ __device__ __noinline__ GpuAction decideResponsePeng(const uint64_t* __restrict_
         for (int i = 0; i < 34; ++i) hGang[i] = v.Hand[i];
         hGang[target] -= 3;
         Hand13Eval eAfter = evalHand13(suitTbl, honorTbl, hGang, openMelds + 1);
-        bool allowMG = eAfter.Baotou || eAfter.MinShanten == 0;
-        if (allowMG && openMelds == 0 && eCur.QiduiShanten <= 1 && !eAfter.Baotou) allowMG = false;
-        if (allowMG) {
+        if (allowMingGang(eAfter, eCur, openMelds, v, p)) {
             int newChain = inOwnCircle ? (v.ChainCount + 1) : 1;
             int newPiao = inOwnCircle ? v.ChainPiao : 0;
             int remWall = liveWall - 1;
             HandSuitCtx ctxGang;
             buildHandSuitCtx(suitTbl, honorTbl, hGang, ctxGang);
             float mgVal = 0.0f, sumP = 0.0f;
-            if (eAfter.Baotou) {
-                for (int t = 0; t < NUM_TILES; ++t) {
-                    float pt = b.WallProb[t];
-                    if (pt <= 0.0f || hGang[t] >= 4) continue;
-                    HuResult hr = ctxEvalHuAfterDraw(suitTbl, honorTbl, ctxGang, hGang, t, openMelds + 1, newChain, newPiao, v.Config.YouCaiBiKao);
-                    mgVal += pt * beliefWinUtility(b, v, p, hr.Fan);
-                    sumP += pt;
-                }
-            } else {
-                for (int t = 0; t < NUM_TILES; ++t) {
-                    float pt = b.WallProb[t];
-                    if (pt <= 0.0f || hGang[t] >= 4) continue;
-                    float bestT = NEG_INF;
-                    HuResult hr = ctxEvalHuAfterDraw(suitTbl, honorTbl, ctxGang, hGang, t, openMelds + 1, newChain, newPiao, v.Config.YouCaiBiKao);
-                    if (hr.CanHu) bestT = beliefWinUtility(b, v, p, hr.Fan);
-                    if (!hr.CanHu || hr.Fan <= 2) {
-                        uint8_t h14[34];
-                        for (int i = 0; i < 34; ++i) h14[i] = hGang[i];
-                        h14[t]++;
-                        float dv = bestDiscardV0(suitTbl, honorTbl, v, b, p, h14, openMelds + 1, chiUsed, remWall);
-                        if (dv > bestT) bestT = dv;
-                    }
-                    mgVal += pt * bestT;
-                    sumP += pt;
-                }
+            for (int t = 0; t < NUM_TILES; ++t) {
+                float pt = b.WallProb[t];
+                if (pt <= 0.0f || hGang[t] >= 4) continue;
+                mgVal += pt * gangDrawValue(suitTbl, honorTbl, v, b, p, hGang, ctxGang, eAfter,
+                    openMelds + 1, chiUsed, newChain, newPiao, remWall, t, p.EnableFreeMingGang);
+                sumP += pt;
             }
             if (sumP > 0.0f) mgVal /= sumP;
+            if (!eAfter.Baotou && eAfter.MinShanten > 0) mgVal -= 0.15f * (float)imax(v.Config.BaseScore, 1);
             if (mgVal > bestVal + 0.15f && mgVal > chiFloor) {
                 bestAct = {ACT_MING_GANG, target, NO_TILE, NO_TILE};
             }
@@ -3272,7 +3734,7 @@ __device__ __noinline__ GpuAction decideResponsePeng(const uint64_t* __restrict_
 }
 
 __device__ __noinline__ GpuAction decideResponseChi(const uint64_t* __restrict__ suitTbl, const uint64_t* __restrict__ honorTbl,
-                                       const GpuView& v, const TableBelief& b, const GpuSolverParams& p) {
+                                       GpuView& v, TableBelief& b, const GpuSolverParams& p) {
     GpuAction passAct = {ACT_PASS, NO_TILE, NO_TILE, NO_TILE};
     if (viewRestricted(v) || v.LastDiscard == NO_TILE || v.LastDiscard == TILE_BAI || !tileIsSuited(v.LastDiscard)) return passAct;
     int openMelds = v.MeldCnt[v.Seat];
@@ -3293,7 +3755,7 @@ __device__ __noinline__ GpuAction decideResponseChi(const uint64_t* __restrict__
 }
 
 __device__ __noinline__ ChiChoice bestChiOption(const uint64_t* __restrict__ suitTbl, const uint64_t* __restrict__ honorTbl,
-        const GpuView& v, const TableBelief& b, const GpuSolverParams& p, int openMelds, int chiUsed, int liveWall, float passVal) {
+        GpuView& v, TableBelief& b, const GpuSolverParams& p, int openMelds, int chiUsed, int liveWall, float passVal) {
     const int target = v.LastDiscard;
     const bool inOwnCircle = v.CatchPlay && v.GodDiscarderSeat == v.Seat;
     const bool useV1Meld = p.EnableV1MeldDecision != 0;
@@ -3304,6 +3766,7 @@ __device__ __noinline__ ChiChoice bestChiOption(const uint64_t* __restrict__ sui
     bool preMeldBT = p.EnableMeldToPiao && v.Hand[TILE_BAI] >= 2 && eCur.Baotou;
     float chiQuotaPenalty = (chiUsed == 1) ? (0.5f * (float)imax(v.Config.BaseScore, 1)) : 0.0f;
 
+    const bool deepMeld3 = useV1Meld && p.EnableV1MeldAndPassAtSh3 && p.EnableV1Shanten3 && liveWall >= 8;
     for (int oi = 0; oi < 3; ++oi) {
         int c0, c1;
         if (!chiOptionAt(v.Hand, target, oi, c0, c1)) continue;
@@ -3313,9 +3776,10 @@ __device__ __noinline__ ChiChoice bestChiOption(const uint64_t* __restrict__ sui
         HandSuitCtx ctxChi;
         buildHandSuitCtx(suitTbl, honorTbl, hChi, ctxChi);
 
+        uint64_t skip = deepMeld3 ? w2MeldSkip(suitTbl, honorTbl, v, b, p, hChi, ctxChi, openMelds+1, chiUsed+1, liveWall) : 0;
         float bestOptVal = NEG_INF;
         for (int d = 0; d < NUM_TILES; ++d) {
-            if (hChi[d] == 0) continue;
+            if (hChi[d] == 0 || (skip & (1ULL << d))) continue;
             hChi[d]--;
             float val = NEG_INF;
             if (d == TILE_BAI) {
@@ -3338,7 +3802,8 @@ __device__ __noinline__ ChiChoice bestChiOption(const uint64_t* __restrict__ sui
                 } else if (useV1Meld) {
                     if (!en.Baotou && en.MinShanten == 0 && en.MinBTShanten == 1 && (en.Jokers > 0 || b.Rem[TILE_BAI] > 0)) {
                         val = evalTenpai13_full(suitTbl, honorTbl, v, b, p, hChi, en, openMelds + 1, chiUsed + 1, liveWall);
-                    } else if (p.EnablePassPengChiOption && upstreamPair(v) && p.EnableV1MeldAtSh2 && !en.Baotou && en.MinShanten == 2) {
+                    } else if (!en.Baotou && ((p.EnableV1MeldAtSh2 && en.MinShanten == 2) ||
+                               (deepMeld3 && en.MinShanten == 3))) {
                         val = evalV1(suitTbl, honorTbl, v, b, p, hChi, openMelds + 1, chiUsed + 1, liveWall);
                     } else {
                         val = evalV1Core(suitTbl, honorTbl, v, b, p, hChi, en, openMelds + 1, chiUsed + 1, liveWall);
@@ -3360,13 +3825,17 @@ __device__ __noinline__ ChiChoice bestChiOption(const uint64_t* __restrict__ sui
             hChi[d]++;
             if (val > bestOptVal) bestOptVal = val;
         }
+        if (p.EnableResponsePostMeldGang || p.EnableBaotouPostMeldGang) {
+            bestOptVal = fmaxf(bestOptVal, responsePostMeldGang(suitTbl, honorTbl, v, b, p, hChi,
+                                                               MELD_CHI, c0, c1, eCur.Baotou, chiQuotaPenalty));
+        }
         considerChi(best, bestOptVal, c0, c1, p.ChiCallMargin, exact);
     }
     return finishChi(best, passVal, p.ChiCallMargin, exact);
 }
 
 __device__ __noinline__ GpuAction solverDecide(const uint64_t* __restrict__ suitTbl, const uint64_t* __restrict__ honorTbl,
-                                  const GpuView& v, const GpuSolverParams& p) {
+                                  GpuView& v, const GpuSolverParams& p) {
     TableBelief b;
     buildBelief(v, p, b);
     if (v.Phase == 0) return decideDraw(suitTbl, honorTbl, v, b, p);
@@ -3570,7 +4039,7 @@ __device__ __noinline__ float evalTenpai13_full_warp(const uint64_t* __restrict_
     int stepOff = p.EnableNonHomogeneousHazard ? hazardOffset(v, liveWall) : 0;
     for (int k = 1; k <= T; ++k) {
         float surv, oppLoss;
-        turnRisk(b, p, stepOff + k - 1, false, surv, oppLoss);
+        turnRisk(b, p, stepOff + k - 1, liveWall-4*(k-1), false, surv, oppLoss);
         if (k < T) {
             val += reach * (surv * (sumWinVal + sumUpVal) - oppLoss);
             reach *= surv * (1.0f - pExit);
@@ -3594,7 +4063,7 @@ __device__ __noinline__ float evalBaotou13_d2_warp(const uint64_t* __restrict__ 
     const uint8_t* hand13 = ws.hand13;
     if (liveWall < 4) return beliefEndgameLoss(b, v, p, liveWall, frozen);
     float surv, oppLoss;
-    turnRisk(b, p, hazardOffset(v, liveWall), frozen, surv, oppLoss);
+    turnRisk(b, p, hazardOffset(v, liveWall), liveWall, frozen, surv, oppLoss);
     int nextWall = liveWall - 4;
     if (lane == 0) {
         buildHandSuitCtx(suitTbl, honorTbl, hand13, ws.ctx13);
@@ -3640,7 +4109,7 @@ __device__ __noinline__ float evalBaotou13_d2_warp(const uint64_t* __restrict__ 
 
 __device__ __noinline__ float evalGangEV_warp(const uint64_t* __restrict__ suitTbl, const uint64_t* __restrict__ honorTbl,
                                               WarpSolverShared& ws, const GpuSolverParams& p,
-                                              int gTile, bool isAnGang) {
+                                              int gTile, bool isAnGang, float chiQuotaPenalty = 0.0f, bool readyOnly = false) {
     const int lane = (int)threadIdx.x;
     const GpuView& v = ws.gv;
     const TableBelief& b = ws.b;
@@ -3658,7 +4127,7 @@ __device__ __noinline__ float evalGangEV_warp(const uint64_t* __restrict__ suitT
         Hand13Eval eAfter = evalHand13(suitTbl, honorTbl, ws.hand13, newOpenMelds);
         ws.curEval = eAfter;
         if (!eAfter.Baotou) {
-            if (!p.AllowFreeGang && eAfter.MinShanten > 0) {
+            if ((readyOnly || !p.AllowFreeGang) && eAfter.MinShanten > 0) {
                 ws.earlyDone = 1;
             } else if (isAnGang && openMelds == 0) {
                 int minQSh = 99;
@@ -3687,48 +4156,12 @@ __device__ __noinline__ float evalGangEV_warp(const uint64_t* __restrict__ suitT
     const uint8_t* hAfter = ws.hand13;
 
     float myExp = 0.0f, myP = 0.0f;
-    if (eAfter.Baotou) {
-        #pragma unroll 1
-        for (int t = lane; t < NUM_TILES; t += 32) {
-            float pt = b.WallProb[t];
-            if (pt <= 0.0f || hAfter[t] >= 4) continue;
-            HuResult hr = ctxEvalHuAfterDraw(suitTbl, honorTbl, ws.ctx13, hAfter, t, newOpenMelds, newChain, newPiao, v.Config.YouCaiBiKao);
-            float val = beliefWinUtility(b, v, p, hr.Fan);
-            if (remWall >= 4 && (t == TILE_BAI || hAfter[TILE_BAI] >= 2)) {
-                uint8_t h14[34];
-                for (int i = 0; i < 34; ++i) h14[i] = hAfter[i];
-                h14[t]++;
-                if (isPiaoDiscard(suitTbl, honorTbl, h14, true, newOpenMelds)) {
-                    h14[TILE_BAI]--;
-                    float pVal = evalBaotou13_d1(suitTbl, honorTbl, v, b, p, h14, newOpenMelds, newChain + 1, newPiao + 1, remWall, true, t == TILE_BAI);
-                    if (pVal > val) val = pVal;
-                }
-            }
-            myExp += pt * val;
-            myP += pt;
-        }
-        float expVal = warpSum(myExp);
-        float sumP = warpSum(myP);
-        return (sumP > 0.0f) ? (expVal / sumP) : expVal;
-    }
-
     #pragma unroll 1
     for (int t = lane; t < NUM_TILES; t += 32) {
         float pt = b.WallProb[t];
         if (pt <= 0.0f || hAfter[t] >= 4) continue;
-        float bestT = NEG_INF;
-        HuResult hr = ctxEvalHuAfterDraw(suitTbl, honorTbl, ws.ctx13, hAfter, t, newOpenMelds, newChain, newPiao, v.Config.YouCaiBiKao);
-        if (hr.CanHu) bestT = beliefWinUtility(b, v, p, hr.Fan);
-        if (!hr.CanHu || hr.Fan <= 2) {
-            uint8_t h14[34];
-            for (int i = 0; i < 34; ++i) h14[i] = hAfter[i];
-            h14[t]++;
-            float dv = (p.EnableExactGangEval && eAfter.MinShanten <= 1)
-                ? bestDiscardV1Core(suitTbl, honorTbl, v, b, p, h14, newOpenMelds, chiUsed, remWall)
-                : bestDiscardV0(suitTbl, honorTbl, v, b, p, h14, newOpenMelds, chiUsed, remWall);
-            if (dv > bestT) bestT = dv;
-        }
-        myExp += pt * bestT;
+        myExp += pt * gangDrawValue(suitTbl, honorTbl, v, b, p, hAfter, ws.ctx13, eAfter,
+                                    newOpenMelds, chiUsed, newChain, newPiao, remWall, t, true);
         myP += pt;
     }
     float expVal = warpSum(myExp);
@@ -3737,6 +4170,7 @@ __device__ __noinline__ float evalGangEV_warp(const uint64_t* __restrict__ suitT
     if (p.AllowFreeGang && !eAfter.Baotou && eAfter.MinShanten > 0) {
         if (!p.EnableExactGangEval || isAnGang) expVal -= 0.15f * (float)imax(v.Config.BaseScore, 1);
     }
+    if (!eAfter.Baotou && eAfter.MinShanten >= 2) expVal -= chiQuotaPenalty;
     return expVal;
 }
 
@@ -3763,7 +4197,7 @@ __device__ __noinline__ float evalV1_warp(const uint64_t* __restrict__ suitTbl, 
                 ws.earlyVal = beliefEndgameLoss(b, v, p, liveWall, false);
                 ws.earlyDone = 1;
             } else if (T == 1) {
-                ws.earlyVal = b.SurvTurn * beliefEndgameLoss(b, v, p, liveWall - 4, false) - b.OppLossTurn;
+                ws.earlyVal = homogeneousBackup(b,p,liveWall,beliefEndgameLoss(b,v,p,liveWall-4,false));
                 ws.earlyDone = 1;
             } else if (e.MinShanten > maxV1Sh) {
                 ws.earlyVal = evalAnalyticalV0(suitTbl, honorTbl, v, b, p, hand13, e, openMelds, chiUsed, liveWall);
@@ -3784,7 +4218,7 @@ __device__ __noinline__ float evalV1_warp(const uint64_t* __restrict__ suitTbl, 
                 bool qiduiProtected = p.S1ProtectQidui && checkQidui && e.QiduiShanten <= 2 &&
                                       (!p.SmartQiduiProtect || e.QiduiShanten <= e.StdShanten);
                 if (p.QiduiDisableAtJ1M0 && e.Jokers >= 1 && e.QiduiShanten >= 2) qiduiProtected = false;
-                if (p.EnableV1MeldBackup && e.MinShanten <= 2 && !qiduiProtected) {
+                if (p.EnableV1MeldBackup && (e.MinShanten <= 2 || (p.EnableS1AtSh3 && e.MinShanten == 3)) && !qiduiProtected) {
                     for (int t = 0; t < TILE_BAI; ++t) {
                         if (b.Rem[t] == 0 || b.WallProb[t] <= 0.0f) continue;
                         if (hand13[t] >= 2 || (chiUsed < MAX_CHI_MELDS && tileIsSuited(t) && hasChiOption(hand13, t))) {
@@ -3841,7 +4275,8 @@ __device__ __noinline__ float evalV1_warp(const uint64_t* __restrict__ suitTbl, 
         for (int d = 0; d < TILE_BAI; ++d) {
             if (workH[d] == 0 || d == t) continue;
             Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, workCtx, workH, d, openMelds);
-            bool imp = (en.MinShanten < e.MinShanten) ||
+            bool imp = (p.EnableBranchWiseDrawImp && branchGain(e, en, checkQidui)) ||
+                       (en.MinShanten < e.MinShanten) ||
                        (en.Baotou || en.MinBTShanten < e.MinBTShanten) ||
                        (checkQidui && (en.QiduiShanten < e.QiduiShanten || (allowQQuad && en.QiduiShanten == e.QiduiShanten && en.Quads > e.Quads)));
             bool sameImp = allowSame && en.MinShanten == e.MinShanten;
@@ -3874,7 +4309,8 @@ __device__ __noinline__ float evalV1_warp(const uint64_t* __restrict__ suitTbl, 
                 for (int d = 0; d < TILE_BAI; ++d) {
                     if (workH[d] == 0) continue;
                     Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, workCtx, workH, d, openMelds + 1);
-                    if (en.MinShanten < e.MinShanten || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
+                    if (((p.EnableBranchWiseS1Imp || (p.EnableS1AtSh3 && e.MinShanten == 3)) && branchGain(e, en, false)) ||
+                        en.MinShanten < e.MinShanten || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
                         workH[d]--;
                         float vn = evalV0WithEval(suitTbl, honorTbl, v, b, p, workH, en, openMelds + 1, chiUsed, nextWall);
                         workH[d]++;
@@ -3883,7 +4319,7 @@ __device__ __noinline__ float evalV1_warp(const uint64_t* __restrict__ suitTbl, 
                 }
                 workH[t] += 2;
                 if (bestM > expDraw) {
-                    float pm = fminf(0.24f, 3.0f * pt * mob * mScale);
+                    float pm = fminf(0.24f, 3.0f * pt * mob * b.TableSuitMob[tileSuit(t)] * mScale);
                     myPClaim += pm;
                     myClaimVal += pm * bestM;
                 }
@@ -3905,7 +4341,8 @@ __device__ __noinline__ float evalV1_warp(const uint64_t* __restrict__ suitTbl, 
                     for (int d = 0; d < TILE_BAI; ++d) {
                         if (workH[d] == 0) continue;
                         Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, workCtx, workH, d, openMelds + 1);
-                        if (en.MinShanten < e.MinShanten || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
+                        if (((p.EnableBranchWiseS1Imp || (p.EnableS1AtSh3 && e.MinShanten == 3)) && branchGain(e, en, false)) ||
+                            en.MinShanten < e.MinShanten || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
                             workH[d]--;
                             float vn = evalV0WithEval(suitTbl, honorTbl, v, b, p, workH, en, openMelds + 1, chiUsed + 1, nextWall);
                             workH[d]++;
@@ -3915,7 +4352,7 @@ __device__ __noinline__ float evalV1_warp(const uint64_t* __restrict__ suitTbl, 
                     workH[c0]++; workH[c1]++;
                 }
                 if (bestM > expDraw) {
-                    float pm = fminf(0.10f, pt * mob * mScale);
+                    float pm = fminf(0.10f, pt * mob * b.LeftSuitMob[tileSuit(t)] * mScale);
                     myPClaim += pm;
                     myClaimVal += pm * bestM;
                 }
@@ -3932,7 +4369,7 @@ __device__ __noinline__ float evalV1_warp(const uint64_t* __restrict__ suitTbl, 
             expNext = claimVal + (1.0f - pClaim) * expDraw;
         }
     }
-    return b.SurvTurn * expNext - b.OppLossTurn;
+    return homogeneousBackup(b,p,liveWall,expNext);
 }
 
 __device__ __noinline__ float evalV1Core_warp(const uint64_t* __restrict__ suitTbl, const uint64_t* __restrict__ honorTbl,
@@ -3965,7 +4402,7 @@ __device__ __noinline__ float evalV1Core_warp(const uint64_t* __restrict__ suitT
     }
     int T = liveWall / 4;
     if (T <= 0) return beliefEndgameLoss(b, v, p, liveWall, false);
-    if (T == 1) return b.SurvTurn * beliefEndgameLoss(b, v, p, liveWall - 4, false) - b.OppLossTurn;
+    if (T == 1) return homogeneousBackup(b,p,liveWall,beliefEndgameLoss(b,v,p,liveWall-4,false));
     if (e.MinShanten > 1) {
         if (lane == 0) ws.earlyVal = evalAnalyticalV0(suitTbl, honorTbl, v, b, p, hand13, e, openMelds, chiUsed, liveWall);
         __syncwarp();
@@ -4029,9 +4466,10 @@ __device__ __noinline__ float evalV1Core_warp(const uint64_t* __restrict__ suitT
         for (int d = 0; d < TILE_BAI; ++d) {
             if (workH[d] == 0 || d == t) continue;
             Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, workCtx, workH, d, openMelds);
-            bool imp = (en.MinShanten == 0) || (en.Baotou || en.MinBTShanten < e.MinBTShanten) ||
+            bool imp = (p.EnableBranchWiseDrawImp && branchGain(e, en, checkQidui)) ||
+                       (en.MinShanten == 0) || (en.Baotou || en.MinBTShanten < e.MinBTShanten) ||
                        (checkQidui && en.QiduiShanten < e.QiduiShanten);
-            if (!imp) continue;
+            if (!imp && !(p.SameShantenV1Core && !(checkQidui && e.QiduiShanten <= 2) && en.MinShanten == 1)) continue;
             workH[d]--;
             float vn = evalV0WithEval(suitTbl, honorTbl, v, b, p, workH, en, openMelds, chiUsed, nextWall);
             workH[d]++;
@@ -4060,7 +4498,8 @@ __device__ __noinline__ float evalV1Core_warp(const uint64_t* __restrict__ suitT
                 for (int d = 0; d < TILE_BAI; ++d) {
                     if (workH[d] == 0) continue;
                     Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, workCtx, workH, d, openMelds + 1);
-                    if (en.MinShanten == 0 || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
+                    if ((p.EnableBranchWiseS1Imp && branchGain(e, en, false)) ||
+                        en.MinShanten == 0 || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
                         workH[d]--;
                         float vn = evalV0WithEval(suitTbl, honorTbl, v, b, p, workH, en, openMelds + 1, chiUsed, nextWall);
                         workH[d]++;
@@ -4069,7 +4508,7 @@ __device__ __noinline__ float evalV1Core_warp(const uint64_t* __restrict__ suitT
                 }
                 workH[t] += 2;
                 if (bestM > expDraw) {
-                    float pm = fminf(0.24f, 3.0f * pt * mob * mScale);
+                    float pm = fminf(0.24f, 3.0f * pt * mob * b.TableSuitMob[tileSuit(t)] * mScale);
                     myPClaim += pm;
                     myClaimVal += pm * bestM;
                 }
@@ -4091,7 +4530,8 @@ __device__ __noinline__ float evalV1Core_warp(const uint64_t* __restrict__ suitT
                     for (int d = 0; d < TILE_BAI; ++d) {
                         if (workH[d] == 0) continue;
                         Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, workCtx, workH, d, openMelds + 1);
-                        if (en.MinShanten == 0 || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
+                        if ((p.EnableBranchWiseS1Imp && branchGain(e, en, false)) ||
+                            en.MinShanten == 0 || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
                             workH[d]--;
                             float vn = evalV0WithEval(suitTbl, honorTbl, v, b, p, workH, en, openMelds + 1, chiUsed + 1, nextWall);
                             workH[d]++;
@@ -4101,7 +4541,7 @@ __device__ __noinline__ float evalV1Core_warp(const uint64_t* __restrict__ suitT
                     workH[c0]++; workH[c1]++;
                 }
                 if (bestM > expDraw) {
-                    float pm = fminf(0.10f, pt * mob * mScale);
+                    float pm = fminf(0.10f, pt * mob * b.LeftSuitMob[tileSuit(t)] * mScale);
                     myPClaim += pm;
                     myClaimVal += pm * bestM;
                 }
@@ -4119,7 +4559,7 @@ __device__ __noinline__ float evalV1Core_warp(const uint64_t* __restrict__ suitT
         }
     }
     float surv, oppLoss;
-    turnRisk(b, p, hazardOffset(v, liveWall), false, surv, oppLoss);
+    turnRisk(b, p, hazardOffset(v, liveWall), liveWall, false, surv, oppLoss);
     return surv * expNext - oppLoss;
 }
 
@@ -4205,7 +4645,8 @@ __device__ __noinline__ float evalExactV2AtSh_warp(const uint64_t* __restrict__ 
                 for (int d = 0; d < TILE_BAI; ++d) {
                     if (workH[d] == 0) continue;
                     Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, workCtx, workH, d, openMelds + 1);
-                    if (en.MinShanten < targetSh || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
+                    if ((p.EnableBranchWiseS1Imp && branchGain(e, en, false)) ||
+                        en.MinShanten < targetSh || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
                         workH[d]--;
                         float v0 = evalV0WithEval(suitTbl, honorTbl, v, b, p, workH, en, openMelds + 1, chiUsed, nextWall);
                         workH[d]++;
@@ -4217,7 +4658,7 @@ __device__ __noinline__ float evalExactV2AtSh_warp(const uint64_t* __restrict__ 
                     float v1 = evalV1(suitTbl, honorTbl, v, b, p, workH, openMelds + 1, chiUsed, nextWall);
                     workH[bestMD]++;
                     if (v1 > expDraw) {
-                        float pm = fminf(0.24f, 3.0f * pt * mob * mScale);
+                        float pm = fminf(0.24f, 3.0f * pt * mob * b.TableSuitMob[tileSuit(t)] * mScale);
                         myPClaim += pm;
                         myClaimVal += pm * v1;
                     }
@@ -4243,7 +4684,8 @@ __device__ __noinline__ float evalExactV2AtSh_warp(const uint64_t* __restrict__ 
                     for (int d = 0; d < TILE_BAI; ++d) {
                         if (workH[d] == 0) continue;
                         Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, workCtx, workH, d, openMelds + 1);
-                        if (en.MinShanten < targetSh || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
+                        if ((p.EnableBranchWiseS1Imp && branchGain(e, en, false)) ||
+                            en.MinShanten < targetSh || en.Baotou || en.MinBTShanten < e.MinBTShanten) {
                             workH[d]--;
                             float v0 = evalV0WithEval(suitTbl, honorTbl, v, b, p, workH, en, openMelds + 1, chiUsed + 1, nextWall);
                             workH[d]++;
@@ -4259,7 +4701,7 @@ __device__ __noinline__ float evalExactV2AtSh_warp(const uint64_t* __restrict__ 
                     workH[c0]++; workH[c1]++;
                 }
                 if (bestM > expDraw) {
-                    float pm = fminf(0.10f, pt * mob * mScale);
+                    float pm = fminf(0.10f, pt * mob * b.LeftSuitMob[tileSuit(t)] * mScale);
                     myPClaim += pm;
                     myClaimVal += pm * bestM;
                 }
@@ -4276,7 +4718,7 @@ __device__ __noinline__ float evalExactV2AtSh_warp(const uint64_t* __restrict__ 
             expNext = claimVal + (1.0f - pClaim) * expDraw;
         }
     }
-    return b.SurvTurn * expNext - b.OppLossTurn;
+    return homogeneousBackup(b,p,liveWall,expNext);
 }
 
 __device__ __noinline__ float evalImmediateDraw_warp(const uint64_t* __restrict__ suitTbl, const uint64_t* __restrict__ honorTbl,
@@ -4324,7 +4766,11 @@ __device__ __noinline__ float evalImmediateDraw_warp(const uint64_t* __restrict_
     }
 
     float passScale = p.UsePassSh1S1Scale && e.MinShanten == 1 ? fmaxf(0.0f, p.PassSh1S1Scale) : -1.0f;
-    float baseNoImp = useV1 ? evalV1Core_warp(suitTbl, honorTbl, ws, p, e, openMelds, chiUsed, remAfterDraw, passScale)
+    const bool deepPassSh2 = useV1 && p.EnablePassV1AtSh2 && p.EnableV1MeldAtSh2;
+    const bool deepPassSh3 = useV1 && p.EnableV1MeldAndPassAtSh3 && p.EnableV1Shanten3;
+    float baseNoImp = ((deepPassSh2 && e.MinShanten == 2) || (deepPassSh3 && e.MinShanten == 3))
+                      ? evalV1_warp(suitTbl, honorTbl, ws, p, openMelds, chiUsed, remAfterDraw)
+                      : useV1 ? evalV1Core_warp(suitTbl, honorTbl, ws, p, e, openMelds, chiUsed, remAfterDraw, passScale)
                             : (lane == 0 ? (ws.earlyVal = evalV0WithEval(suitTbl, honorTbl, v, b, p, hand13, e, openMelds, chiUsed, remAfterDraw)) : 0.0f);
     if (!useV1) {
         __syncwarp();
@@ -4399,7 +4845,7 @@ __device__ __noinline__ float evalImmediateDraw_warp(const uint64_t* __restrict_
         } else {
             workH[t]++;
             ctxWithTileAdded(suitTbl, honorTbl, ws.ctx13, hand13, t, workCtx);
-            if (useV1 && e.MinShanten == 2) {
+            if (useV1 && (e.MinShanten == 2 || (deepPassSh2 && e.MinShanten == 3) || (deepPassSh3 && e.MinShanten == 4))) {
                 int bestD = -1;
                 float bestV0 = NEG_INF;
                 Hand13Eval bestEv;
@@ -4407,7 +4853,8 @@ __device__ __noinline__ float evalImmediateDraw_warp(const uint64_t* __restrict_
                 for (int d = 0; d < TILE_BAI; ++d) {
                     if (workH[d] == 0 || d == t) continue;
                     Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, workCtx, workH, d, openMelds);
-                    bool imp = (en.MinShanten < e.MinShanten) || (en.Baotou || en.MinBTShanten < e.MinBTShanten) ||
+                    bool imp = (p.EnableBranchWiseDrawImp && branchGain(e, en, checkQidui)) ||
+                               (en.MinShanten < e.MinShanten) || (en.Baotou || en.MinBTShanten < e.MinBTShanten) ||
                                (checkQidui && en.QiduiShanten < e.QiduiShanten);
                     if (!imp) continue;
                     workH[d]--;
@@ -4417,7 +4864,10 @@ __device__ __noinline__ float evalImmediateDraw_warp(const uint64_t* __restrict_
                 }
                 if (bestD >= 0) {
                     workH[bestD]--;
-                    float vNext = evalV1Core(suitTbl, honorTbl, v, b, p, workH, bestEv, openMelds, chiUsed, remAfterDraw);
+                    float vNext = !bestEv.Baotou && ((deepPassSh2 && bestEv.MinShanten == 2) ||
+                        (deepPassSh3 && e.MinShanten == 4 && bestEv.MinShanten == 3))
+                        ? evalV1(suitTbl, honorTbl, v, b, p, workH, openMelds, chiUsed, remAfterDraw)
+                        : evalV1Core(suitTbl, honorTbl, v, b, p, workH, bestEv, openMelds, chiUsed, remAfterDraw);
                     workH[bestD]++;
                     if (vNext > val) val = vNext;
                 }
@@ -4426,7 +4876,8 @@ __device__ __noinline__ float evalImmediateDraw_warp(const uint64_t* __restrict_
                 for (int d = 0; d < TILE_BAI; ++d) {
                     if (workH[d] == 0 || d == t) continue;
                     Hand13Eval en = ctxEvalAfterDiscard(suitTbl, honorTbl, workCtx, workH, d, openMelds);
-                    bool imp = (en.MinShanten < e.MinShanten) || (en.Baotou || en.MinBTShanten < e.MinBTShanten) ||
+                    bool imp = (p.EnableBranchWiseDrawImp && branchGain(e, en, checkQidui)) ||
+                               (en.MinShanten < e.MinShanten) || (en.Baotou || en.MinBTShanten < e.MinBTShanten) ||
                                (checkQidui && (en.QiduiShanten < e.QiduiShanten || (allowQQuad && en.QiduiShanten == e.QiduiShanten && en.Quads > e.Quads)));
                     bool sameImp = allowSame && en.MinShanten == e.MinShanten;
                     if (!imp && !sameImp) continue;
@@ -4740,6 +5191,60 @@ __device__ __noinline__ void decideDraw_warp(const uint64_t* __restrict__ suitTb
 __device__ __noinline__ ChiChoice bestChiOption_warp(const uint64_t* __restrict__ suitTbl, const uint64_t* __restrict__ honorTbl,
         WarpSolverShared& ws, const GpuSolverParams& p, int openMelds, int chiUsed, int liveWall, float passVal);
 
+__device__ __noinline__ float responsePostMeldGang_warp(const uint64_t* suitTbl, const uint64_t* honorTbl,
+        WarpSolverShared& ws, const GpuSolverParams& p, const uint8_t* h,
+        int kind, int c0, int c1, bool wasBT, float chiQuotaPenalty) {
+    uint64_t mask = postGangMask(ws.gv, p, h, kind);
+    if (!mask) return NEG_INF;
+    int from = postClaimSource(ws.gv, kind);
+    if (from < 0) return NEG_INF;
+    const int lane = (int)threadIdx.x;
+    ClaimUndo u;
+    __syncwarp();
+    if (lane == 0) {
+        u = applyResponseClaim(ws.gv, kind, c0, c1, wasBT, from);
+        if (!p.EnableBaotouPostMeldGang) buildBelief(ws.gv, p, ws.b);
+    }
+    __syncwarp();
+    float best = NEG_INF;
+    for (; mask; mask &= mask - 1) {
+        int g = __ffsll(mask) - 1;
+        best = fmaxf(best, evalGangEV_warp(suitTbl, honorTbl, ws, p, g, h[g] == 4, chiQuotaPenalty, p.EnableBaotouPostMeldGang));
+        __syncwarp();
+    }
+    if (lane == 0) {
+        undoResponseClaim(ws.gv, u, c0, c1);
+        if (!p.EnableBaotouPostMeldGang) buildBelief(ws.gv, p, ws.b);
+    }
+    __syncwarp();
+    return best;
+}
+
+__device__ __noinline__ uint64_t w2MeldSkip_warp(const uint64_t* __restrict__ suitTbl, const uint64_t* __restrict__ honorTbl,
+        WarpSolverShared& ws, const GpuSolverParams& p, const uint8_t* h, int open, int chi, int wall) {
+    const int lane = (int)threadIdx.x;
+    float low = NEG_INF, high = NEG_INF;
+    for (int d = lane; d < TILE_BAI; d += 32) {
+        if (!h[d]) continue;
+        Hand13Eval e = ws.candEval[d];
+        if (e.Baotou || e.MinShanten != 3) continue;
+        uint8_t child[34];
+        for (int i = 0; i < NUM_TILES; ++i) child[i] = h[i];
+        --child[d];
+        float v0 = evalV0WithEval(suitTbl, honorTbl, ws.gv, ws.b, p, child, e, open, chi, wall);
+        if (d < 32) low = v0; else high = v0;
+    }
+    // All lanes visit the same candidates in tile order. Keep their V0s in
+    // registers, so nested warp V1 calls can immediately reuse shared scratch.
+    W2MeldPicks picks = {0, -1, -1, NEG_INF, NEG_INF};
+    for (int d = 0; d < TILE_BAI; ++d) {
+        if (!h[d] || ws.candEval[d].Baotou || ws.candEval[d].MinShanten != 3) continue;
+        float v0 = __shfl_sync(0xffffffffu, d < 32 ? low : high, d & 31);
+        w2Consider(p, picks, d, v0);
+    }
+    return w2Skipped(picks);
+}
+
 __device__ __noinline__ void decideResponsePeng_warp(const uint64_t* __restrict__ suitTbl, const uint64_t* __restrict__ honorTbl,
                                                      WarpSolverShared& ws, const GpuSolverParams& p) {
     const int lane = (int)threadIdx.x;
@@ -4764,9 +5269,10 @@ __device__ __noinline__ void decideResponsePeng_warp(const uint64_t* __restrict_
     float survBeforeMe = 1.0f, lossBeforeMe = 0.0f;
     for (int step = 1; step <= oppDrawsBeforeMe; ++step) {
         int o = (v.LastDiscardSeat + step) & 3;
-        float lam = inOwnCircle ? b.OppFrozenLambda[o] : b.OppLambda[o];
-        float lossCost = (p.EnableMeldEvalConsistency || p.EnableExactCompetingRisk) ? beliefOppLossCost(b, v, p, o, b.OppExpFan[o])
-                                                     : (b.LossMult[o] * b.OppExpFan[o]);
+        float lam, fan;
+        opponentDrawRisk(b,(v.LastDiscardSeat+1)&3,o,liveWall,inOwnCircle,lam,fan);
+        float lossCost = (p.EnableMeldEvalConsistency || p.EnableExactCompetingRisk) ? beliefOppLossCost(b, v, p, o, fan)
+                                                                                   : (b.LossMult[o] * fan);
         lossBeforeMe += survBeforeMe * lam * lossCost;
         survBeforeMe *= (1.0f - lam);
     }
@@ -4813,10 +5319,12 @@ __device__ __noinline__ void decideResponsePeng_warp(const uint64_t* __restrict_
     }
     __syncwarp();
 
+    const bool deepMeld3 = useV1Meld && p.EnableV1MeldAndPassAtSh3 && p.EnableV1Shanten3 && liveWall >= 8;
+    uint64_t skip = deepMeld3 ? w2MeldSkip_warp(suitTbl, honorTbl, ws, p, hPengBase, openMelds+1, chiUsed, liveWall) : 0;
     float bestPengVal = NEG_INF;
     #pragma unroll 1
     for (int d = 0; d < NUM_TILES; ++d) {
-        if (hPengBase[d] == 0) continue;
+        if (hPengBase[d] == 0 || (skip & (1ULL << d))) continue;
         if (lane == 0) {
             for (int i = 0; i < 34; ++i) ws.hand13[i] = hPengBase[i];
             ws.hand13[d]--;
@@ -4842,7 +5350,8 @@ __device__ __noinline__ void decideResponsePeng_warp(const uint64_t* __restrict_
             } else if (useV1Meld) {
                 if (!en.Baotou && en.MinShanten == 0 && en.MinBTShanten == 1 && (en.Jokers > 0 || b.Rem[TILE_BAI] > 0)) {
                     val = evalTenpai13_full_warp(suitTbl, honorTbl, ws, p, en, openMelds + 1, chiUsed, liveWall);
-                } else if (p.EnableV1MeldAtSh2 && !en.Baotou && en.MinShanten == 2) {
+                } else if (!en.Baotou && ((p.EnableV1MeldAtSh2 && en.MinShanten == 2) ||
+                           (deepMeld3 && en.MinShanten == 3))) {
                     val = evalV1_warp(suitTbl, honorTbl, ws, p, openMelds + 1, chiUsed, liveWall);
                 } else {
                     val = evalV1Core_warp(suitTbl, honorTbl, ws, p, en, openMelds + 1, chiUsed, liveWall);
@@ -4865,6 +5374,10 @@ __device__ __noinline__ void decideResponsePeng_warp(const uint64_t* __restrict_
         if (val > bestPengVal) bestPengVal = val;
     }
 
+    if (p.EnableResponsePostMeldGang || p.EnableBaotouPostMeldGang) {
+        bestPengVal = fmaxf(bestPengVal, responsePostMeldGang_warp(suitTbl, honorTbl, ws, p, hPengBase,
+                                                                  MELD_PENG, target, target, eCur.Baotou, 0.0f));
+    }
     if (bestPengVal > bestVal + p.PengCallMargin && bestPengVal > chiFloor) {
         bestVal = bestPengVal;
         bestAct = {ACT_PENG, target, NO_TILE, NO_TILE};
@@ -4876,8 +5389,7 @@ __device__ __noinline__ void decideResponsePeng_warp(const uint64_t* __restrict_
             ws.hand13[target] -= 3;
             Hand13Eval eAfter = evalHand13(suitTbl, honorTbl, ws.hand13, openMelds + 1);
             ws.curEval = eAfter;
-            bool allowMG = eAfter.Baotou || eAfter.MinShanten == 0;
-            if (allowMG && openMelds == 0 && eCur.QiduiShanten <= 1 && !eAfter.Baotou) allowMG = false;
+            bool allowMG = allowMingGang(eAfter, eCur, openMelds, v, p);
             ws.earlyDone = allowMG ? 1 : 0;
             if (allowMG) buildHandSuitCtx(suitTbl, honorTbl, ws.hand13, ws.ctx13);
         }
@@ -4892,26 +5404,14 @@ __device__ __noinline__ void decideResponsePeng_warp(const uint64_t* __restrict_
             for (int t = lane; t < NUM_TILES; t += 32) {
                 float pt = b.WallProb[t];
                 if (pt <= 0.0f || ws.hand13[t] >= 4) continue;
-                HuResult hr = ctxEvalHuAfterDraw(suitTbl, honorTbl, ws.ctx13, ws.hand13, t, openMelds + 1, newChain, newPiao, v.Config.YouCaiBiKao);
-                if (eAfter.Baotou) {
-                    myMG += pt * beliefWinUtility(b, v, p, hr.Fan);
-                    myP += pt;
-                } else {
-                    float bestT = hr.CanHu ? beliefWinUtility(b, v, p, hr.Fan) : NEG_INF;
-                    if (!hr.CanHu || hr.Fan <= 2) {
-                        uint8_t h14[34];
-                        for (int i = 0; i < 34; ++i) h14[i] = ws.hand13[i];
-                        h14[t]++;
-                        float dv = bestDiscardV0(suitTbl, honorTbl, v, b, p, h14, openMelds + 1, chiUsed, remWall);
-                        if (dv > bestT) bestT = dv;
-                    }
-                    myMG += pt * bestT;
-                    myP += pt;
-                }
+                myMG += pt * gangDrawValue(suitTbl, honorTbl, v, b, p, ws.hand13, ws.ctx13, eAfter,
+                    openMelds + 1, chiUsed, newChain, newPiao, remWall, t, p.EnableFreeMingGang);
+                myP += pt;
             }
             float mgVal = warpSum(myMG);
             float sumP = warpSum(myP);
             if (sumP > 0.0f) mgVal /= sumP;
+            if (!eAfter.Baotou && eAfter.MinShanten > 0) mgVal -= 0.15f * (float)imax(v.Config.BaseScore, 1);
             if (mgVal > bestVal + 0.15f && mgVal > chiFloor) {
                 bestAct = {ACT_MING_GANG, target, NO_TILE, NO_TILE};
             }
@@ -4924,7 +5424,6 @@ __device__ __noinline__ void decideResponseChi_warp(const uint64_t* __restrict__
                                                     WarpSolverShared& ws, const GpuSolverParams& p) {
     const int lane = (int)threadIdx.x;
     const GpuView& v = ws.gv;
-    const TableBelief& b = ws.b;
     GpuAction passAct = {ACT_PASS, NO_TILE, NO_TILE, NO_TILE};
     if (viewRestricted(v) || v.LastDiscard == NO_TILE || v.LastDiscard == TILE_BAI || !tileIsSuited(v.LastDiscard)) {
         if (lane == 0) ws.outAct = passAct;
@@ -4982,6 +5481,7 @@ __device__ __noinline__ ChiChoice bestChiOption_warp(const uint64_t* __restrict_
     bool preMeldBT = p.EnableMeldToPiao && v.Hand[TILE_BAI] >= 2 && eCur.Baotou;
     float chiQuotaPenalty = (chiUsed == 1) ? (0.5f * (float)imax(v.Config.BaseScore, 1)) : 0.0f;
 
+    const bool deepMeld3 = useV1Meld && p.EnableV1MeldAndPassAtSh3 && p.EnableV1Shanten3 && liveWall >= 8;
     #pragma unroll 1
     for (int oi = 0; oi < 3; ++oi) {
         int c0, c1;
@@ -5001,10 +5501,11 @@ __device__ __noinline__ ChiChoice bestChiOption_warp(const uint64_t* __restrict_
         }
         __syncwarp();
 
+        uint64_t skip = deepMeld3 ? w2MeldSkip_warp(suitTbl, honorTbl, ws, p, hChiBase, openMelds+1, chiUsed+1, liveWall) : 0;
         float bestOptVal = NEG_INF;
         #pragma unroll 1
         for (int d = 0; d < NUM_TILES; ++d) {
-            if (hChiBase[d] == 0) continue;
+            if (hChiBase[d] == 0 || (skip & (1ULL << d))) continue;
             if (lane == 0) {
                 for (int i = 0; i < 34; ++i) ws.hand13[i] = hChiBase[i];
                 ws.hand13[d]--;
@@ -5030,7 +5531,8 @@ __device__ __noinline__ ChiChoice bestChiOption_warp(const uint64_t* __restrict_
                 } else if (useV1Meld) {
                     if (!en.Baotou && en.MinShanten == 0 && en.MinBTShanten == 1 && (en.Jokers > 0 || b.Rem[TILE_BAI] > 0)) {
                         val = evalTenpai13_full_warp(suitTbl, honorTbl, ws, p, en, openMelds + 1, chiUsed + 1, liveWall);
-                    } else if (p.EnableV1MeldAtSh2 && !en.Baotou && en.MinShanten == 2) {
+                    } else if (!en.Baotou && ((p.EnableV1MeldAtSh2 && en.MinShanten == 2) ||
+                               (deepMeld3 && en.MinShanten == 3))) {
                         val = evalV1_warp(suitTbl, honorTbl, ws, p, openMelds + 1, chiUsed + 1, liveWall);
                     } else {
                         val = evalV1Core_warp(suitTbl, honorTbl, ws, p, en, openMelds + 1, chiUsed + 1, liveWall, -1.0f, nOptions > 1);
@@ -5052,6 +5554,10 @@ __device__ __noinline__ ChiChoice bestChiOption_warp(const uint64_t* __restrict_
                 }
             }
             if (val > bestOptVal) bestOptVal = val;
+        }
+        if (p.EnableResponsePostMeldGang || p.EnableBaotouPostMeldGang) {
+            bestOptVal = fmaxf(bestOptVal, responsePostMeldGang_warp(suitTbl, honorTbl, ws, p, hChiBase,
+                                                                    MELD_CHI, c0, c1, eCur.Baotou, chiQuotaPenalty));
         }
         considerChi(best, bestOptVal, c0, c1, p.ChiCallMargin, exact);
     }

@@ -105,15 +105,25 @@ type GodState struct {
 	Baotou           bool `json:"baotou"`
 	ChainCount       int  `json:"chain_count"`
 	CatchPlay        bool `json:"catch_play"`
+	CatchPlayKnown   bool `json:"-"`
 	GodDiscarderSeat int  `json:"god_discarder_seat"`
 }
 
 func (g *GodState) UnmarshalJSON(data []byte) error {
+	// Missing/null catch_play is not proof of an unrestricted board. Keep
+	// the legacy bool's value, but expose presence to evidence-based readers.
 	// Missing/null god_discarder_seat must never point to seat zero.
 	type wire GodState
 	v := wire{GodDiscarderSeat: -1}
-	if err := json.Unmarshal(data, &v); err != nil {
+	fields := struct {
+		*wire
+		CatchPlay *bool `json:"catch_play"`
+	}{wire: &v}
+	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
+	}
+	if fields.CatchPlay != nil {
+		v.CatchPlay, v.CatchPlayKnown = *fields.CatchPlay, true
 	}
 	*g = GodState(v)
 	return nil
@@ -144,12 +154,25 @@ func (s *Snapshot) UnmarshalJSON(data []byte) error {
 	v := wire{Seat: -1, Turn: -1, Dealer: -1}
 	board := struct {
 		*wire
-		Scores []*int `json:"scores"`
+		Scores          []*int `json:"scores"`
+		RespondingSeats []*int `json:"responding_seats"`
 	}{wire: &v}
 	if err := json.Unmarshal(data, &board); err != nil {
 		return err
 	}
 	v.Scores = completeScores(board.Scores)
+	if board.RespondingSeats != nil && len(board.RespondingSeats) <= 4 {
+		v.RespondingSeats = make([]int, 0, len(board.RespondingSeats))
+		var seen [4]bool
+		for _, seat := range board.RespondingSeats {
+			if seat == nil || *seat < 0 || *seat > 3 || seen[*seat] {
+				v.RespondingSeats = nil
+				break
+			}
+			seen[*seat] = true
+			v.RespondingSeats = append(v.RespondingSeats, *seat)
+		}
+	}
 	*s = Snapshot(v)
 	return nil
 }

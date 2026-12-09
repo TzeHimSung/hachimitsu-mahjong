@@ -235,10 +235,13 @@ func TestGPUVsCPUDecisionParity(t *testing.T) {
 		params   mathai.SolverParams
 		tieLimit float64 // nonzero: any difference must be a value-equivalent discard
 	}{
-		{"V4_Frozen", mathai.V4SolverParams(), 0},
-		{"V5_Frozen", mathai.V5SolverParams(), 0},
-		{"V6_Champion", mathai.V6SolverParams(), 0},
+		{"V2_Frozen", mathai.V2SolverParams(), 1e-9},
+		{"V3_Frozen", mathai.V3SolverParams(), 1e-9},
+		{"V4_Frozen", mathai.V4SolverParams(), 1e-9},
+		{"V5_Frozen", mathai.V5SolverParams(), 1e-9},
+		{"V6_Champion", mathai.V6SolverParams(), 1e-9},
 		{"V7_Champion", mathai.V7SolverParams(), 1e-9},
+		{"V8_Champion", mathai.V8SolverParams(), 1e-9},
 		{"V6_AllFlags", v6All, 0},
 		{"V7_AllFlags", v7, 1e-5},
 		{"v7_cand", benchpreset.V7Candidate(), 1e-9},

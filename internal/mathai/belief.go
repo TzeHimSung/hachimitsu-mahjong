@@ -41,21 +41,23 @@ func (v *GameView) Restricted() bool {
 
 // TableBelief encapsulates the analytical Bayesian inference derived purely from GameView.
 type TableBelief struct {
-	Rem               Counts      // exact remaining unseen copies of each tile (0..4)
-	TotalUnseen       int         // sum(Rem)
-	WallProb          [34]float64 // Bayesian probability that next wall draw is tile t
-	ExpOppJokers      float64     // Bayesian expected number of unseen 白板 already held by opponents
-	OppLambda         [4]float64  // per-turn zimo hazard rate per seat (0 for self)
-	OppFrozenLambda   [4]float64  // per-turn zimo hazard during MY 抓打圈
-	OppExpFan         [4]float64  // expected winning fan per opponent
-	OppHandSize       [4]int      // closed tile count per opponent
-	OppDiscardedTile  [4][34]bool // whether seat o has already discarded tile t
-	OppDiscardedEarly [4][34]bool // whether seat o discarded tile t within first 4 discards (idx < 4)
-	SelfPassedAge     [34]int8    // turns since v.Seat discarded tile t (-1 if never)
-	GlobalPassedAge   [34]int8    // min turns since any seat discarded tile t (-1 if never)
-	OtherPassedAge    [4][34]int8 // min turns since any seat s != o discarded tile t (-1 if never)
-	OppExpJokersSeat  [4]float64  // per-seat Bayesian expected unseen 白板 held
-	OppLateMidCuts    [4]int      // middle tiles (3..7) cut in opponent's last 3 discards
+	Rem               Counts        // exact remaining unseen copies of each tile (0..4)
+	TotalUnseen       int           // sum(Rem)
+	WallProb          [34]float64   // Bayesian probability that next wall draw is tile t
+	ExpOppJokers      float64       // Bayesian expected number of unseen 白板 already held by opponents
+	OppLambda         [4]float64    // per-turn zimo hazard rate per seat (0 for self)
+	OppFrozenLambda   [4]float64    // per-turn zimo hazard during MY 抓打圈
+	OppExpFan         [4]float64    // expected winning fan per opponent
+	oppFrozenFanDelta [4]float64    // ordinary fan probes do not also retune prospective frozen payouts
+	bare              *bareRotation // only allocated for an observable, non-circle-owner bare opponent
+	OppHandSize       [4]int        // closed tile count per opponent
+	OppDiscardedTile  [4][34]bool   // whether seat o has already discarded tile t
+	OppDiscardedEarly [4][34]bool   // whether seat o discarded tile t within first 4 discards (idx < 4)
+	SelfPassedAge     [34]int8      // turns since v.Seat discarded tile t (-1 if never)
+	GlobalPassedAge   [34]int8      // min turns since any seat discarded tile t (-1 if never)
+	OtherPassedAge    [4][34]int8   // min turns since any seat s != o discarded tile t (-1 if never)
+	OppExpJokersSeat  [4]float64    // per-seat Bayesian expected unseen 白板 held
+	OppLateMidCuts    [4]int        // middle tiles (3..7) cut in opponent's last 3 discards
 	OppSuitWeight     [4][4]float64
 	LeftSuitMob       [4]float64  // 上家 river-inferred discard mobility per suit (for our Chi!)
 	TableSuitMob      [4]float64  // 3-opponent river-inferred discard mobility per suit (for our Peng!)
@@ -379,8 +381,47 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 			}
 		}
 	}
+	var bare meld4Posterior
+	if p.EnableExactMeld4Belief {
+		singles, mask := 0, uint8(0)
+		for s, h := range b.OppHandSize {
+			if h == 1 {
+				singles++
+				if !v.CatchPlay || v.GodDiscarderSeat != s {
+					mask |= 1 << s
+				}
+			}
+		}
+		if mask != 0 {
+			bare = meld4Stock(&b.Rem, v.WallRemaining, totalOppHand, totalOppDiscards, singles)
+			b.bare = &bareRotation{mask: mask, rootLive: v.LiveWall()}
+			b.bare.populate(&b.Rem, v.WallRemaining, totalOppHand, totalOppDiscards, singles, v.Config.YouCaiBiKao, bare)
+			// Opponents' bare nonwhite pairs use exchangeability. Our own draw
+			// model retains its existing public river weights conditional on nonwhite.
+			j := int(b.Rem[TileBai])
+			b.ExpOppJokers = float64(j) - float64(v.WallRemaining)*bare.wall
+			for s, h := range b.OppHandSize {
+				switch {
+				case h == 1:
+					b.OppExpJokersSeat[s] = bare.held
+				case h > 1:
+					b.OppExpJokersSeat[s] = bare.otherPerSlot * float64(h)
+				}
+			}
+			if delta := b.WallProb[TileBai]; j > 0 && delta != bare.wall {
+				if delta < 1 {
+					scale := (1 - bare.wall) / (1 - delta)
+					for t := range TileBai {
+						b.WallProb[t] *= scale
+					}
+				}
+				b.WallProb[TileBai] = bare.wall
+			}
+		}
+	}
 	b.SurvTurn = 1.0
 	b.SurvFrozen = 1.0
+	ordered := p.EnableExactCompetingRisk || b.bare != nil && b.bare.mask&(b.bare.mask-1) != 0
 
 	// State saved per opponent for V5-H5 non-homogeneous future hazard projection.
 	var (
@@ -393,11 +434,13 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 		nhMCnt        [4]int
 		nhDCnt        [4]int
 		nhActivePiao  [4]bool
+		nhBare        [4]bool
+		nhLive50      [4]bool
 	)
 
 	for i := range 4 {
 		s := i
-		if p.EnableExactCompetingRisk {
+		if ordered {
 			s = (v.Seat + i) % 4
 		}
 		if s == v.Seat {
@@ -569,6 +612,12 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 			nhBaseEffProg[s] = float64(dCnt) + 2.75*float64(mCnt) + 1.1*perOppJokers + riverSignal
 			nhMCnt[s] = mCnt
 			nhDCnt[s] = dCnt
+		} else if p.EnableExactMeld4Belief && mCnt >= 4 {
+			lam, fan = bare.risk(v.Config.YouCaiBiKao, v.LiveWall())
+			// Forced tsumogiri cannot break an existing wait. A double-white
+			// draw can still legally piao while discarding the just-drawn white.
+			lamF = lam
+			nhBare[s] = true
 		} else {
 			// Analytical competing-risks progression calibrated to 136-tile Hangzhou Mahjong:
 			// Average opening shanten ~3.1; each draw advances ~0.26 shanten, each open meld ~0.85.
@@ -676,9 +725,25 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 			if fanPerJ <= 0 {
 				fanPerJ = 0.65
 			}
-			fan = (fanBase + fanPerJ*perOppJokers) * (1.0 + 0.45*float64(gCnt))
+			ordinary := !v.CatchPlay && oppBaiDiscards[s] == 0
+			historical, closed := 1.0+0.45*float64(gCnt), .20
+			fan = (fanBase + fanPerJ*perOppJokers) * historical
+			if ordinary && (p.DisableHistoricalGangFanTax || (mCnt < 4 && p.CalibrateLive50Fan)) {
+				legacy := fan
+				if p.CalibrateLive50Fan && mCnt < 4 {
+					fanBase, fanPerJ, closed = 1.05, .52, .12
+				}
+				if p.DisableHistoricalGangFanTax {
+					historical = 1
+				}
+				fan = (fanBase + fanPerJ*perOppJokers) * historical
+				b.oppFrozenFanDelta[s] = legacy - fan
+				if mCnt == 0 {
+					b.oppFrozenFanDelta[s] += .20 - closed
+				}
+			}
 			if mCnt == 0 {
-				fan += 0.20 // closed hand can hit Qidui (x2+)
+				fan += closed // closed hand can hit Qidui (x2+)
 				if p.EnableRiverReading && !p.ZeroMeanRiver && dCnt >= 7 && lateMidCuts >= 2 {
 					fan += 0.18 // closed hand cutting middle tiles late carries elevated Qidui/Baotou threat
 				}
@@ -688,6 +753,19 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 				lam = math.Max(lam, 0.25)
 				fan = math.Max(fan, 2.5)
 			}
+			if ordinary && mCnt < 4 && p.CalibrateLive50Hazard {
+				// A candidate empirical *collection* model for ordinary draws,
+				// not a rule or a recalibration of prospective frozen draws.
+				nhLive50[s] = true
+				nhBaseEffProg[s] = float64(dCnt) + 2.20*float64(mCnt) + 1.1*perOppJokers + riverSignal
+				nhProgShift[s], nhProgTemp[s] = 9.8, 2.35
+				nhCondWin[s] = (1-pBaotouGivenTenpai)*[4]float64{.108, .102, .102, .112}[mCnt] + pBaotouGivenTenpai*.78
+				tp := 1 / (1 + math.Exp(-(nhBaseEffProg[s]-9.8)/2.35))
+				if mCnt == 3 {
+					tp = math.Max(tp, math.Min(.88, .45+.035*float64(dCnt)))
+				}
+				lam = clamp(tp*nhCondWin[s]*hazScale, .002, .32)
+			}
 		}
 
 		b.OppLambda[s] = lam
@@ -695,13 +773,22 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 		b.OppExpFan[s] = fan
 
 		lossCost := b.opponentWinCost(v, s, fan, true)
+		frozenCost := lossCost + b.LossMult[s]*b.oppFrozenFanDelta[s]
 		nhLossCost[s] = lossCost
-		if p.EnableExactCompetingRisk {
+		if nhBare[s] {
+			// OppLambda asks about this seat's next draw. A full rotation also
+			// consumes the earlier seats' tiles before testing a return for piao.
+			lam, fan = b.bare.at((v.Seat+1)&3, s, v.LiveWall())
+			lamF = lam
+			lossCost = b.opponentWinCost(v, s, fan, true)
+			frozenCost = lossCost
+		}
+		if ordered {
 			b.OppLossTurn += b.SurvTurn * lam * lossCost
-			b.OppLossFrozen += b.SurvFrozen * lamF * lossCost
+			b.OppLossFrozen += b.SurvFrozen * lamF * frozenCost
 		} else {
 			b.OppLossTurn += lam * lossCost
-			b.OppLossFrozen += lamF * lossCost
+			b.OppLossFrozen += lamF * frozenCost
 		}
 		b.SurvTurn *= (1.0 - lam)
 		b.SurvFrozen *= (1.0 - lamF)
@@ -760,40 +847,57 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 
 	// V5-H5: Precompute time-inhomogeneous future hazard schedule SurvFuture[k], OppLossFuture[k]
 	// so Markov chains integrate realistic rising mid/late-game opponent danger instead of freezing Turn-3 hazard.
+	slope := p.NonHomogSlope
+	if slope <= 0 {
+		slope = 1.15
+	}
+	futureSeat := func(s, k, live int) (lamK, cost float64) {
+		if nhBare[s] {
+			var fan float64
+			lamK, fan = b.bare.at((v.Seat+1)&3, s, live)
+			return lamK, b.opponentWinCost(v, s, fan, true)
+		}
+		if k == 0 {
+			return b.OppLambda[s], nhLossCost[s]
+		}
+		advance := float64(k) * slope
+		effK := nhBaseEffProg[s] + advance
+		pTPk := 1.0 / (1.0 + math.Exp(-(effK-nhProgShift[s])/nhProgTemp[s]))
+		if nhMCnt[s] >= 4 {
+			pTPk = math.Max(pTPk, .80)
+		} else if nhMCnt[s] == 3 {
+			if nhLive50[s] {
+				pTPk = math.Max(pTPk, math.Min(.88, .45+.035*(float64(nhDCnt[s])+advance)))
+			} else {
+				pTPk = math.Max(pTPk, math.Min(.88, .40+.040*float64(nhDCnt[s]+k)))
+			}
+		}
+		lamK = clamp(pTPk*nhCondWin[s]*nhHazScale[s], .002, .32)
+		if oppBaiDiscards[s] > 0 || nhActivePiao[s] {
+			lamK = math.Max(lamK, .25)
+		}
+		return lamK, nhLossCost[s]
+	}
 	if p.EnableNonHomogeneousHazard {
 		b.HasFutureHazard = true
 		b.SurvFuture[0] = b.SurvTurn
 		b.OppLossFuture[0] = b.OppLossTurn
-		slope := p.NonHomogSlope
-		if slope <= 0 {
-			slope = 1.15
-		}
 		for k := 1; k < len(b.SurvFuture); k++ {
 			survK := 1.0
 			lossK := 0.0
 			for i := range 4 {
 				s := i
-				if p.EnableExactCompetingRisk {
+				if ordered {
 					s = (v.Seat + i) % 4
 				}
 				if s == v.Seat {
 					continue
 				}
-				effK := nhBaseEffProg[s] + float64(k)*slope
-				pTPk := 1.0 / (1.0 + math.Exp(-(effK-nhProgShift[s])/nhProgTemp[s]))
-				if nhMCnt[s] >= 4 {
-					pTPk = math.Max(pTPk, 0.80)
-				} else if nhMCnt[s] == 3 {
-					pTPk = math.Max(pTPk, math.Min(0.88, 0.40+0.040*float64(nhDCnt[s]+k)))
-				}
-				lamK := clamp(pTPk*nhCondWin[s]*nhHazScale[s], 0.002, 0.32)
-				if oppBaiDiscards[s] > 0 || nhActivePiao[s] {
-					lamK = math.Max(lamK, 0.25)
-				}
-				if p.EnableExactCompetingRisk {
-					lossK += survK * lamK * nhLossCost[s]
+				lamK, cost := futureSeat(s, k, v.LiveWall()-4*k)
+				if ordered {
+					lossK += survK * lamK * cost
 				} else {
-					lossK += lamK * nhLossCost[s]
+					lossK += lamK * cost
 				}
 				survK *= (1.0 - lamK)
 			}
@@ -801,8 +905,132 @@ func BuildBeliefWithParams(v *GameView, p *SolverParams) TableBelief {
 			b.OppLossFuture[k] = lossK
 		}
 	}
+	if b.bare != nil {
+		for mode := 0; mode <= 2; mode++ {
+			if mode == 2 && !b.HasFutureHazard {
+				break
+			}
+			for w := 4; w <= 6; w++ {
+				sv, ls := 1., 0.
+				k := 0
+				if mode == 2 {
+					k = min(19, max(0, (v.LiveWall()-w)/4))
+				}
+				for i := range 4 {
+					s := i
+					if ordered {
+						s = (v.Seat + i) & 3
+					}
+					if s == v.Seat {
+						continue
+					}
+					lam, cost := futureSeat(s, k, w)
+					// Other seats retain the original independent hazard assumption.
+					if mode == 1 && !nhBare[s] {
+						lam = b.OppFrozenLambda[s]
+						cost = nhLossCost[s] + b.LossMult[s]*b.oppFrozenFanDelta[s]
+					}
+					if ordered {
+						ls += sv * lam * cost
+					} else {
+						ls += lam * cost
+					}
+					sv *= 1 - lam
+				}
+				b.bare.edge[mode][w-4] = turnEstimate{sv, ls}
+			}
+		}
+	}
 
 	return b
+}
+
+type meld4Posterior struct {
+	held, wall, otherPerSlot           float64 // white marginals: one bare seat, one wall slot, one ordinary hand slot
+	doubleWhite, plainWhite, plainPair float64 // disjoint joint draw events
+}
+
+// meld4Stock distributes the at most four physical whites over labeled slots.
+// One ordinary hand slot has V7 retention odds (H+D)/H against a wall slot;
+// the fourth-meld selection likelihood ratio of 16 is a hypothesis, not a rule.
+func meld4Stock(rem *Counts, wall, hand, discards, singles int) (p meld4Posterior) {
+	if hand < singles || singles <= 0 || wall <= 0 {
+		return
+	}
+	other, j := hand-singles, int(rem[TileBai])
+	rho := float64(hand+discards) / float64(hand)
+	z, sameColor := 0.0, 0.0
+	pwBare := 1.0
+	for a := 0; a <= min(singles, j); a++ {
+		pref := chooseStock(singles, a) * pwBare
+		pwOther := 1.0
+		for b := 0; b <= min(other, j-a); b++ {
+			c := j - a - b
+			w := pref * chooseStock(other, b) * pwOther * chooseStock(wall, c)
+			z += w
+			x, y := float64(a)/float64(singles), float64(c)/float64(wall)
+			p.held += w * x
+			p.wall += w * y
+			p.otherPerSlot += w * float64(b)
+			p.doubleWhite += w * x * y
+			p.plainWhite += w * (1 - x) * y
+			sameColor += w * (1 - x) * (1 - y)
+			pwOther *= rho
+		}
+		pwBare *= 16 * rho
+	}
+	if z == 0 {
+		return meld4Posterior{}
+	}
+	p.held /= z
+	p.wall /= z
+	p.doubleWhite /= z
+	p.plainWhite /= z
+	if other > 0 {
+		p.otherPerSlot /= z * float64(other)
+	}
+	n, pairs := 0, 0
+	for t := range TileBai {
+		r := int(rem[t])
+		n += r
+		pairs += r * (r - 1)
+	}
+	if n >= 2 {
+		p.plainPair = sameColor / z * float64(pairs) / float64(n*(n-1))
+	}
+	return
+}
+
+func (p meld4Posterior) risk(ycbk bool, liveBeforeDraw int) (lambda, fan float64) {
+	if liveBeforeDraw <= 0 {
+		return 0, 0
+	}
+	bt := p.held
+	if liveBeforeDraw-1 >= 4 {
+		// With exactly one tile held, only Bai+Bai can discard Bai and remain
+		// baotou. Test the spec's 90% collection hypothesis only on that event.
+		bt -= .10 * p.doubleWhite
+	}
+	plain := p.plainPair
+	// An ordinary pair completed by a drawn white has no chain/baotou exemption.
+	if !ycbk {
+		plain += p.plainWhite
+	}
+	lambda = bt + plain
+	if lambda > 0 {
+		fan = (2*bt + plain) / lambda
+	}
+	return
+}
+
+func (b *TableBelief) opponentDrawRisk(first, s, live int, frozen bool) (lam, fan float64) {
+	if b.bare != nil && b.bare.mask&(1<<s) != 0 {
+		return b.bare.at(first, s, live)
+	}
+	if frozen {
+		return b.OppFrozenLambda[s], b.OppExpFan[s] + b.oppFrozenFanDelta[s]
+	}
+	return b.OppLambda[s], b.OppExpFan[s]
 }
 
 // Claimed tiles leave the river, but are still public evidence of a previous discard.
@@ -871,11 +1099,8 @@ func (b *TableBelief) EndgameLoss(v *GameView, remOppDraws int, frozen bool) flo
 	expLoss := 0.0
 	for step := 1; step <= remOppDraws; step++ {
 		o := (v.Seat + step) % 4
-		lam := b.OppLambda[o]
-		if frozen {
-			lam = b.OppFrozenLambda[o]
-		}
-		lossCost := b.opponentWinCost(v, o, b.OppExpFan[o], b.params.EnableExactCompetingRisk)
+		lam, fan := b.opponentDrawRisk((v.Seat+1)&3, o, remOppDraws, frozen)
+		lossCost := b.opponentWinCost(v, o, fan, b.params.EnableExactCompetingRisk)
 		expLoss += surv * lam * lossCost
 		surv *= (1.0 - lam)
 	}

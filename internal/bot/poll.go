@@ -14,13 +14,14 @@ type pollPlan struct {
 	prior, anchor               decisionKey
 	seq                         int64
 	high                        int64
-	round                       int
+	round, seat                 int
 	retry                       bool
 	credit                      int
+	chi                         chiWindow
 }
 
 func newPollPlan(fallback, peng time.Duration) *pollPlan {
-	return &pollPlan{fallback: fallback, peng: peng}
+	return &pollPlan{fallback: fallback, peng: peng, seat: -1}
 }
 
 func oneNewDiscard(a, b decisionKey) bool {
@@ -46,6 +47,9 @@ func (p *pollPlan) reset() {
 }
 
 func (p *pollPlan) next() (time.Time, string) {
+	if due := p.chiDeadline(); !due.IsZero() && !due.After(p.watchdog) {
+		return due, "chi_recheck"
+	}
 	if !p.probeAt.IsZero() && !p.probeAt.After(p.watchdog) {
 		if !p.retry {
 			return p.probeAt, "phase_probe"
@@ -62,6 +66,42 @@ func (p *pollPlan) observe(st platform.State, start, end time.Time, source strin
 }
 
 func (p *pollPlan) observeContext(st platform.State, start, end time.Time, source string, sseHealthy, acted bool) string {
+	return p.observeRead(st, start, end, source, sseHealthy, acted, time.Time{}, true)
+}
+
+func (p *pollPlan) observeRead(st platform.State, start, end time.Time, source string, sseHealthy, acted bool, matched time.Time, fresh bool) string {
+	if !fresh && st.Snapshot != nil && st.Snapshot.Phase == "response_chi" {
+		// In particular, do not install a claimed newer round from a short
+		// reconnect reply: that would reject the eventual covered old round.
+		p.watchdog = end.Add(p.fallback)
+		return p.trackChi(st, start, end, matched, source, false)
+	}
+	if s := st.Snapshot; !st.Pending && !st.Gap && st.Seq >= 0 && s != nil && s.RoundNo > 0 {
+		if p.seat >= 0 && s.Seat != p.seat {
+			p.reset()
+			p.watchdog = end.Add(p.fallback)
+			p.chi.suspended = true
+			return "state.seat_mismatch"
+		}
+		if s.Seat >= 0 && s.Seat <= 3 {
+			p.seat = s.Seat
+		}
+	}
+	chiEvent := p.trackChi(st, start, end, matched, source, fresh)
+	probeEvent := p.observeProbe(st, start, end, source, sseHealthy, acted)
+	if p.chi.acked && !p.chi.suspended {
+		p.probeAt = time.Time{}
+		if probeEvent == "probe.armed" {
+			probeEvent = ""
+		}
+	}
+	if chiEvent != "" {
+		return chiEvent
+	}
+	return probeEvent
+}
+
+func (p *pollPlan) observeProbe(st platform.State, start, end time.Time, source string, sseHealthy, acted bool) string {
 	p.watchdog = end.Add(p.fallback)
 	if source == "phase_retry" {
 		p.credit = 0

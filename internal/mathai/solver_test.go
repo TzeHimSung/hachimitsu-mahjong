@@ -1004,9 +1004,9 @@ func TestV7ChampionMonotonicityAndLatency(t *testing.T) {
 	want := V6SolverParams()
 	want.EnablePostMeldGang, want.EnableExactFiniteWall = true, true
 	want.EnableExactCompetingRisk, want.EnableExactBreakCircleFeed, want.EnableExactPiaoStock = true, true, true
-	s := NewFullMathSolver()
-	if s.Params != want || V7SolverParams() != want || *NewV7MathSolver() != *s {
-		t.Fatal("both production and the named V7 solver must use exactly frozen V6 plus the five clean-core fixes")
+	s := NewV7MathSolver()
+	if V7SolverParams() != want || *s != *NewMathSolverWithParams(want) {
+		t.Fatal("the named V7 solver must use exactly frozen V6 plus the five clean-core fixes")
 	}
 	cfg := DefaultRuleConfig()
 	v := GameView{Seat: 0, Dealer: 0, RoundNo: 2, TotalRounds: 8, WallRemaining: 64, Phase: "draw", Config: cfg}

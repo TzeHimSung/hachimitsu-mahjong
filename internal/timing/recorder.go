@@ -44,6 +44,7 @@ type Event struct {
 	Proto             string           `json:"proto,omitempty"`
 	Reused            *bool            `json:"reused,omitempty"`
 	Source            string           `json:"source,omitempty"`
+	EffectiveSource   string           `json:"effective_source,omitempty"`
 	Route             string           `json:"route,omitempty"`
 	PollMode          string           `json:"poll_mode,omitempty"`
 	Round             int              `json:"round,omitempty"`

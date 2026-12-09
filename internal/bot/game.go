@@ -204,14 +204,11 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 		var batch noticeBatch
 		var readyAt time.Time
 		if !immediate {
-			wait, nextSource := r.fallback, "timer"
-			var deadline time.Time
+			deadline, nextSource := r.gate.now().Add(r.fallback), "timer"
 			if adaptive {
-				at, why := plan.next()
-				deadline = at
-				wait, nextSource = time.Until(at), why
+				deadline, nextSource = plan.next()
 			}
-			timer := time.NewTimer(wait)
+			timer := r.gate.timer(deadline)
 			select {
 			case <-reads.Done():
 				timer.Stop()
@@ -223,7 +220,7 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 					source = "reconnect"
 					plan.reset()
 				}
-			case at := <-timer.C:
+			case at := <-timer.Chan():
 				source = nextSource
 				readyAt = at
 				if adaptive {
@@ -233,7 +230,7 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 			timer.Stop()
 		}
 		immediate = false
-		selected := time.Now()
+		selected := r.gate.now()
 		clock := newClock(ctx, source, batch, readyAt, selected)
 		prior := carry
 		carry = nil
@@ -246,22 +243,43 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 		if clockSource == "resync" || clockSource == "reconnect" {
 			cache.clear()
 		}
+		sseTier := readUrgent
+		if adaptive && lastPhase == "draw" && !(last != nil && last.key.phase == "draw" && last.key.act == "discard") {
+			sseTier = readResponse
+		}
 		prio := readUrgent
 		switch clockSource {
 		case "timer":
 			prio = readBackground
-		case "phase_probe", "phase_retry":
+		case "phase_probe", "phase_retry", "chi_recheck":
 			prio = readResponse
 		case "sse":
 			// In adaptive mode (where stale/echo notices are filtered), an SSE wake from
 			// a draw state marks a fresh discard opening a 1.0s response_peng window;
 			// never elevate echo SSEs from response_peng so other tables are never starved.
-			if adaptive && lastPhase == "draw" {
-				prio = readResponse
+			prio = sseTier
+		}
+		intent := &readIntent{gate: &r.gate, origin: clockSource, sseTier: sseTier}
+		if adaptive && clockSource != "resync" && clockSource != "reconnect" {
+			intent.recheckAt = plan.chiDeadline()
+			if clockSource == "timer" {
+				wake.watch(intent)
 			}
 		}
-		st, dispatched, err := r.stateWithPriority(readCycle, id, 0, cache, prio)
-		observed := time.Now()
+		st, dispatched, err := r.readStateIntent(readCycle, id, 0, cache, prio, true, intent)
+		if intent.sentChi {
+			plan.chi.spent = true
+		}
+		if adaptive {
+			wake.watch(nil)
+		}
+		observed := r.gate.now()
+		if intent.source != "" {
+			clockSource = intent.source
+		}
+		if clock != nil {
+			clock.effective = clockSource
+		}
 		if reads.Err() != nil {
 			if seq := closedSeq.Load(); ctx.Err() == nil && seq >= 0 && err == nil && policy.observeFinal(st, seq) {
 				return policy.stats, nil
@@ -292,19 +310,32 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 		if adaptive {
 			actedOnWindow := last != nil && st.Snapshot != nil &&
 				last.key.round == st.Snapshot.RoundNo && last.key.phase == st.Snapshot.Phase && !last.uncertain
-			why := plan.observeContext(st, dispatched, observed, clockSource, sseHealthy.Load(), actedOnWindow)
+			matched, fresh := wake.readEvidence(st, batch)
+			why := plan.observeRead(st, dispatched, observed, clockSource, sseHealthy.Load(), actedOnWindow, matched, fresh)
 			if why != "" && timing.Enabled(readCycle) {
 				timing.Emit(readCycle, timing.Event{Kind: "scheduler", Op: why, Count: 1, Seq: st.Seq})
 			}
-			if why == "state.regressed" || why == "state.unknown_round" {
+			if why == "state.regressed" || why == "state.unknown_round" || why == "state.seat_mismatch" {
 				immediate = !awaitingValid
 				awaitingValid = true
 				carry = clock.through(prior)
 				continue
 			}
 			if st.Snapshot != nil && !st.Pending {
+				if st.Snapshot.Phase == "response_chi" && (!fresh || st.Snapshot.RespondingSeats == nil) {
+					// Do not act on a superseded board or turn an absent list into
+					// "no responders". Pending SSE/reconnect remains dirty. A
+					// malformed but current body gets at most one immediate resync.
+					cache.clear()
+					plan.watchdog = observed.Add(plan.fallback)
+					if fresh && !awaitingValid {
+						immediate, awaitingValid = true, true
+					}
+					carry = clock.through(prior)
+					continue
+				}
 				awaitingValid = false
-				if n := wake.coverRound(st.Seq, st.Snapshot.RoundNo); n > 0 && timing.Enabled(readCycle) {
+				if n := wake.coverSnapshot(st); n > 0 && timing.Enabled(readCycle) {
 					timing.Emit(readCycle, timing.Event{Kind: "scheduler", Op: "sse.covered", Count: n, Seq: st.Seq})
 				}
 			}
@@ -400,9 +431,9 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 			attemptNo = clock.attempt
 		}
 		actionCycle = timing.WithRequest(timing.WithAttempt(actionCycle, attemptNo))
-		start := time.Now()
+		start := r.gate.now()
 		err = r.client.Act(actionCycle, id, action)
-		end := time.Now()
+		end := r.gate.now()
 		rtt := end.Sub(start)
 		clock.record(actionCycle, action.Action, key, st.Seq, firstAt, start, end, err)
 		// Write audit logs after dispatch so a slow log sink cannot delay this action.
@@ -413,6 +444,9 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 			policy.noteAck(s, action)
 			if adaptive {
 				plan.noteActed(s.Phase, action.Action, sseHealthy.Load(), end)
+				if plan.ackChi(st, action) && timing.Enabled(actionCycle) {
+					timing.Emit(actionCycle, timing.Event{Kind: "scheduler", Op: "chi_recheck.armed", Seq: st.Seq, ObservedAt: plan.chi.first, At: end})
+				}
 			}
 			r.log.Info("action acknowledged", attrs...)
 			continue
@@ -459,7 +493,7 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 // One unconditional, paced GET. It must never retry ahead of a live table
 // or delay room completion to wait out an existing rate-limit cooldown.
 func (r *Runner) captureFinalSnapshot(ctx context.Context, id string, policy *tablePolicy, minSeq int64) {
-	if ctx.Err() != nil || time.Duration(r.cooldown.Load()) > time.Since(readEpoch) {
+	if ctx.Err() != nil || time.Duration(r.cooldown.Load()) > r.gate.now().Sub(readEpoch) {
 		return
 	}
 	finalCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
@@ -468,7 +502,7 @@ func (r *Runner) captureFinalSnapshot(ctx context.Context, id string, policy *ta
 		finalCtx = timing.WithCycle(finalCtx, timing.NextID(finalCtx))
 		timing.Emit(finalCtx, timing.Event{Kind: "wake", Op: "final_snapshot", Source: "final_snapshot"})
 	}
-	if st, _, err := r.readState(finalCtx, id, 0, nil, readBackground, false); err == nil {
+	if st, _, err := r.readState(finalCtx, id, 0, nil, readFinal, false); err == nil {
 		policy.observeFinal(st, minSeq)
 	}
 }
