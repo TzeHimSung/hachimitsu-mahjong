@@ -122,7 +122,7 @@ type tablePolicy struct {
 
 func newTablePolicy(strategy string, cfg platform.Config) *tablePolicy {
 	if strategy == "" {
-		strategy = StrategyTsumogiri
+		strategy = DefaultStrategy
 	}
 	rounds := cfg.Rounds
 	if rounds <= 0 {
@@ -140,7 +140,7 @@ func newTablePolicy(strategy string, cfg platform.Config) *tablePolicy {
 		stats:           TableStats{Seat: -1},
 	}
 	if strategy == StrategyMath {
-		p.solver = mathai.NewFullMathSolver()
+		p.solver = mathai.NewMathSolver()
 	}
 	return p
 }

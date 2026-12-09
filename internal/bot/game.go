@@ -88,11 +88,7 @@ func (h streamHealth) stable(end time.Time) bool {
 }
 
 // SSE is a wake-up hint, not a cursor. Periodic full reads also see silent phase/round changes.
-func (r *Runner) notices(ctx context.Context, id string, wake *inbox, finish func()) {
-	r.noticesTracked(ctx, id, wake, nil, nil, finish)
-}
-
-func (r *Runner) noticesTracked(ctx context.Context, id string, wake *inbox, sseHealthy *atomic.Bool, closedSeq *atomic.Int64, finish func()) {
+func (r *Runner) notices(ctx context.Context, id string, wake *inbox, sseHealthy *atomic.Bool, closedSeq *atomic.Int64, finish func()) {
 	const initialDelay = 250 * time.Millisecond
 	delay := initialDelay
 	protocolErrors := 0
@@ -122,7 +118,7 @@ func (r *Runner) noticesTracked(ctx context.Context, id string, wake *inbox, sse
 				at = time.Now()
 			}
 			health.frame(n.Seq, at)
-			queued := wake.offer(n.Seq, at, (wake.filter || r.cacheState) && firstFrame && nAttempt > 1)
+			queued := wake.offer(n.Seq, at, firstFrame && nAttempt > 1)
 			firstFrame = false
 			if timing.Enabled(attempt) {
 				timing.Emit(attempt, timing.Event{Kind: "notice", Op: "watermark", At: at, Seq: n.Seq})
@@ -158,31 +154,18 @@ func (r *Runner) noticesTracked(ctx context.Context, id string, wake *inbox, sse
 	}
 }
 
-func (r *Runner) play(ctx context.Context, id string) error {
-	_, err := r.playWithConfig(ctx, id, 0, platform.Config{})
-	return err
-}
-
-func (r *Runner) playConfigured(ctx context.Context, id string, peng time.Duration) error {
-	_, err := r.playWithConfig(ctx, id, peng, platform.Config{})
-	return err
-}
-
-func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Duration, cfg platform.Config) (TableStats, error) {
-	ctx = timing.WithPollMode(ctx, r.pollMode)
+func (r *Runner) play(ctx context.Context, id string, peng time.Duration, cfg platform.Config) (TableStats, error) {
 	ctx = timing.WithGame(ctx, id)
 	defer timing.GameDone(ctx)
 	ctx, cancel := context.WithCancel(ctx)
 	reads, endReads := context.WithCancel(ctx)
 	wake, stopped := newInbox(), make(chan struct{})
-	adaptive := r.pollMode == "adaptive"
-	wake.filter = adaptive
 	plan := newPollPlan(r.fallback, peng)
 	policy := newTablePolicy(r.strategy, cfg)
 	var sseHealthy atomic.Bool
 	var closedSeq atomic.Int64
 	closedSeq.Store(-1)
-	go func() { defer close(stopped); r.noticesTracked(ctx, id, wake, &sseHealthy, &closedSeq, endReads) }()
+	go func() { defer close(stopped); r.notices(ctx, id, wake, &sseHealthy, &closedSeq, endReads) }()
 	defer func() { cancel(); endReads(); <-stopped }()
 	var last *attempt
 	var carry *continuation
@@ -190,10 +173,7 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 	lastPhase := ""
 	missing := 0
 	awaitingValid := false
-	var cache *snapshotCache
-	if r.cacheState {
-		cache = &snapshotCache{}
-	}
+	cache := &snapshotCache{}
 	finishOnClosed := func() (TableStats, error) {
 		if seq := closedSeq.Load(); ctx.Err() == nil && seq >= 0 {
 			r.captureFinalSnapshot(ctx, id, policy, seq)
@@ -204,10 +184,7 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 		var batch noticeBatch
 		var readyAt time.Time
 		if !immediate {
-			deadline, nextSource := r.gate.now().Add(r.fallback), "timer"
-			if adaptive {
-				deadline, nextSource = plan.next()
-			}
+			deadline, nextSource := plan.next()
 			timer := r.gate.timer(deadline)
 			select {
 			case <-reads.Done():
@@ -220,12 +197,9 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 					source = "reconnect"
 					plan.reset()
 				}
-			case at := <-timer.Chan():
+			case <-timer.Chan():
 				source = nextSource
-				readyAt = at
-				if adaptive {
-					readyAt = deadline
-				}
+				readyAt = deadline
 			}
 			timer.Stop()
 		}
@@ -244,7 +218,7 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 			cache.clear()
 		}
 		sseTier := readUrgent
-		if adaptive && lastPhase == "draw" && !(last != nil && last.key.phase == "draw" && last.key.act == "discard") {
+		if lastPhase == "draw" && !(last != nil && last.key.phase == "draw" && last.key.act == "discard") {
 			sseTier = readResponse
 		}
 		prio := readUrgent
@@ -254,13 +228,13 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 		case "phase_probe", "phase_retry", "chi_recheck":
 			prio = readResponse
 		case "sse":
-			// In adaptive mode (where stale/echo notices are filtered), an SSE wake from
-			// a draw state marks a fresh discard opening a 1.0s response_peng window;
-			// never elevate echo SSEs from response_peng so other tables are never starved.
+			// With stale/echo notices filtered, an SSE wake from a draw state
+			// marks a fresh discard opening a 1.0s response_peng window; never
+			// elevate echo SSEs from response_peng so other tables are not starved.
 			prio = sseTier
 		}
 		intent := &readIntent{gate: &r.gate, origin: clockSource, sseTier: sseTier}
-		if adaptive && clockSource != "resync" && clockSource != "reconnect" {
+		if clockSource != "resync" && clockSource != "reconnect" {
 			intent.recheckAt = plan.chiDeadline()
 			if clockSource == "timer" {
 				wake.watch(intent)
@@ -270,9 +244,7 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 		if intent.sentChi {
 			plan.chi.spent = true
 		}
-		if adaptive {
-			wake.watch(nil)
-		}
+		wake.watch(nil)
 		observed := r.gate.now()
 		if intent.source != "" {
 			clockSource = intent.source
@@ -301,43 +273,39 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 		}
 		// Even a populated pending snapshot may belong to an earlier window.
 		if st.Pending {
-			if adaptive {
-				plan.observeContext(st, dispatched, observed, clockSource, sseHealthy.Load(), false)
-			}
+			plan.observeContext(st, dispatched, observed, clockSource, sseHealthy.Load(), false)
 			carry = clock.through(prior)
 			continue
 		}
-		if adaptive {
-			actedOnWindow := last != nil && st.Snapshot != nil &&
-				last.key.round == st.Snapshot.RoundNo && last.key.phase == st.Snapshot.Phase && !last.uncertain
-			matched, fresh := wake.readEvidence(st, batch)
-			why := plan.observeRead(st, dispatched, observed, clockSource, sseHealthy.Load(), actedOnWindow, matched, fresh)
-			if why != "" && timing.Enabled(readCycle) {
-				timing.Emit(readCycle, timing.Event{Kind: "scheduler", Op: why, Count: 1, Seq: st.Seq})
-			}
-			if why == "state.regressed" || why == "state.unknown_round" || why == "state.seat_mismatch" {
-				immediate = !awaitingValid
-				awaitingValid = true
+		actedOnWindow := last != nil && st.Snapshot != nil &&
+			last.key.round == st.Snapshot.RoundNo && last.key.phase == st.Snapshot.Phase && !last.uncertain
+		matched, fresh := wake.readEvidence(st, batch)
+		why := plan.observeRead(st, dispatched, observed, clockSource, sseHealthy.Load(), actedOnWindow, matched, fresh)
+		if why != "" && timing.Enabled(readCycle) {
+			timing.Emit(readCycle, timing.Event{Kind: "scheduler", Op: why, Count: 1, Seq: st.Seq})
+		}
+		if why == "state.regressed" || why == "state.unknown_round" || why == "state.seat_mismatch" {
+			immediate = !awaitingValid
+			awaitingValid = true
+			carry = clock.through(prior)
+			continue
+		}
+		if st.Snapshot != nil {
+			if st.Snapshot.Phase == "response_chi" && (!fresh || st.Snapshot.RespondingSeats == nil) {
+				// Do not act on a superseded board or turn an absent list into
+				// "no responders". Pending SSE/reconnect remains dirty. A
+				// malformed but current body gets at most one immediate resync.
+				cache.clear()
+				plan.watchdog = observed.Add(plan.fallback)
+				if fresh && !awaitingValid {
+					immediate, awaitingValid = true, true
+				}
 				carry = clock.through(prior)
 				continue
 			}
-			if st.Snapshot != nil && !st.Pending {
-				if st.Snapshot.Phase == "response_chi" && (!fresh || st.Snapshot.RespondingSeats == nil) {
-					// Do not act on a superseded board or turn an absent list into
-					// "no responders". Pending SSE/reconnect remains dirty. A
-					// malformed but current body gets at most one immediate resync.
-					cache.clear()
-					plan.watchdog = observed.Add(plan.fallback)
-					if fresh && !awaitingValid {
-						immediate, awaitingValid = true, true
-					}
-					carry = clock.through(prior)
-					continue
-				}
-				awaitingValid = false
-				if n := wake.coverSnapshot(st); n > 0 && timing.Enabled(readCycle) {
-					timing.Emit(readCycle, timing.Event{Kind: "scheduler", Op: "sse.covered", Count: n, Seq: st.Seq})
-				}
+			awaitingValid = false
+			if n := wake.coverSnapshot(st); n > 0 && timing.Enabled(readCycle) {
+				timing.Emit(readCycle, timing.Event{Kind: "scheduler", Op: "sse.covered", Count: n, Seq: st.Seq})
 			}
 		}
 		s := st.Snapshot
@@ -442,11 +410,9 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 		attrs = append(attrs, "rtt_ms", rtt.Milliseconds())
 		if err == nil {
 			policy.noteAck(s, action)
-			if adaptive {
-				plan.noteActed(s.Phase, action.Action, sseHealthy.Load(), end)
-				if plan.ackChi(st, action) && timing.Enabled(actionCycle) {
-					timing.Emit(actionCycle, timing.Event{Kind: "scheduler", Op: "chi_recheck.armed", Seq: st.Seq, ObservedAt: plan.chi.first, At: end})
-				}
+			plan.noteActed(s.Phase, action.Action, sseHealthy.Load(), end)
+			if plan.ackChi(st, action) && timing.Enabled(actionCycle) {
+				timing.Emit(actionCycle, timing.Event{Kind: "scheduler", Op: "chi_recheck.armed", Count: 1, Seq: st.Seq, ObservedAt: plan.chi.first, At: end})
 			}
 			r.log.Info("action acknowledged", attrs...)
 			continue

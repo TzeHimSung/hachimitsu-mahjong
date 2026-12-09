@@ -10,7 +10,7 @@ const tablesPerRoom = 10
 
 // RoomStats describes the candidate (team A in 2v2). Rates range from 0 to 1;
 // missing estimates are NaN. RoomCount counts independent ten-seed blocks,
-// not the two mirrored or four rotated physical rooms within each block.
+// not the two mirrored physical rooms within each block.
 type RoomStats struct {
 	RoomCount, PhysicalRooms, TailSeeds int
 	IncompleteBlocks, RejectedTables    int
@@ -36,7 +36,6 @@ type RoomAccumulator struct {
 
 // New2v2Rooms allocates one ten-table room for each mirror of a full block.
 func New2v2Rooms(seeds int) *RoomAccumulator { return newRooms(seeds, 2) }
-func new1v3Rooms(seeds int) *RoomAccumulator { return newRooms(seeds, 4) }
 
 func newRooms(seeds, lanes int) *RoomAccumulator {
 	return &RoomAccumulator{scores: make([][4]int64, seeds/tablesPerRoom*lanes), seen: make([]uint64, (seeds+tablesPerRoom-1)/tablesPerRoom), lanes: lanes, tailSeeds: seeds % tablesPerRoom}
