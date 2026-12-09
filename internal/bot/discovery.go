@@ -152,12 +152,6 @@ func (d *roomDiscovery) interval(r *Runner, status string, active, m int) time.D
 	if status != "running" {
 		return r.roomPoll
 	}
-	if r.pollMode != "adaptive" {
-		if active == 0 || d.started < m {
-			return fast
-		}
-		return r.roomPoll
-	}
 	if d.complete {
 		if active > 0 {
 			return 2 * time.Second

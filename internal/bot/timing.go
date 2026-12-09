@@ -27,27 +27,24 @@ func (b noticeBatch) matched(seq int64) time.Time {
 }
 
 type inbox struct {
-	mu            sync.Mutex
-	batch         noticeBatch
-	signal        chan struct{}
-	filter, known bool
-	watermark     int64
-	outstanding   int64
-	forcedHigh    int64 // validity fence only, never used to raise priority
-	round         int
-	seat          int
-	seatKnown     bool
-	intent        *readIntent
+	mu          sync.Mutex
+	batch       noticeBatch
+	signal      chan struct{}
+	known       bool
+	watermark   int64
+	outstanding int64
+	forcedHigh  int64 // validity fence only, never used to raise priority
+	round       int
+	seat        int
+	seatKnown   bool
+	intent      *readIntent
 }
 
 func newInbox() *inbox { return &inbox{signal: make(chan struct{}, 1)} }
-func (b *inbox) push(seq int64, at time.Time) {
-	b.offer(seq, at, false)
-}
 func (b *inbox) offer(seq int64, at time.Time, force bool) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.filter && b.known && !force && seq <= b.watermark {
+	if b.known && !force && seq <= b.watermark {
 		return false
 	}
 	if b.batch.count == 0 {
@@ -165,14 +162,6 @@ func (b *inbox) coverSnapshot(st platform.State) int {
 
 // Called only by the single game worker, after receiving a full snapshot.
 // Notice delivery and removal of the corresponding wake token are atomic.
-func (b *inbox) cover(seq int64) int {
-	return b.coverRound(seq, 0)
-}
-func (b *inbox) coverRound(seq int64, round int) int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.coverLocked(seq, round, false)
-}
 func (b *inbox) coverLocked(seq int64, round int, newRound bool) int {
 	if b.known && (round < b.round || round == b.round && seq < b.watermark) {
 		return 0

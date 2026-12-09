@@ -20,8 +20,6 @@ type Runner struct {
 	nextRead           time.Time // protected by gate.mu
 	paceHold           atomic.Int64
 	cooldown           atomic.Int64
-	pollMode           string
-	cacheState         bool
 	strategy           string
 	roomPause          time.Duration
 	tableFinishGrace   time.Duration
@@ -33,9 +31,6 @@ type Runner struct {
 	drainCtx           context.Context
 	stopAdmission      context.CancelFunc
 }
-
-const DefaultPollMode = "adaptive"
-const DefaultStateCache = "etag"
 
 // readPace spaces shared /state reads to ~14.29 req/s (15 intervals = 1050ms), staying safely
 // under the server's 15-16/s sliding window while keeping 10-table simultaneous bursts (~700ms)
@@ -49,14 +44,6 @@ const (
 )
 
 var readEpoch = time.Now()
-
-func (r *Runner) SetStateCache(mode string) error {
-	if mode != "off" && mode != "etag" {
-		return errors.New("state-cache must be off or etag")
-	}
-	r.cacheState = mode == "etag"
-	return nil
-}
 
 // SetStrategy selects the decision policy ("math" or "tsumogiri") before Run starts.
 func (r *Runner) SetStrategy(strategy string) error {
@@ -101,9 +88,7 @@ func NewRunner(c *platform.Client, log *slog.Logger) *Runner {
 		log:              log,
 		fallback:         220 * time.Millisecond,
 		roomPoll:         450 * time.Millisecond,
-		pollMode:         DefaultPollMode,
-		cacheState:       DefaultStateCache == "etag",
-		strategy:         StrategyTsumogiri,
+		strategy:         DefaultStrategy,
 		roomPause:        7 * time.Second,
 		tableFinishGrace: 5 * time.Second,
 		matchDelay:       6 * time.Second,
@@ -112,15 +97,6 @@ func NewRunner(c *platform.Client, log *slog.Logger) *Runner {
 		drainCtx:         drainCtx,
 		stopAdmission:    stopAdmission,
 	}
-}
-
-// SetPollMode configures a runner before Run starts; it never changes a live table.
-func (r *Runner) SetPollMode(mode string) error {
-	if mode != "legacy" && mode != "adaptive" {
-		return errors.New("poll-mode must be legacy or adaptive")
-	}
-	r.pollMode = mode
-	return nil
 }
 
 func wait(ctx context.Context, d time.Duration) error {
@@ -138,14 +114,6 @@ func wait(ctx context.Context, d time.Duration) error {
 }
 
 type gateWait struct{ queue, pace, cooldown time.Duration }
-
-func (r *Runner) waitForRead(ctx context.Context) (gateWait, error) {
-	return r.waitForReadPriority(ctx, readUrgent)
-}
-
-func (r *Runner) waitForReadPriority(ctx context.Context, prio readPriority) (g gateWait, err error) {
-	return r.waitForReadIntent(ctx, prio, nil)
-}
 
 func (r *Runner) waitForReadIntent(ctx context.Context, prio readPriority, intent *readIntent) (gateWait, error) {
 	g, err := r.gate.acquireSlot(ctx, prio, r, intent)
@@ -261,11 +229,7 @@ func (c *snapshotCache) remember(st platform.State, tag string) {
 }
 
 func (r *Runner) state(ctx context.Context, id string, seq int64, cache *snapshotCache) (platform.State, time.Time, error) {
-	return r.stateWithPriority(ctx, id, seq, cache, readUrgent)
-}
-
-func (r *Runner) stateWithPriority(ctx context.Context, id string, seq int64, cache *snapshotCache, prio readPriority) (platform.State, time.Time, error) {
-	return r.readState(ctx, id, seq, cache, prio, true)
+	return r.readState(ctx, id, seq, cache, readUrgent, true)
 }
 
 func (r *Runner) readState(ctx context.Context, id string, seq int64, cache *snapshotCache, prio readPriority, retry bool) (platform.State, time.Time, error) {
