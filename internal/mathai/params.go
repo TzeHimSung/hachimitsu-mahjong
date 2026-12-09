@@ -128,6 +128,20 @@ type SolverParams struct {
 	EnableCondWhiteCircle      bool
 	EnablePassPengChiOption    bool // value the reachable chi window when passing an upstream peng
 	EnableExactChiArgmax       bool // apply the chi margin once, after ranking legal chi options
+
+	// V8 experiments; false preserves the released policies.
+	EnableBranchWiseDrawImp     bool
+	EnableBranchWiseS1Imp       bool
+	EnableResponsePostMeldGang  bool
+	EnableFreeMingGang          bool
+	DisableHistoricalGangFanTax bool
+	EnableExactMeld4Belief      bool
+	CalibrateLive50Fan          bool
+	CalibrateLive50Hazard       bool
+	EnablePassV1AtSh2           bool
+	EnableS1AtSh3               bool // W1: include standard-branch meld improvements at three away
+	EnableV1MeldAndPassAtSh3    bool // W2: depth-match the response continuations at three away
+	EnableBaotouPostMeldGang    bool // W3: ready-only post-claim gang, valued with the response belief
 }
 
 // V2SolverParams returns the exact frozen parameters deployed in the 20-room live benchmark
@@ -300,6 +314,22 @@ func V7SolverParams() SolverParams {
 // NewV7MathSolver returns the locked V7 solver independently of the live default.
 func NewV7MathSolver() *MathSolver {
 	return NewMathSolverWithParams(V7SolverParams())
+}
+
+// V8SolverParams adds branch-wise draw improvements, two-away pass lookahead,
+// ready-only post-claim gangs and the removal of the historical gang fan surcharge.
+func V8SolverParams() SolverParams {
+	p := V7SolverParams()
+	p.EnableBranchWiseDrawImp = true
+	p.EnablePassV1AtSh2 = true
+	p.EnableBaotouPostMeldGang = true
+	p.DisableHistoricalGangFanTax = true
+	return p
+}
+
+// NewV8MathSolver returns the locked V8 policy independently of the live default.
+func NewV8MathSolver() *MathSolver {
+	return NewMathSolverWithParams(V8SolverParams())
 }
 
 // NewV2MathSolver returns the immutable frozen V2 solver used as the 2v2 control baseline.

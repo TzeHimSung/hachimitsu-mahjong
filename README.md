@@ -1,6 +1,6 @@
 # Hachimitsu 杭州麻将 Bot
 
-一个进程代表一个席位。默认 `--strategy math` 使用纯数学 V7（`v7_clean_core`），不依赖机器学习或 Python。V7 在冻结 V6 上只启用吃碰后杠、有限活墙、顺位竞争风险、解圈喂牌和财飘白板库存五项修复。`--strategy tsumogiri` 用于通信对照：摸牌只打服务端给的 `drawn_tile`，响应窗口只提交 `pass`。
+一个进程代表一个席位。默认 `--strategy math` 使用纯数学 V8，不依赖机器学习或 Python。V8 在冻结 V7 上启用四项改动：按分支识别有效进张、对齐二向听过牌估值、按同一信念评估鸣后听牌杠，以及移除普通自摸对历史杠的额外番数估计。`--strategy tsumogiri` 用于通信对照：摸牌只打服务端给的 `drawn_tile`，响应窗口只提交 `pass`。
 
 ## 运行
 
@@ -20,7 +20,7 @@ $env:MAJIANG_TOKEN = [System.Net.NetworkCredential]::new('', (Read-Host '席位�
 
 目标积分默认关闭。启用后，开房前若已达标则不开房；每房完成后，只要确认同一账号积分已达标就停止，不必等已结算场次增加。积分低于目标时，只有确认场次增加才会开下一房。结算查询最多 8 次，通常间隔 2 秒，含重试共用 25 秒时限；积分未知或结算超时不会放行下一房。打房期间第一次 Ctrl+C 让已接下的房间完赛并完成配置的回放归档，不再开新房；第二次才强制取消。
 
-[离线合房评测](cmd/mathbench/rooms.md)中的 `v7`、`v7_final` 和 `v7_clean_core` 均对应生产 V7。`v7_cand` 等实验名保留原参数，不随生产默认变化。
+[离线合房评测](cmd/mathbench/rooms.md)中的 `v8` 对应生产策略，参数与 `v8_cand` 相同。`v7`、`v7_final` 和 `v7_clean_core` 仍指向冻结 V7；历史实验预设不随生产默认变化。
 
 私房首测：在官网「测试房间」设 **1 场 × 1 局**。打开四个终端，每个终端用上面的隐藏输入命令设置一枚不同的房间令牌，再执行 `.\bin\hachimitsu.exe test-room --strategy tsumogiri`。四席就绪后开赛，四家都严格摸切时应流局。不要用同一枚全局令牌冒充四席。需要公开匹配时才执行 `.\bin\hachimitsu.exe match-once`。
 

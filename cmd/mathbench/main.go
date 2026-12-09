@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/TzeHimSung/hachimitsu-mahjong/internal/benchpreset"
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/mathai"
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/mathai/gpubench"
 )
@@ -1274,7 +1275,10 @@ func presetParams(name string) (mathai.SolverParams, bool) {
 		if p, ok := v6PresetParams(name); ok {
 			return p, true
 		}
-		return v7PresetParams(name)
+		if p, ok := v7PresetParams(name); ok {
+			return p, true
+		}
+		return benchpreset.V8(name)
 	}
 }
 

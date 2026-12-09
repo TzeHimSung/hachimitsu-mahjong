@@ -24,6 +24,17 @@ func (p freezePlayer) Decide(v *GameView) Action {
 	return a
 }
 
+func checkFrozenActionStream(t *testing.T, solver *MathSolver, want string) {
+	t.Helper()
+	p := freezePlayer{solver, sha256.New()}
+	for _, seed := range []uint64{97401, 97402} {
+		NewSimulator(DefaultRuleConfig()).PlayMatch([4]Player{p, p, p, p}, seed)
+	}
+	if got := fmt.Sprintf("%x", p.digest.Sum(nil)); got != want {
+		t.Fatalf("frozen stream: %s != %s", got, want)
+	}
+}
+
 func TestV7FrozenActionStreams(t *testing.T) {
 	for i, tc := range []struct {
 		p    SolverParams
@@ -34,21 +45,22 @@ func TestV7FrozenActionStreams(t *testing.T) {
 		{V4SolverParams(), "f1cd2b3fde948a73372fe0cd03b496377fc03f0af2fcc955f0c39c760a356172"},
 		{V5SolverParams(), "545c392c12db076050e25507feecba67cb53e1a1aa013c86530de7ec367a7954"},
 		{V6SolverParams(), "8c75524a3268195c36da214099240a96a53362d7140dd62ac09300962583766f"},
+		{V7SolverParams(), "165366a58216688403f7d333942691270601624c0255207a2c6e83676f654dc5"},
 	} {
 		t.Run(fmt.Sprintf("V%d", i+2), func(t *testing.T) {
 			t.Parallel()
-			p := freezePlayer{NewMathSolverWithParams(tc.p), sha256.New()}
-			for _, seed := range []uint64{97401, 97402} {
-				NewSimulator(DefaultRuleConfig()).PlayMatch([4]Player{p, p, p, p}, seed)
-			}
-			if got := fmt.Sprintf("%x", p.digest.Sum(nil)); got != tc.want {
-				t.Fatalf("frozen stream: %s != %s", got, tc.want)
-			}
+			checkFrozenActionStream(t, NewMathSolverWithParams(tc.p), tc.want)
 		})
 	}
-	if NewFullMathSolver().Params != V7SolverParams() {
-		t.Fatal("production solver no longer matches the locked V7")
+}
+
+func TestV8ProductionActionStream(t *testing.T) {
+	live := NewFullMathSolver()
+	if live.Params != V8SolverParams() || *live != *NewV8MathSolver() {
+		t.Fatal("the live and named V8 solvers differ")
 	}
+	// Recorded from v8_cand before switching NewFullMathSolver off V7.
+	checkFrozenActionStream(t, live, "63ff5c06409c6d277c806fb5bfab40c31b4c1b8e78be6bafcd4a73d792d87468")
 }
 
 func TestV7PostMeldGolden(t *testing.T) {

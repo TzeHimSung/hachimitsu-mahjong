@@ -450,7 +450,8 @@ func runGPUMode(mode, candidate, baseline, opp2, presetList, opps1v3 string, cfg
 		os.Exit(1)
 	}
 	defer eng.Close()
-	fmt.Printf("[GPU] Initialized %s | %s\n", eng.DeviceSummary(), eng.KernelStats())
+	fmt.Printf("[GPU] Initialized %s | %s | base_seed=%d mode=%s rounds_per_table=%d YCBK=%t\n",
+		eng.DeviceSummary(), eng.KernelStats(), baseSeed, mode, cfg.Rounds, cfg.YouCaiBiKao)
 
 	mustParam := func(name string) gpubench.GpuSolverParams {
 		p, ok := presetParams(name)

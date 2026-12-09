@@ -22,7 +22,7 @@ const clockToleranceUS = 5_000
 var (
 	kinds         = strings.Fields("start end http stream gate wait lifecycle wake notice observe action state recovery scheduler")
 	ops           = strings.Fields("me warmup.me rules ready match tournament test.games state.full state.delta notify.open notify.first_frame notify.lifetime notify.reconnect action.pass action.discard action.other room.admission warmup startup timer resync sse watermark pass discard phase_probe phase_retry reconnect")
-	wakeSources   = strings.Fields("startup sse resync timer phase_probe phase_retry reconnect")
+	wakeSources   = strings.Fields("startup sse resync timer phase_probe phase_retry chi_recheck reconnect final_snapshot")
 	outcomes      = strings.Fields("ok eligible running closed selected api idle eof canceled deadline timeout rejected limited uncertain uncertain_timeout transport protocol invalid error")
 	stateOutcomes = slices.Concat(outcomes, strings.Fields("terminal gap pending snapshot events unchanged ahead short new_discard"))
 	stages        = strings.Fields("total acquire dns tcp tls write ttfb body json first_frame lifetime wall schedule queue pace cooldown state_full state_delta backoff prior_action continuation_wait decide local_other action observed_to_submit wake_to_ack wake_to_result")
@@ -512,7 +512,7 @@ func localReport(w io.Writer, runs []*trace, d *localData) {
 	for _, k := range passStages {
 		fmt.Fprintf(w, " %s |", k)
 	}
-	fmt.Fprint(w, "\n|---:|---:|---:|---:|---:|---:|---:|---|---:|---|", strings.Repeat("---:|", 5+len(passStages)), "\n")
+	fmt.Fprint(w, " Effective read source |\n|---:|---:|---:|---:|---:|---:|---:|---|---:|---|", strings.Repeat("---:|", 5+len(passStages)), "---|\n")
 	for _, p := range d.slow {
 		e := p.e
 		first, last, selected := "-", "-", "-"
@@ -530,7 +530,11 @@ func localReport(w io.Writer, runs []*trace, d *localData) {
 				fmt.Fprint(w, " - |")
 			}
 		}
-		fmt.Fprintln(w)
+		effective := "-"
+		if e.EffectiveSource != "" {
+			effective = label(e.EffectiveSource, wakeSources)
+		}
+		fmt.Fprintf(w, " %s |\n", effective)
 	}
 	if len(d.slow) == 0 {
 		fmt.Fprintln(w, "\nNo qualifying passes.")

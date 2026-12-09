@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"math"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -13,144 +12,12 @@ import (
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/timing"
 )
 
-type readPriority uint8
-
-const (
-	readResponse   readPriority = 0 // 1s peng/chi windows: phase_probe, phase_retry, response-transition SSE
-	readUrgent     readPriority = 1 // 3s draw / other SSE, resync, reconnect, startup, delta
-	readBackground readPriority = 2 // ordinary timer watchdog polls
-)
-
-type gateWaiter struct {
-	ch         chan struct{}
-	enqueuedAt time.Time
-}
-
-const (
-	urgentPromoteToTopAge = 450 * time.Millisecond
-	bgPromoteToUrgentAge  = 450 * time.Millisecond
-	bgPromoteToTopAge     = 850 * time.Millisecond
-)
-
-// readGate is a three-tier priority lock with aging anti-starvation:
-// 1s response windows (peng/chi) preempt 3s draw/other actionable reads, which in turn
-// preempt background timer watchdog polls, while remaining strictly FIFO within each tier.
-// Waiters exceeding aging thresholds are smoothly promoted so background timer wakes can
-// never starve for multiple seconds during sustained 10-table bursts.
-type readGate struct {
-	mu     sync.Mutex
-	held   bool
-	queues [3][]*gateWaiter
-	nowFn  func() time.Time
-}
-
-func (g *readGate) now() time.Time {
-	if g.nowFn != nil {
-		return g.nowFn()
-	}
-	return time.Now()
-}
-
-func (g *readGate) acquire(ctx context.Context, prio readPriority) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if int(prio) >= len(g.queues) {
-		prio = readBackground
-	}
-	g.mu.Lock()
-	if !g.held {
-		g.held = true
-		g.mu.Unlock()
-		return nil
-	}
-	w := &gateWaiter{ch: make(chan struct{}), enqueuedAt: g.now()}
-	g.queues[prio] = append(g.queues[prio], w)
-	g.mu.Unlock()
-
-	select {
-	case <-w.ch:
-		if err := ctx.Err(); err != nil {
-			g.release()
-			return err
-		}
-		return nil
-	case <-ctx.Done():
-		g.mu.Lock()
-		var removed bool
-		g.queues[prio], removed = removeWaiter(g.queues[prio], w)
-		g.mu.Unlock()
-		if !removed {
-			// release() already popped w and transferred ownership to us.
-			<-w.ch
-			g.release()
-		}
-		return ctx.Err()
-	}
-}
-
-func (g *readGate) release() {
-	g.mu.Lock()
-	now := g.now()
-	bestTier := -1
-	bestEff := readPriority(255)
-	var bestEnq time.Time
-	for p := range g.queues {
-		if len(g.queues[p]) == 0 {
-			continue
-		}
-		w := g.queues[p][0]
-		age := now.Sub(w.enqueuedAt)
-		eff := readPriority(p)
-		switch eff {
-		case readUrgent:
-			if age >= urgentPromoteToTopAge {
-				eff = readResponse
-			}
-		case readBackground:
-			if age >= bgPromoteToTopAge {
-				eff = readResponse
-			} else if age >= bgPromoteToUrgentAge {
-				eff = readUrgent
-			}
-		}
-		if bestTier < 0 || eff < bestEff || (eff == bestEff && w.enqueuedAt.Before(bestEnq)) {
-			bestTier = p
-			bestEff = eff
-			bestEnq = w.enqueuedAt
-		}
-	}
-	var next *gateWaiter
-	if bestTier >= 0 {
-		next = g.queues[bestTier][0]
-		g.queues[bestTier] = g.queues[bestTier][1:]
-	}
-	if next != nil {
-		g.mu.Unlock()
-		close(next.ch)
-		return
-	}
-	g.held = false
-	g.mu.Unlock()
-}
-
-func removeWaiter(q []*gateWaiter, target *gateWaiter) ([]*gateWaiter, bool) {
-	for i, w := range q {
-		if w == target {
-			copy(q[i:], q[i+1:])
-			q[len(q)-1] = nil
-			return q[:len(q)-1], true
-		}
-	}
-	return q, false
-}
-
 type Runner struct {
 	client             *platform.Client
 	log                *slog.Logger
 	fallback, roomPoll time.Duration
 	gate               readGate
-	nextRead           time.Time // only the holder of gate touches this
+	nextRead           time.Time // protected by gate.mu
 	paceHold           atomic.Int64
 	cooldown           atomic.Int64
 	pollMode           string
@@ -277,37 +144,15 @@ func (r *Runner) waitForRead(ctx context.Context) (gateWait, error) {
 }
 
 func (r *Runner) waitForReadPriority(ctx context.Context, prio readPriority) (g gateWait, err error) {
-	start := time.Now()
-	if err := r.gate.acquire(ctx, prio); err != nil {
-		g.queue = time.Since(start)
-		return g, err
+	return r.waitForReadIntent(ctx, prio, nil)
+}
+
+func (r *Runner) waitForReadIntent(ctx context.Context, prio readPriority, intent *readIntent) (gateWait, error) {
+	g, err := r.gate.acquireSlot(ctx, prio, r, intent)
+	if err == nil {
+		r.gate.release()
 	}
-	g.queue = time.Since(start)
-	defer r.gate.release()
-	for {
-		now := time.Now()
-		cool := time.Duration(r.cooldown.Load()) - now.Sub(readEpoch)
-		pace := max(r.nextRead.Sub(now), time.Duration(r.paceHold.Load())-now.Sub(readEpoch))
-		d := max(pace, cool)
-		if d <= 0 {
-			break
-		}
-		err := wait(ctx, d)
-		elapsed := time.Since(now)
-		if cool > pace {
-			g.cooldown += elapsed
-		} else {
-			g.pace += elapsed
-		}
-		if err != nil {
-			return g, err
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return g, err
-	}
-	r.nextRead = time.Now().Add(readPace)
-	return g, nil
+	return g, err
 }
 
 func apiError(err error) *platform.APIError {
@@ -332,33 +177,27 @@ func delayFor(err error, base time.Duration) time.Duration {
 }
 
 func (r *Runner) coolReads(d time.Duration) {
-	if d <= 0 {
-		return
-	}
-	now := time.Since(readEpoch)
-	until := int64(now + min(d, time.Duration(math.MaxInt64)-now))
-	for {
-		old := r.cooldown.Load()
-		if old >= until || r.cooldown.CompareAndSwap(old, until) {
-			return
-		}
-	}
+	r.extendReadHold(&r.cooldown, d)
 }
 
 // holdReadPace gently spaces the next /state admission after an abnormally slow HTTP RTT
 // (>= 135ms) so delayed wire arrivals do not bunch with subsequent reads inside the server's
 // 1.0s sliding window and trigger a 1s 429 cooldown storm.
 func (r *Runner) holdReadPace(d time.Duration) {
+	r.extendReadHold(&r.paceHold, d)
+}
+
+func (r *Runner) extendReadHold(deadline *atomic.Int64, d time.Duration) {
 	if d <= 0 {
 		return
 	}
-	now := time.Since(readEpoch)
+	r.gate.mu.Lock()
+	defer r.gate.mu.Unlock()
+	now := r.gate.now().Sub(readEpoch)
 	until := int64(now + min(d, time.Duration(math.MaxInt64)-now))
-	for {
-		old := r.paceHold.Load()
-		if old >= until || r.paceHold.CompareAndSwap(old, until) {
-			return
-		}
+	if until > deadline.Load() {
+		deadline.Store(until)
+		r.gate.wakeBest(readEpoch.Add(now))
 	}
 }
 
@@ -408,7 +247,11 @@ func (c *snapshotCache) remember(st platform.State, tag string) {
 		if s.Turn < 0 || s.Turn > 3 || s.Turn == s.Seat && s.DrawnTile == "" {
 			return
 		}
-	case "deal", "settled", "response_peng", "response_chi":
+	case "response_chi":
+		if s.RespondingSeats == nil {
+			return
+		}
+	case "deal", "settled", "response_peng":
 	default:
 		return
 	}
@@ -426,6 +269,10 @@ func (r *Runner) stateWithPriority(ctx context.Context, id string, seq int64, ca
 }
 
 func (r *Runner) readState(ctx context.Context, id string, seq int64, cache *snapshotCache, prio readPriority, retry bool) (platform.State, time.Time, error) {
+	return r.readStateIntent(ctx, id, seq, cache, prio, retry, nil)
+}
+
+func (r *Runner) readStateIntent(ctx context.Context, id string, seq int64, cache *snapshotCache, prio readPriority, retry bool, intent *readIntent) (platform.State, time.Time, error) {
 	op, stage := "state.full", "state_full"
 	if seq != 0 {
 		op, stage = "state.delta", "state_delta"
@@ -434,18 +281,31 @@ func (r *Runner) readState(ctx context.Context, id string, seq int64, cache *sna
 	retryUnconditional := false
 	read := func(ctx context.Context) (platform.State, error) {
 		ctx = timing.WithRequest(ctx)
-		g, err := r.waitForReadPriority(ctx, prio)
-		admitted := time.Now()
+		current, tier := intent, prio
+		if intent != nil && intent.sentChi {
+			current, tier = &readIntent{gate: &r.gate, origin: "resync"}, readUrgent
+			cache.clear()
+		}
+		g, err := r.waitForReadIntent(ctx, tier, current)
+		if err == nil && intent != nil {
+			intent.source = current.source
+			intent.sentChi = intent.sentChi || current.source == "chi_recheck"
+		}
+		admitted := r.gate.now()
 		if timing.Enabled(ctx) {
 			addStage(ctx, "queue", g.queue)
 			addStage(ctx, "pace", g.pace)
 			addStage(ctx, "cooldown", g.cooldown)
-			defer timing.Emit(ctx, timing.Event{Kind: "gate", Op: op, Outcome: resultName(err, false), At: admitted, US: map[string]int64{"queue": g.queue.Microseconds(), "pace": g.pace.Microseconds(), "cooldown": g.cooldown.Microseconds()}})
+			source, effective := "", ""
+			if current != nil {
+				source, effective = intent.origin, current.source
+			}
+			defer timing.Emit(ctx, timing.Event{Kind: "gate", Op: op, Source: source, EffectiveSource: effective, Outcome: resultName(err, false), At: admitted, US: map[string]int64{"queue": g.queue.Microseconds(), "pace": g.pace.Microseconds(), "cooldown": g.cooldown.Microseconds()}})
 		}
 		if err != nil {
 			return platform.State{}, err
 		}
-		start := time.Now()
+		start := r.gate.now()
 		dispatched = start
 		var s platform.State
 		if cache == nil {
@@ -469,7 +329,7 @@ func (r *Runner) readState(ctx context.Context, id string, seq int64, cache *sna
 				cache.clear()
 			}
 		}
-		rtt := time.Since(start)
+		rtt := r.gate.now().Sub(start)
 		addStage(ctx, stage, rtt)
 		if err == nil && rtt >= slowRTTThreshold {
 			r.holdReadPace(min(rtt-slowRTTBase, slowRTTMaxHold))

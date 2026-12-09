@@ -15,7 +15,7 @@ type latencyCorpus struct {
 	views  []mathai.GameView
 }
 
-func (p *latencyCorpus) Name() string { return "frozen-v6" }
+func (p *latencyCorpus) Name() string { return "fixed-corpus" }
 func (p *latencyCorpus) Decide(v *mathai.GameView) mathai.Action {
 	snap := *v
 	for i := range 4 {
@@ -55,9 +55,9 @@ func BenchmarkV7CandidateDecisionLatency(b *testing.B) {
 		latencyVariant{"v7_cand", mathai.NewMathSolverWithParams(benchpreset.V7Candidate())})
 }
 
-// Run without -race: this gate times the same constructor used by the live bot.
+// Keep the historical V7 budget on its named constructor as the live default changes.
 func BenchmarkV7ChampionDecisionLatency(b *testing.B) {
-	p99 := benchmarkDecisionLatency(b, latencyVariant{"V6", mathai.NewV6MathSolver()}, latencyVariant{"V7", mathai.NewFullMathSolver()})
+	p99 := benchmarkDecisionLatency(b, latencyVariant{"V6", mathai.NewV6MathSolver()}, latencyVariant{"V7", mathai.NewV7MathSolver()})
 	if p99[1][0] >= 25*time.Millisecond || p99[1][1] >= 20*time.Millisecond {
 		b.Fatalf("V7 missed its production CPU budget: draw=%s response=%s", p99[1][0], p99[1][1])
 	}
@@ -69,7 +69,11 @@ type latencyVariant struct {
 }
 
 func benchmarkDecisionLatency(b *testing.B, variants ...latencyVariant) [][2]time.Duration {
-	c := &latencyCorpus{solver: mathai.NewV6MathSolver()}
+	return benchmarkLatencyAgainst(b, mathai.NewV6MathSolver(), variants...)
+}
+
+func benchmarkLatencyAgainst(b *testing.B, control *mathai.MathSolver, variants ...latencyVariant) [][2]time.Duration {
+	c := &latencyCorpus{solver: control}
 	for i := range 4 {
 		mathai.NewSimulator(mathai.DefaultRuleConfig()).PlayMatch([4]mathai.Player{c, c, c, c}, uint64(500001+17*i))
 	}
@@ -99,9 +103,13 @@ func benchmarkDecisionLatency(b *testing.B, variants ...latencyVariant) [][2]tim
 				b.Fatalf("missing %s samples for %s", phase, variant.name)
 			}
 			slices.Sort(ss)
-			idx := (99*len(ss)+99)/100 - 1
-			p99[i][j] = ss[idx]
-			b.ReportMetric(float64(ss[idx])/float64(time.Millisecond), fmt.Sprintf("%s-%s-ms/p99", variant.name, phase))
+			for _, percentile := range [...]int{50, 95, 99} {
+				value := ss[(percentile*len(ss)-1)/100]
+				b.ReportMetric(float64(value)/float64(time.Millisecond), fmt.Sprintf("%s-%s-ms/p%d", variant.name, phase, percentile))
+				if percentile == 99 {
+					p99[i][j] = value
+				}
+			}
 			b.ReportMetric(float64(len(ss)/b.N), phase+"-frames/corpus")
 		}
 	}

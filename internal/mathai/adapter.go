@@ -62,6 +62,28 @@ func (s *MathSolver) DecideWire(snap WireSnapshot, cfg RuleConfig) (WireAction, 
 // source may be a timing estimate. Only change that baseline for a proved,
 // reachable H6 alternative; exact-source simulator views can use Decide.
 func (s *MathSolver) DecideWithPengEvidence(v *GameView, stated *int, rivers [][]string) Action {
+	if (s.Params.EnableResponsePostMeldGang || s.Params.EnableBaotouPostMeldGang) && (v.Phase == "response_chi" || v.Phase == "response_peng") {
+		// The table worker may have guessed a source for pass timing. Only
+		// trust stated/unique river evidence when moving a tile into a meld.
+		local := *s
+		local.postGangSource = -1
+		if len(rivers) == 4 {
+			source := stated
+			if source != nil && *source == -1 {
+				source = nil
+			}
+			if source == nil && v.Phase == "response_chi" {
+				// A real chi window proves the upstream source. Its tile must
+				// still be present; a different matching tail does not refute it.
+				upper := (v.Seat + 3) % 4
+				source = &upper
+			}
+			if from := knownPengDiscarder(v.Seat, v.LastDiscard.String(), source, rivers); from >= 0 {
+				local.postGangSource = int8(from + 1)
+			}
+		}
+		s = &local
+	}
 	if !s.Params.EnablePassPengChiOption || v.Phase != "response_peng" || !s.EnableMelds ||
 		(v.CatchPlay && v.GodDiscarderSeat != v.Seat) || !v.LastDiscard.IsSuited() || v.Hand[v.LastDiscard] < 2 ||
 		CountChiMelds(v.Melds[v.Seat]) >= MaxChiMelds || !HasChiOption(&v.Hand, v.LastDiscard) {

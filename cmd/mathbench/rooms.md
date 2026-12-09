@@ -1,14 +1,40 @@
 # Ten-table room benchmarks
 
-The [released V7](../../docs/measurements/2026-12-08-v7-champion/README.md)
-has three equivalent preset names: `v7`, `v7_final`, and `v7_clean_core`.
-All use the same parameters as live `--strategy math`. The older
-`v7_cand` is a different, experimental policy. To check the release CPU
-budget against frozen V6 on identical frames (without race instrumentation):
+The [production V8](../../docs/measurements/2026-12-09-v8-champion/README.md)
+uses the `v8` preset (the same parameters as `v8_cand`). The frozen V7 remains
+available as `v7`, `v7_final` and `v7_clean_core`; `v7_cand` is a different
+historical experiment. To compare the live V8 constructor with frozen V7
+on identical decision frames (without race instrumentation):
 
 ```powershell
-go test -run '^$' -bench '^BenchmarkV7ChampionDecisionLatency$' -benchtime=1x -count=3 ./internal/mathai
+go test -run '^$' -bench '^BenchmarkV8ChampionDecisionLatency$' -benchtime=1x -count=3 ./internal/mathai
 ```
+
+The original V7-based ablation vectors below are unchanged.
+
+| Preset | Difference from V7 |
+| --- | --- |
+| `v8_a1`, `v8_a2`, `v8_a` | Branch-specific progress in draw backups, meld backups, or both |
+| `v8_b` | Include an executable immediate concealed/added gang after a claim (exclude same-target peng-to-bu) |
+| `v8_c1`, `v8_c` | Admit free ming-gang with seven-pairs guard; C also uses the existing exact-gang refinement |
+| `v8_d1`, `v8_d2` | Remove ordinary historical gang fan uplift; model a single concealed tile using public stock |
+| `v8_d3a`, `v8_d3b`, `v8_d` | Ordinary conditional fan, ordinary collection hazard, or D1+D2+D3a+D3b |
+| `v8_e` | Reprice the immediate Pass draw's two-away stay / shortlisted child at meld-side depth |
+| `v8_core`, `v8_all` | A+B+C+D1+D2; all adds D3a+D3b+E |
+
+Sprint 2 adds separate experiments; `v8_core` and `v8_all` retain their original definitions.
+
+| Preset | Difference from V7 |
+|---|---|
+| `v8_w1`, `v8_w2`, `v8_w3` | Three-away S1 calls; depth-matched three-away pass/calls; ready-only post-claim gang under the response belief |
+| `v8_v2sh1`, `v8_samesh1` | Existing one-away V2 refinement; same-shanten expansion in both V1 and V1Core |
+| `v8_s2_a1e`, `v8_s2_core`, `v8_s2_core_d1` | A1+E; A1+E+D2; A1+E+D2+D1 |
+| `v8_s2_plus_w1`, `v8_s2_plus_w2`, `v8_s2_plus_w3` | Stage-2 core with the indicated new switch only |
+| `v8_s2_plus_w12`, `v8_s2_plus_w123`, `v8_s2_plus_w123_d1` | Stage-2 core + W1/W2; add W3; then add D1 |
+| `v8_cand`, `v8_cand_noe` | A1+E+W3+D1; identical except E is off in the second candidate. Neither includes D2. |
+
+Use fixed seeds and compare ten-table room **blocks**. The stage-1 smoke is
+plumbing and throughput validation, not a selection or rating result.
 
 The existing single-table report includes every simulated table. An additional
 candidate report groups ten consecutive wall seeds. With the default eight

@@ -119,6 +119,21 @@ type GpuSolverParams struct {
 	NonHomogSlope              float32
 	EnablePassPengChiOption    int32 // reuses the final reserved 4-byte ABI slot
 	EnableExactChiArgmax       int32
+
+	EnableBranchWiseDrawImp     int32
+	EnableBranchWiseS1Imp       int32
+	EnableResponsePostMeldGang  int32
+	EnableFreeMingGang          int32
+	DisableHistoricalGangFanTax int32
+	EnableExactMeld4Belief      int32
+	CalibrateLive50Fan          int32
+	CalibrateLive50Hazard       int32
+	EnablePassV1AtSh2           int32
+	EnableS1AtSh3               int32
+	EnableV1MeldAndPassAtSh3    int32
+	EnableBaotouPostMeldGang    int32
+	SameShantenV1Core           int32 // existing Go policy; previously missing from the device ABI
+	EnableRiverMobility         int32 // public river weights used by V0 and S1
 }
 
 func b2i(v bool) int32 {
@@ -228,8 +243,23 @@ func ParamsToGPU(p mathai.SolverParams) GpuSolverParams {
 		EnableCondWhiteCircle:      b2i(p.EnableCondWhiteCircle),
 		EnablePassPengChiOption:    b2i(p.EnablePassPengChiOption),
 		EnableExactChiArgmax:       b2i(p.EnableExactChiArgmax),
-		EnableNonHomogeneousHazard: b2i(p.EnableNonHomogeneousHazard),
-		NonHomogSlope:              float32(p.NonHomogSlope),
+
+		EnableBranchWiseDrawImp:     b2i(p.EnableBranchWiseDrawImp),
+		EnableBranchWiseS1Imp:       b2i(p.EnableBranchWiseS1Imp),
+		EnableResponsePostMeldGang:  b2i(p.EnableResponsePostMeldGang),
+		EnableFreeMingGang:          b2i(p.EnableFreeMingGang),
+		DisableHistoricalGangFanTax: b2i(p.DisableHistoricalGangFanTax),
+		EnableExactMeld4Belief:      b2i(p.EnableExactMeld4Belief),
+		CalibrateLive50Fan:          b2i(p.CalibrateLive50Fan),
+		CalibrateLive50Hazard:       b2i(p.CalibrateLive50Hazard),
+		EnablePassV1AtSh2:           b2i(p.EnablePassV1AtSh2),
+		EnableS1AtSh3:               b2i(p.EnableS1AtSh3),
+		EnableV1MeldAndPassAtSh3:    b2i(p.EnableV1MeldAndPassAtSh3),
+		EnableBaotouPostMeldGang:    b2i(p.EnableBaotouPostMeldGang),
+		SameShantenV1Core:           b2i(p.SameShantenV1Core),
+		EnableRiverMobility:         b2i(p.EnableRiverMobility),
+		EnableNonHomogeneousHazard:  b2i(p.EnableNonHomogeneousHazard),
+		NonHomogSlope:               float32(p.NonHomogSlope),
 	}
 }
 
