@@ -1296,34 +1296,104 @@ func main() {
 	useGPU := flag.Bool("gpu", false, "run benchmark on CUDA GPU (RTX 5080)")
 	gpuDevice := flag.Int("gpu-device", 0, "CUDA GPU device ordinal")
 	gpuBatch := flag.Int("gpu-batch", 0, "GPU seeds per kernel launch (0 = auto)")
+	candONNX := flag.String("candidate-onnx", "", "path to candidate RL ONNX model (CPU 2v2 / 1v3)")
+	baseONNX := flag.String("baseline-onnx", "", "path to baseline RL ONNX model (CPU 2v2)")
 	flag.Parse()
 
 	cfg := mathai.DefaultRuleConfig()
 	cfg.YouCaiBiKao = *ycbk
 	if *useGPU {
+		if strings.TrimSpace(*candONNX) != "" || strings.TrimSpace(*baseONNX) != "" {
+			fmt.Fprintln(os.Stderr, "-candidate-onnx / -baseline-onnx run on CPU ORT engine; omit -gpu")
+			os.Exit(2)
+		}
 		runGPUMode(*mode, *candidate, *baseline, *opp2, *presetList, *opps1v3, cfg, *rounds, *seed, *gpuDevice, *gpuBatch)
 		return
 	}
 	seedCount := max(1, *rounds/(2*cfg.Rounds))
 
-	baseP, ok := presetParams(*baseline)
-	if !ok {
-		fmt.Fprintf(os.Stderr, "unknown baseline preset %q\n", *baseline)
-		os.Exit(2)
+	var basePlayer mathai.Player
+	if pth := strings.TrimSpace(*baseONNX); pth != "" {
+		pl, cleanup, err := loadONNXPlayer(pth)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "load -baseline-onnx failed: %v\n", err)
+			os.Exit(2)
+		}
+		defer cleanup()
+		basePlayer = pl
+	} else {
+		baseP, ok := presetParams(*baseline)
+		if !ok {
+			fmt.Fprintf(os.Stderr, "unknown baseline preset %q\n", *baseline)
+			os.Exit(2)
+		}
+		basePlayer = mathai.NewMathPlayer("Base_"+*baseline, mathai.NewMathSolverWithParams(baseP))
 	}
-	basePlayer := mathai.NewMathPlayer("Base_"+*baseline, mathai.NewMathSolverWithParams(baseP))
 
-	switch *mode {
-	case "2v2":
+	resolveCand := func() (mathai.Player, func()) {
+		if pth := strings.TrimSpace(*candONNX); pth != "" {
+			pl, cleanup, err := loadONNXPlayer(pth)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "load -candidate-onnx failed: %v\n", err)
+				os.Exit(2)
+			}
+			return pl, cleanup
+		}
 		candP, ok := presetParams(*candidate)
 		if !ok {
 			fmt.Fprintf(os.Stderr, "unknown candidate preset %q\n", *candidate)
 			os.Exit(2)
 		}
-		candPlayer := mathai.NewMathPlayer("Cand_"+*candidate, mathai.NewMathSolverWithParams(candP))
-		res := run2v2Duplicate(fmt.Sprintf("2v2 Duplicate: %s vs %s (YCBK=%v)", *candidate, *baseline, *ycbk),
+		return mathai.NewMathPlayer("Cand_"+*candidate, mathai.NewMathSolverWithParams(candP)), func() {}
+	}
+
+	switch *mode {
+	case "2v2":
+		candPlayer, cleanup := resolveCand()
+		defer cleanup()
+		res := run2v2Duplicate(fmt.Sprintf("2v2 Duplicate: %s vs %s (YCBK=%v)", candPlayer.Name(), basePlayer.Name(), *ycbk),
 			candPlayer, basePlayer, cfg, seedCount, *seed, *workers)
 		print2v2Summary(res)
+
+	case "1v3":
+		candPlayer, cleanup := resolveCand()
+		defer cleanup()
+		parts := strings.Split(*opps1v3, ",")
+		if len(parts) != 3 {
+			fmt.Fprintf(os.Stderr, "-opps requires 3 comma-separated presets, got %q\n", *opps1v3)
+			os.Exit(2)
+		}
+		var seated [4]mathai.Player
+		seated[0] = candPlayer
+		var oppCleanups []func()
+		defer func() {
+			for _, fn := range oppCleanups {
+				fn()
+			}
+		}()
+		for i, raw := range parts {
+			name := strings.TrimSpace(raw)
+			if strings.HasSuffix(strings.ToLower(name), ".onnx") {
+				pl, cl, err := loadONNXPlayer(name)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "load 1v3 onnx opponent %q failed: %v\n", name, err)
+					os.Exit(2)
+				}
+				oppCleanups = append(oppCleanups, cl)
+				seated[i+1] = pl
+				continue
+			}
+			op, ok := presetParams(name)
+			if !ok {
+				fmt.Fprintf(os.Stderr, "unknown 1v3 opponent preset %q\n", name)
+				os.Exit(2)
+			}
+			seated[i+1] = mathai.NewMathPlayer(name, mathai.NewMathSolverWithParams(op))
+		}
+		seedCount1v3 := max(1, *rounds/(4*cfg.Rounds))
+		res := run1v3RotationalCPU(fmt.Sprintf("1v3 Rotated: %s vs [%s] (YCBK=%v)", candPlayer.Name(), *opps1v3, *ycbk),
+			seated, cfg, seedCount1v3, *seed, *workers)
+		print1v3CPUSummary(res)
 
 	case "ablation":
 		presets := []string{"v2_prune", "h1_piao", "h1_piao_bold", "h2_shape", "h2_zeroj", "h2_opp", "h2_all", "h3_river", "v3"}

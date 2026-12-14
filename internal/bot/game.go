@@ -178,7 +178,7 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 	adaptive := r.pollMode == "adaptive"
 	wake.filter = adaptive
 	plan := newPollPlan(r.fallback, peng)
-	policy := newTablePolicy(r.strategy, cfg)
+	policy := newTablePolicyWithRL(r.strategy, cfg, r.rlEngine)
 	var sseHealthy atomic.Bool
 	var closedSeq atomic.Int64
 	closedSeq.Store(-1)
@@ -460,7 +460,7 @@ func (r *Runner) playWithConfig(ctx context.Context, id string, peng time.Durati
 		case e != nil && (e.Code == "GAME_NOT_FOUND" || e.Code == "GAME_CRASHED"):
 			return policy.stats, nil
 		case e != nil && (e.Code == "INVALID_ACTION" || e.Status == 409 && e.Code == ""):
-			if r.strategy == StrategyMath {
+			if r.strategy == StrategyMath || r.strategy == StrategyRL {
 				policy.noteRejected(s.RoundNo, st.Seq, s.Phase, action)
 				last = nil
 				cache.clear()

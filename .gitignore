@@ -1,5 +1,12 @@
 /bin/
 /logs/
+/data/
+/checkpoints/
+/runs/
+/models/
+*.onnx
+__pycache__/
+*.pyc
 /.env
 /.env.*
 *.test

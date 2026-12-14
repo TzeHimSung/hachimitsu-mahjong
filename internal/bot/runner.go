@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/platform"
+	"github.com/TzeHimSung/hachimitsu-mahjong/internal/rlinfer"
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/timing"
 )
 
@@ -23,6 +24,8 @@ type Runner struct {
 	pollMode           string
 	cacheState         bool
 	strategy           string
+	rlModelPath        string
+	rlEngine           *rlinfer.Engine
 	roomPause          time.Duration
 	tableFinishGrace   time.Duration
 	matchDelay         time.Duration
@@ -58,13 +61,42 @@ func (r *Runner) SetStateCache(mode string) error {
 	return nil
 }
 
-// SetStrategy selects the decision policy ("math" or "tsumogiri") before Run starts.
+// SetStrategy selects the decision policy ("math", "rl", or "tsumogiri") before Run starts.
 func (r *Runner) SetStrategy(strategy string) error {
-	if strategy != StrategyMath && strategy != StrategyTsumogiri {
-		return errors.New("strategy must be math or tsumogiri")
+	if strategy != StrategyMath && strategy != StrategyRL && strategy != StrategyTsumogiri {
+		return errors.New("strategy must be math, rl, or tsumogiri")
 	}
 	r.strategy = strategy
 	return nil
+}
+
+// SetRLModel loads and validates an ONNX Actor model into a process-wide
+// thread-safe ONNX Runtime session shared across all concurrent room tables.
+func (r *Runner) SetRLModel(path string) error {
+	if path == "" {
+		return errors.New("rl model path is empty")
+	}
+	eng, err := rlinfer.NewEngine(path, rlinfer.Options{IntraOpThreads: 1, InterOpThreads: 1})
+	if err != nil {
+		return err
+	}
+	if r.rlEngine != nil {
+		r.rlEngine.Close()
+	}
+	r.rlModelPath = path
+	r.rlEngine = eng
+	if r.log != nil {
+		r.log.Info("loaded rl onnx model", "summary", eng.Summary())
+	}
+	return nil
+}
+
+// Close releases process-level runner resources such as the shared ONNX session.
+func (r *Runner) Close() {
+	if r.rlEngine != nil {
+		r.rlEngine.Close()
+		r.rlEngine = nil
+	}
 }
 
 // SetReplayDir enables automatic post-room replay event archiving into dir.

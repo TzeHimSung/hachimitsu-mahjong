@@ -36,6 +36,10 @@ type RoomAccumulator struct {
 
 // New2v2Rooms allocates one ten-table room for each mirror of a full block.
 func New2v2Rooms(seeds int) *RoomAccumulator { return newRooms(seeds, 2) }
+
+// New1v3Rooms allocates four seat-rotated ten-table rooms per full block.
+func New1v3Rooms(seeds int) *RoomAccumulator { return newRooms(seeds, 4) }
+
 func new1v3Rooms(seeds int) *RoomAccumulator { return newRooms(seeds, 4) }
 
 func newRooms(seeds, lanes int) *RoomAccumulator {

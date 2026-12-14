@@ -424,3 +424,31 @@ func TestTablesAndLogsShareOneWriter(t *testing.T) {
 		t.Fatalf("lost %d tables", 8*15-count)
 	}
 }
+
+func TestRLCLIFlagValidation(t *testing.T) {
+	var called atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called.Add(1)
+		http.Error(w, "should not be reached", 500)
+	}))
+	defer s.Close()
+
+	// 1. --strategy rl without --model must fail with exit 2 before network.
+	var out bytes.Buffer
+	if code := runWithOrigin(t.Context(), s.URL, []string{"test-room", "--strategy", "rl"}, "tok", io.Discard, &out); code != 2 {
+		t.Fatalf("expected exit 2 without --model, got %d (%s)", code, out.String())
+	}
+	// 2. --model with --strategy math must fail with exit 2 before network.
+	out.Reset()
+	if code := runWithOrigin(t.Context(), s.URL, []string{"match-once", "--strategy", "math", "--model", "x.onnx"}, "tok", io.Discard, &out); code != 2 {
+		t.Fatalf("expected exit 2 for --model with math strategy, got %d (%s)", code, out.String())
+	}
+	// 3. --strategy rl with nonexistent model path must fail before network.
+	out.Reset()
+	if code := runWithOrigin(t.Context(), s.URL, []string{"test-room", "--strategy", "rl", "--model", "does_not_exist.onnx"}, "tok", io.Discard, &out); code != 1 {
+		t.Fatalf("expected exit 1 for missing model file, got %d (%s)", code, out.String())
+	}
+	if called.Load() != 0 {
+		t.Fatalf("expected zero HTTP requests, got %d", called.Load())
+	}
+}

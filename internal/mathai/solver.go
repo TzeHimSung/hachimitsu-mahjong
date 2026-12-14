@@ -114,6 +114,10 @@ func (s *MathSolver) DiscardValueGap(v *GameView, a, d Tile) (float64, bool) {
 }
 
 func (s *MathSolver) chooseDraw(v *GameView, b *TableBelief, values *discardValues) Action {
+	return s.chooseDrawWithEV(v, b, values, nil)
+}
+
+func (s *MathSolver) chooseDrawWithEV(v *GameView, b *TableBelief, values *discardValues, evOut *ActionEVResult) Action {
 	openMelds := len(v.Melds[v.Seat])
 	chiUsed := CountChiMelds(v.Melds[v.Seat])
 	liveWall := v.LiveWall()
@@ -132,6 +136,10 @@ func (s *MathSolver) chooseDraw(v *GameView, b *TableBelief, values *discardValu
 		if huRes.CanHu {
 			canHu = true
 			huVal := b.WinUtility(v, huRes.Fan)
+			if evOut != nil {
+				evOut.HuEV = huVal
+				evOut.HuSet = true
+			}
 			if huVal > bestVal {
 				bestVal = huVal
 				bestAct = Action{Kind: ActHu}
@@ -147,6 +155,10 @@ func (s *MathSolver) chooseDraw(v *GameView, b *TableBelief, values *discardValu
 	if s.EnableGangChain && liveWall > 0 && (v.DrawnTile != NoTile || postMeld) {
 		for _, gTile := range LegalAnGangs(&v.Hand) {
 			val := s.evalGangEV(v, b, gTile, true)
+			if evOut != nil && gTile >= 0 && gTile < TileBai {
+				evOut.SelfGangEV[gTile] = val
+				evOut.SelfGangSet[gTile] = true
+			}
 			if val > bestVal {
 				bestVal = val
 				bestAct = Action{Kind: ActAnGang, Tile: gTile}
@@ -155,6 +167,10 @@ func (s *MathSolver) chooseDraw(v *GameView, b *TableBelief, values *discardValu
 		if !restricted {
 			for _, gTile := range LegalBuGangs(&v.Hand, v.Melds[v.Seat]) {
 				val := s.evalGangEV(v, b, gTile, false)
+				if evOut != nil && gTile >= 0 && gTile < TileBai {
+					evOut.SelfGangEV[gTile] = val
+					evOut.SelfGangSet[gTile] = true
+				}
 				if val > bestVal {
 					bestVal = val
 					bestAct = Action{Kind: ActBuGang, Tile: gTile}
@@ -168,6 +184,10 @@ func (s *MathSolver) chooseDraw(v *GameView, b *TableBelief, values *discardValu
 		if v.DrawnTile != NoTile {
 			d := v.DrawnTile
 			val := s.evalDiscardEV(v, b, d, openMelds, chiUsed, liveWall, canHu, huRes, false)
+			if evOut != nil && d >= 0 && int(d) < NumTileTypes {
+				evOut.DiscardEV[d] = val
+				evOut.DiscardSet[d] = true
+			}
 			if val > bestVal {
 				bestVal = val
 				bestAct = Action{Kind: ActDiscard, Tile: d}
@@ -280,6 +300,10 @@ func (s *MathSolver) chooseDraw(v *GameView, b *TableBelief, values *discardValu
 			values.mask |= 1 << t
 			values.ev[t] = val
 		}
+		if evOut != nil {
+			evOut.DiscardEV[t] = val
+			evOut.DiscardSet[t] = true
+		}
 		if t < TileBai {
 			candV1[t] = val
 			candFeed[t] = feed
@@ -336,12 +360,14 @@ func (s *MathSolver) chooseDraw(v *GameView, b *TableBelief, values *discardValu
 			}
 			bestV2 := math.Inf(-1)
 			bestV2Tile := bestAct.Tile
+			var v2RefVals [TileBai]float64
 			for i := range k {
 				t := closeTiles[i]
 				h13 := v.Hand
 				h13[t]--
 				ev := candEval[t]
 				v2 := s.evalV2(v, b, &h13, &ev, openMelds, chiUsed, liveWall) - candFeed[t]
+				v2RefVals[i] = v2
 				if values != nil {
 					values.mask |= 1 << t
 					values.ev[t] = v2
@@ -351,6 +377,7 @@ func (s *MathSolver) chooseDraw(v *GameView, b *TableBelief, values *discardValu
 					bestV2Tile = Tile(t)
 				}
 			}
+			recordV2Overrides(evOut, closeTiles[:k], v2RefVals[:k])
 			bestAct = Action{Kind: ActDiscard, Tile: bestV2Tile}
 		}
 	}
@@ -394,12 +421,14 @@ func (s *MathSolver) chooseDraw(v *GameView, b *TableBelief, values *discardValu
 			}
 			bestV2 := math.Inf(-1)
 			bestV2Tile := bestAct.Tile
+			var v2ExactVals [3]float64
 			for i := range k {
 				t := closeTiles[i]
 				h13 := v.Hand
 				h13[t]--
 				ev := candEval[t]
 				v2 := refiner.evalExactV2AtSh(v, b, &h13, &ev, openMelds, chiUsed, liveWall, targetSh) - candFeed[t]
+				v2ExactVals[i] = v2
 				if values != nil {
 					values.mask |= 1 << t
 					values.ev[t] = v2
@@ -409,6 +438,7 @@ func (s *MathSolver) chooseDraw(v *GameView, b *TableBelief, values *discardValu
 					bestV2Tile = Tile(t)
 				}
 			}
+			recordV2Overrides(evOut, closeTiles[:k], v2ExactVals[:k])
 			bestAct = Action{Kind: ActDiscard, Tile: bestV2Tile}
 		}
 	}
@@ -2883,11 +2913,21 @@ func (s *MathSolver) w2MeldSkip(v *GameView, b *TableBelief, hand *Counts, ctx *
 
 // decideResponsePeng compares Pass (T_draw V0) vs Peng (max_d V0) vs Ming-Gang (T_gang V0).
 func (s *MathSolver) decideResponsePeng(v *GameView, b *TableBelief) Action {
+	return s.decideResponsePengWithEV(v, b, nil)
+}
+
+func (s *MathSolver) decideResponsePengWithEV(v *GameView, b *TableBelief, evOut *ActionEVResult) Action {
 	if !s.EnableMelds || v.Restricted() || v.LastDiscard == NoTile || v.LastDiscard == TileBai {
+		if evOut != nil {
+			evOut.PassEV, evOut.PassSet = 0, true
+		}
 		return Action{Kind: ActPass}
 	}
 	target := v.LastDiscard
 	if v.Hand[target] < 2 {
+		if evOut != nil {
+			evOut.PassEV, evOut.PassSet = 0, true
+		}
 		return Action{Kind: ActPass}
 	}
 
@@ -2989,6 +3029,15 @@ func (s *MathSolver) decideResponsePeng(v *GameView, b *TableBelief) Action {
 	if p.EnableResponsePostMeldGang || p.EnableBaotouPostMeldGang {
 		bestPengVal = math.Max(bestPengVal, s.responsePostMeldGang(v, b, &hPeng, MeldPeng, target, target, eCur.Baotou, 0))
 	}
+	if evOut != nil {
+		evOut.PassEV = math.Max(passVal, chiFloor)
+		evOut.PassSet = true
+		evOut.PengEV = bestPengVal - p.PengCallMargin
+		if !math.IsInf(chiFloor, -1) {
+			evOut.PengEV = math.Min(evOut.PengEV, bestPengVal)
+		}
+		evOut.PengSet = true
+	}
 	if beatsCallAlternatives(bestPengVal, bestVal, p.PengCallMargin, chiFloor) {
 		bestVal = bestPengVal
 		bestAct = Action{Kind: ActPeng, Tile: target}
@@ -2997,7 +3046,12 @@ func (s *MathSolver) decideResponsePeng(v *GameView, b *TableBelief) Action {
 	if s.EnableGangChain && v.Hand[target] == 3 && liveWall > 0 {
 		// The existing call hurdle is 0.15 raw utility, not the nonready
 		// exposure cost (0.15 * base) charged inside mingGangEV.
-		if beatsCallAlternatives(s.mingGangEV(v, b, &eCur), bestVal, 0.15, chiFloor) {
+		mgVal := s.mingGangEV(v, b, &eCur)
+		if evOut != nil {
+			evOut.MingGangEV = mgVal - 0.15
+			evOut.MingGangSet = true
+		}
+		if beatsCallAlternatives(mgVal, bestVal, 0.15, chiFloor) {
 			bestAct = Action{Kind: ActMingGang, Tile: target}
 		}
 	}
@@ -3167,16 +3221,29 @@ func beatsCallAlternatives(value, baseline, margin, chiFloor float64) bool {
 
 // decideResponseChi compares Pass (T_draw V0) vs every legal Chi option (max_d V0).
 func (s *MathSolver) decideResponseChi(v *GameView, b *TableBelief) Action {
+	return s.decideResponseChiWithEV(v, b, nil)
+}
+
+func (s *MathSolver) decideResponseChiWithEV(v *GameView, b *TableBelief, evOut *ActionEVResult) Action {
 	if !s.EnableMelds || v.Restricted() || v.LastDiscard == NoTile || v.LastDiscard == TileBai {
+		if evOut != nil {
+			evOut.PassEV, evOut.PassSet = 0, true
+		}
 		return Action{Kind: ActPass}
 	}
 	openMelds := len(v.Melds[v.Seat])
 	chiUsed := CountChiMelds(v.Melds[v.Seat])
 	if chiUsed >= MaxChiMelds {
+		if evOut != nil {
+			evOut.PassEV, evOut.PassSet = 0, true
+		}
 		return Action{Kind: ActPass}
 	}
 	opts := LegalChiOptions(&v.Hand, v.LastDiscard)
 	if len(opts) == 0 {
+		if evOut != nil {
+			evOut.PassEV, evOut.PassSet = 0, true
+		}
 		return Action{Kind: ActPass}
 	}
 
@@ -3190,8 +3257,12 @@ func (s *MathSolver) decideResponseChi(v *GameView, b *TableBelief) Action {
 	p := s.params()
 	useV1Meld := p.EnableV1MeldDecision
 	passVal := s.evalImmediateDraw(v, b, &v.Hand, openMelds, chiUsed, liveWall, cCount, cPiao, useV1Meld)
+	if evOut != nil {
+		evOut.PassEV = passVal
+		evOut.PassSet = true
+	}
 	exactArgmax := p.EnableExactChiArgmax || (p.EnablePassPengChiOption && upstreamPair(v))
-	act, _ := s.bestChiOption(v, b, opts, openMelds, chiUsed, liveWall, passVal, exactArgmax)
+	act, _ := s.bestChiOptionWithEV(v, b, opts, openMelds, chiUsed, liveWall, passVal, exactArgmax, evOut)
 	return act
 }
 
@@ -3199,6 +3270,10 @@ func (s *MathSolver) decideResponseChi(v *GameView, b *TableBelief) Action {
 // value. The exact policy ranks calls before comparing to pass; the frozen
 // policy charges the margin again whenever a later option challenges the first.
 func (s *MathSolver) bestChiOption(v *GameView, b *TableBelief, opts [][2]Tile, openMelds, chiUsed, liveWall int, passVal float64, exactArgmax bool) (Action, float64) {
+	return s.bestChiOptionWithEV(v, b, opts, openMelds, chiUsed, liveWall, passVal, exactArgmax, nil)
+}
+
+func (s *MathSolver) bestChiOptionWithEV(v *GameView, b *TableBelief, opts [][2]Tile, openMelds, chiUsed, liveWall int, passVal float64, exactArgmax bool, evOut *ActionEVResult) (Action, float64) {
 	p := s.params()
 	useV1Meld := p.EnableV1MeldDecision
 	inOwnCircle := v.CatchPlay && v.GodDiscarderSeat == v.Seat
@@ -3287,6 +3362,12 @@ func (s *MathSolver) bestChiOption(v *GameView, b *TableBelief, opts [][2]Tile, 
 
 		if p.EnableResponsePostMeldGang || p.EnableBaotouPostMeldGang {
 			bestOptVal = math.Max(bestOptVal, s.responsePostMeldGang(v, b, &hChi, MeldChi, opt[0], opt[1], eCur.Baotou, chiQuotaPenalty))
+		}
+		if evOut != nil {
+			if slot := chiSlotIndex(v.LastDiscard, opt); slot >= 0 {
+				evOut.ChiEV[slot] = bestOptVal - p.ChiCallMargin
+				evOut.ChiSet[slot] = true
+			}
 		}
 		threshold := bestVal
 		if !exactArgmax {

@@ -66,6 +66,9 @@ func (r *Runner) Run(ctx context.Context, mode string) (result error) {
 	if mode != "check" && mode != "test-room" {
 		return errors.New("unknown command")
 	}
+	if mode == "test-room" && r.strategy == StrategyRL && r.rlEngine == nil {
+		return errors.New("strategy rl requires an ONNX model loaded via SetRLModel")
+	}
 	prepare := ctx
 	if mode == "test-room" {
 		var finish func()
@@ -137,6 +140,9 @@ func (r *Runner) Run(ctx context.Context, mode string) (result error) {
 func (r *Runner) RunMatches(ctx context.Context, rooms int) error {
 	if rooms < 1 {
 		return errors.New("rooms must be >= 1")
+	}
+	if r.strategy == StrategyRL && r.rlEngine == nil {
+		return errors.New("strategy rl requires an ONNX model loaded via SetRLModel")
 	}
 	ctx = timing.WithPollMode(ctx, r.pollMode)
 	admissions, cancelAdmissions := r.admissionContext(ctx)

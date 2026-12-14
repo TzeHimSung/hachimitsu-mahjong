@@ -6,10 +6,12 @@ import (
 
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/mathai"
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/platform"
+	"github.com/TzeHimSung/hachimitsu-mahjong/internal/rlinfer"
 )
 
 const (
 	StrategyMath      = "math"
+	StrategyRL        = "rl"
 	StrategyTsumogiri = "tsumogiri"
 	DefaultStrategy   = StrategyMath
 )
@@ -102,6 +104,7 @@ func parsePlatformMelds(raw [][]json.RawMessage) (out [4][]mathai.Meld, totalTil
 type tablePolicy struct {
 	strategy string
 	solver   *mathai.MathSolver
+	rlEngine *rlinfer.Engine
 	cfg      mathai.RuleConfig
 
 	round           int
@@ -121,6 +124,10 @@ type tablePolicy struct {
 }
 
 func newTablePolicy(strategy string, cfg platform.Config) *tablePolicy {
+	return newTablePolicyWithRL(strategy, cfg, nil)
+}
+
+func newTablePolicyWithRL(strategy string, cfg platform.Config, rlEngine *rlinfer.Engine) *tablePolicy {
 	if strategy == "" {
 		strategy = StrategyTsumogiri
 	}
@@ -135,11 +142,12 @@ func newTablePolicy(strategy string, cfg platform.Config) *tablePolicy {
 	}
 	p := &tablePolicy{
 		strategy:        strategy,
+		rlEngine:        rlEngine,
 		cfg:             rc,
 		lastDiscardSeat: -1,
 		stats:           TableStats{Seat: -1},
 	}
-	if strategy == StrategyMath {
+	if strategy == StrategyMath || (strategy == StrategyRL && rlEngine == nil) {
 		p.solver = mathai.NewFullMathSolver()
 	}
 	return p
@@ -260,7 +268,7 @@ func (p *tablePolicy) inferLastDiscardSeat(s *platform.Snapshot) int {
 // decide returns the action for snapshot s at sequence seq.
 // missingCount is how many consecutive refreshes saw an unexpected empty drawn_tile.
 func (p *tablePolicy) decide(s *platform.Snapshot, seq int64, missingCount int) (platform.Action, error) {
-	if p.strategy != StrategyMath {
+	if p.strategy != StrategyMath && p.strategy != StrategyRL {
 		return Decide(*s)
 	}
 	if s.Seat < 0 || s.Seat > 3 {
@@ -380,7 +388,17 @@ func (p *tablePolicy) decide(s *platform.Snapshot, seq int64, missingCount int) 
 		view.PreDrawBaotou = true
 	}
 
-	act := p.solver.DecideWithPengEvidence(&view, s.LastDiscardSeat, s.Discards)
+	var act mathai.Action
+	if p.strategy == StrategyRL && p.rlEngine != nil {
+		var inferErr error
+		act, inferErr = p.rlEngine.Decide(&view)
+		if inferErr != nil {
+			p.stats.Fallbacks++
+			return p.safeFallback(s), nil
+		}
+	} else {
+		act = p.solver.DecideWithPengEvidence(&view, s.LastDiscardSeat, s.Discards)
+	}
 	return toPlatformAction(act, s), nil
 }
 
