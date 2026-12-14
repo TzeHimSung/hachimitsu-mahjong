@@ -70,7 +70,7 @@ func (p *recordingPlayer) Decide(v *mathai.GameView) mathai.Action {
 
 func TestEncodeAndLegalMaskAcrossV8Matches(t *testing.T) {
 	sim := mathai.NewSimulator(mathai.DefaultRuleConfig())
-	solver := mathai.NewFullMathSolver()
+	solver := mathai.NewMathSolver()
 	rec := &recordingPlayer{
 		t:     t,
 		inner: solver,
@@ -129,7 +129,7 @@ func TestEncodeOracleBasic(t *testing.T) {
 func BenchmarkEncodeActor(b *testing.B) {
 	// Capture a realistic corpus of V8 GameViews across 2 matches (~750 frames).
 	sim := mathai.NewSimulator(mathai.DefaultRuleConfig())
-	solver := mathai.NewFullMathSolver()
+	solver := mathai.NewMathSolver()
 	var views []mathai.GameView
 	cap := &viewCapturer{inner: solver, out: &views}
 	sim.PlayMatch([4]mathai.Player{cap, cap, cap, cap}, 97401)

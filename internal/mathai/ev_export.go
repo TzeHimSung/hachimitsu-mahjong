@@ -26,12 +26,11 @@ type ActionEVResult struct {
 // DecideWithEV executes the exact same decision logic as Decide(v) while also
 // recording per-action EV estimates in ActionEVResult.
 func (s *MathSolver) DecideWithEV(v *GameView) ActionEVResult {
-	p := s.params()
-	b := BuildBeliefWithParams(v, &p)
+	b := BuildBelief(v)
 	var out ActionEVResult
 	switch v.Phase {
 	case "draw":
-		out.Action = s.chooseDrawWithEV(v, &b, nil, &out)
+		out.Action = s.decideDrawWithEV(v, &b, &out)
 	case "response_peng":
 		out.Action = s.decideResponsePengWithEV(v, &b, &out)
 	case "response_chi":

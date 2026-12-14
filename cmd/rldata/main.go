@@ -314,15 +314,14 @@ func runGenerate(outDir string, totalMatches int, baseSeed uint64, workers, shar
 	for wID := range workers {
 		go func(workerID int) {
 			defer wg.Done()
-			v8 := mathai.NewFullMathSolver()
-			opps := []*mathai.MathSolver{
-				mathai.NewV7MathSolver(),
-				mathai.NewV6MathSolver(),
-				mathai.NewMathSolverWithParams(benchpreset.OppShiye()),
-				mathai.NewMathSolverWithParams(benchpreset.OppYoumiya()),
-				mathai.NewMathSolverWithParams(benchpreset.OppAAA()),
+			v8 := mathai.NewMathSolver()
+			opps := []mathai.Player{
+				mathai.NewMathPlayer("v8_opp", mathai.NewMathSolver()),
+				benchpreset.NewOppShiye(),
+				benchpreset.NewOppYoumiya(),
+				benchpreset.NewOppAAA(),
 			}
-			stdBot := mathai.StandardEVBot{}
+			stdBot := mathai.GreedyShantenBot{}
 			rng := rand.New(rand.NewPCG(baseSeed+uint64(workerID)*7919+17, uint64(workerID)^0xdeadbeef12345678))
 
 			for mIdx := range jobs {
@@ -400,8 +399,8 @@ func simulateAndCollectMatch(
 	seed uint64,
 	mIdx int,
 	v8 *mathai.MathSolver,
-	opps []*mathai.MathSolver,
-	stdBot mathai.StandardEVBot,
+	opps []mathai.Player,
+	stdBot mathai.Player,
 	rng *rand.Rand,
 	epsExplore float64,
 	isVal bool,
@@ -422,15 +421,15 @@ func simulateAndCollectMatch(
 		if (mIdx/10)%6 == 5 {
 			o2 = stdBot
 		} else {
-			o2 = mathai.NewMathPlayer("opp", opps[(mIdx/10+2)%len(opps)])
+			o2 = opps[(mIdx/10+2)%len(opps)]
 		}
 		if (mIdx/10)%2 == 0 {
 			seatMode = [4]int{0, 1, 0, 1}
-			seatOpp[1] = mathai.NewMathPlayer("opp1", o1)
+			seatOpp[1] = o1
 			seatOpp[3] = o2
 		} else {
 			seatMode = [4]int{1, 0, 1, 0}
-			seatOpp[0] = mathai.NewMathPlayer("opp1", o1)
+			seatOpp[0] = o1
 			seatOpp[2] = o2
 		}
 	default:

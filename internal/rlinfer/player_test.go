@@ -205,7 +205,7 @@ func BenchmarkRLDecisionLatency(b *testing.B) {
 
 	// Capture real decision frames using the exact same four frozen V7 seeds as V8 latency gate.
 	sim := mathai.NewSimulator(mathai.DefaultRuleConfig())
-	v7 := mathai.NewV7MathSolver()
+	v7 := mathai.NewMathSolver()
 	var views []mathai.GameView
 	cap := &frameCap{inner: v7, out: &views}
 	for i := range 4 {

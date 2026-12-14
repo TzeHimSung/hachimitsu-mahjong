@@ -21,7 +21,7 @@ const clockToleranceUS = 5_000
 
 var (
 	kinds         = strings.Fields("start end http stream gate wait lifecycle wake notice observe action state recovery scheduler")
-	ops           = strings.Fields("me warmup.me rules ready match tournament test.games state.full state.delta notify.open notify.first_frame notify.lifetime notify.reconnect action.pass action.discard action.other room.admission warmup startup timer resync sse watermark pass discard phase_probe phase_retry reconnect")
+	ops           = strings.Fields("me warmup.me rules ready match tournament test.games test.events state.full state.delta notify.open notify.first_frame notify.lifetime notify.reconnect action.pass action.discard action.other room.admission warmup startup timer resync sse watermark pass discard phase_probe phase_retry chi_recheck reconnect final_snapshot")
 	wakeSources   = strings.Fields("startup sse resync timer phase_probe phase_retry chi_recheck reconnect final_snapshot")
 	outcomes      = strings.Fields("ok eligible running closed selected api idle eof canceled deadline timeout rejected limited uncertain uncertain_timeout transport protocol invalid error")
 	stateOutcomes = slices.Concat(outcomes, strings.Fields("terminal gap pending snapshot events unchanged ahead short new_discard"))
@@ -76,7 +76,7 @@ type localData struct {
 	games                                       map[string]int
 	wakes                                       map[string]int
 	scheduler                                   map[string]int
-	routes, modes                               map[string]bool
+	routes                                      map[string]bool
 	state                                       map[timing.Group]int
 	notices, coalesced, observations, retryHTTP int
 	fullGET, conditional, notModified, bodies   int
@@ -84,7 +84,7 @@ type localData struct {
 }
 
 func newLocal() *localData {
-	return &localData{main: timing.Summary{}, net: timing.Summary{}, errors: map[errorKey]int{}, games: map[string]int{}, wakes: map[string]int{}, state: map[timing.Group]int{}, scheduler: map[string]int{}, routes: map[string]bool{}, modes: map[string]bool{}}
+	return &localData{main: timing.Summary{}, net: timing.Summary{}, errors: map[errorKey]int{}, games: map[string]int{}, wakes: map[string]int{}, state: map[timing.Group]int{}, scheduler: map[string]int{}, routes: map[string]bool{}}
 }
 
 func success(s string) bool {
@@ -95,15 +95,14 @@ func (d *localData) add(r *trace, e timing.Event) {
 	if e.Route == "direct" || e.Route == "env" {
 		d.routes[e.Route] = true
 	}
-	if e.PollMode == "legacy" || e.PollMode == "adaptive" {
-		d.modes[e.PollMode] = true
-	}
 	if e.Kind == "scheduler" {
 		switch e.Op {
-		case "sse.stale", "sse.covered", "probe.armed", "probe.merged", "state.regressed", "state.unknown_round":
-			if e.Count > 0 {
-				d.scheduler[e.Op] += e.Count
+		case "sse.stale", "sse.covered", "probe.armed", "probe.merged", "chi_recheck.armed", "chi_recheck.merged", "state.regressed", "state.unknown_round", "state.seat_mismatch":
+			n := e.Count
+			if n <= 0 {
+				n = 1
 			}
+			d.scheduler[e.Op] += n
 		}
 		return
 	}
@@ -325,12 +324,6 @@ func readTrace(path string, n int, seen map[string]*trace, data *localData) *tra
 	return r
 }
 
-// Write renders version 1 client traces. An absent replay is not an error:
-// local monotonic stage measurements do not require server evidence.
-func Write(w io.Writer, dir, replayPath string) error {
-	return WriteWithOptions(w, dir, Options{ReplayPath: replayPath})
-}
-
 // Options selects replay evidence and optional observed window-budget output.
 type Options struct {
 	ReplayPath, ReplayDir, BudgetConfig, BudgetCSV string
@@ -433,7 +426,7 @@ func localReport(w io.Writer, runs []*trace, d *localData) {
 	fmt.Fprintf(w, "Trace files: %d; complete and lossless: %d; missing footer: %d; malformed files: %d; duplicate-run files: %d; reported dropped records: %d.\n\n", len(runs), complete, missing, bad, dupes, dropped)
 	fmt.Fprintf(w, "Unstable clocks: %d; missing host tags: %d. Cross-seat comparisons require the same host and wall/monotonic agreement within %.0f ms of each process header.\n\n", unstable, unknown, float64(clockToleranceUS)/1000)
 	fmt.Fprintf(w, "Detail coverage: %d table(s), %d eligible observations, %d notification watermarks, %d coalesced notifications, %d HTTP attempts numbered above one. Wakes: startup %d, SSE %d, timer %d, resync %d.\n\n", len(d.games), d.observations, d.notices, d.coalesced, d.retryHTTP, d.wakes["startup"], d.wakes["sse"], d.wakes["timer"], d.wakes["resync"])
-	if len(d.routes)+len(d.modes)+len(d.scheduler) > 0 {
+	if len(d.routes)+len(d.scheduler) > 0 {
 		names := func(m map[string]bool) string {
 			var a []string
 			for k := range m {
@@ -445,8 +438,8 @@ func localReport(w io.Writer, runs []*trace, d *localData) {
 			}
 			return strings.Join(a, ", ")
 		}
-		fmt.Fprintf(w, "Routing: %s; polling: %s. Suppressed watermarks: stale %d, covered in flight %d. Window hints armed %d, merged with ordinary reads %d; boundary checks %d, second checks %d, reconnect wakes %d. Hints schedule reads only.\n\n", names(d.routes), names(d.modes), d.scheduler["sse.stale"], d.scheduler["sse.covered"], d.scheduler["probe.armed"], d.scheduler["probe.merged"], d.wakes["phase_probe"], d.wakes["phase_retry"], d.wakes["reconnect"])
-		fmt.Fprintf(w, "State anomalies: regressed %d, unknown round %d.\n\n", d.scheduler["state.regressed"], d.scheduler["state.unknown_round"])
+		fmt.Fprintf(w, "Routing: %s. Suppressed watermarks: stale %d, covered in flight %d. Window hints armed %d, merged with ordinary reads %d; boundary checks %d, second checks %d, chi rechecks armed %d (merged %d, fired %d), reconnect wakes %d. Hints schedule reads only.\n\n", names(d.routes), d.scheduler["sse.stale"], d.scheduler["sse.covered"], d.scheduler["probe.armed"], d.scheduler["probe.merged"], d.wakes["phase_probe"], d.wakes["phase_retry"], d.scheduler["chi_recheck.armed"], d.scheduler["chi_recheck.merged"], d.wakes["chi_recheck"], d.wakes["reconnect"])
+		fmt.Fprintf(w, "State anomalies: regressed %d, unknown round %d, seat mismatch %d.\n\n", d.scheduler["state.regressed"], d.scheduler["state.unknown_round"], d.scheduler["state.seat_mismatch"])
 	}
 	if d.fullGET > 0 {
 		body := "N/A"

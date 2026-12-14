@@ -129,7 +129,7 @@ func newTablePolicy(strategy string, cfg platform.Config) *tablePolicy {
 
 func newTablePolicyWithRL(strategy string, cfg platform.Config, rlEngine *rlinfer.Engine) *tablePolicy {
 	if strategy == "" {
-		strategy = StrategyTsumogiri
+		strategy = DefaultStrategy
 	}
 	rounds := cfg.Rounds
 	if rounds <= 0 {
@@ -148,7 +148,7 @@ func newTablePolicyWithRL(strategy string, cfg platform.Config, rlEngine *rlinfe
 		stats:           TableStats{Seat: -1},
 	}
 	if strategy == StrategyMath || (strategy == StrategyRL && rlEngine == nil) {
-		p.solver = mathai.NewFullMathSolver()
+		p.solver = mathai.NewMathSolver()
 	}
 	return p
 }

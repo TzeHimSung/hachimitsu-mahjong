@@ -23,15 +23,14 @@ func smokeModelPath(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := filepath.Clean(filepath.Join(wd, "..", "..", "models", "smoke_s1.onnx"))
-	if _, err := os.Stat(p); err != nil {
-		p2 := filepath.Clean(filepath.Join(wd, "..", "..", "models", "smoke_actor.onnx"))
-		if _, err2 := os.Stat(p2); err2 != nil {
-			t.Skipf("no smoke ONNX model present (%v)", err)
+	for _, name := range []string{"rl_champion.onnx", "smoke_s1.onnx", "smoke_actor.onnx"} {
+		p := filepath.Clean(filepath.Join(wd, "..", "..", "models", name))
+		if _, err := os.Stat(p); err == nil {
+			return p
 		}
-		return p2
 	}
-	return p
+	t.Skip("no smoke or champion ONNX model present")
+	return ""
 }
 
 func TestRLStrategyRequiresModelBeforeNetwork(t *testing.T) {
@@ -41,7 +40,11 @@ func TestRLStrategyRequiresModelBeforeNetwork(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := platform.NewClient(srv.URL, "tok")
+	c, err := platform.NewRoutedClient(srv.URL, "tok", "direct")
+	if err != nil {
+		t.Fatalf("NewRoutedClient: %v", err)
+	}
+	defer c.Close()
 	r := NewRunner(c, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err := r.SetStrategy(StrategyRL); err != nil {
 		t.Fatalf("SetStrategy(rl): %v", err)
@@ -138,7 +141,10 @@ func TestRLStrategyPlayAnd409FallbackAndTenTableConcurrency(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := platform.NewClient(srv.URL, "tok")
+	c, err := platform.NewRoutedClient(srv.URL, "tok", "direct")
+	if err != nil {
+		t.Fatalf("NewRoutedClient: %v", err)
+	}
 	defer c.Close()
 	r := NewRunner(c, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	r.fallback = 20 * time.Millisecond
@@ -152,9 +158,9 @@ func TestRLStrategyPlayAnd409FallbackAndTenTableConcurrency(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	stats, err := r.playWithConfig(ctx, "g-rl", 50*time.Millisecond, platform.Config{BaseScore: 1, Rounds: 8})
+	stats, err := r.play(ctx, "g-rl", 50*time.Millisecond, platform.Config{BaseScore: 1, Rounds: 8})
 	if err != nil {
-		t.Fatalf("playWithConfig(rl): %v", err)
+		t.Fatalf("play(rl): %v", err)
 	}
 	if stats.Rejected != 1 || stats.Fallbacks != 1 {
 		t.Fatalf("expected 1 rejection + 1 safe fallback, got rejected=%d fallbacks=%d", stats.Rejected, stats.Fallbacks)

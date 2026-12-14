@@ -436,35 +436,25 @@ type VecEnv struct {
 
 type nativeBank struct {
 	v8      *mathai.MathSolver
-	v7      *mathai.MathSolver
-	shiye   *mathai.MathSolver
-	youmiya *mathai.MathSolver
-	aaa     *mathai.MathSolver
-	stdEV   mathai.StandardEVBot
+	shiye   mathai.Player
+	youmiya mathai.Player
+	aaa     mathai.Player
 	greedy  mathai.GreedyShantenBot
 }
 
 func newNativeBank() *nativeBank {
-	shiyeP := benchpreset.OppShiye()
-	// Keep training-archetype OppShiye fast (avoid V2 search inside 1v3 rollout workers;
-	// exact V2 OppShiye is still used verbatim in official mathbench 1v3 evaluations).
-	shiyeP.EnableExactV2Sh1 = false
-	shiyeP.EnableExactV2Sh2 = false
 	return &nativeBank{
-		v8:      mathai.NewFullMathSolver(),
-		v7:      mathai.NewV7MathSolver(),
-		shiye:   mathai.NewMathSolverWithParams(shiyeP),
-		youmiya: mathai.NewMathSolverWithParams(benchpreset.OppYoumiya()),
-		aaa:     mathai.NewMathSolverWithParams(benchpreset.OppAAA()),
+		v8:      mathai.NewMathSolver(),
+		shiye:   benchpreset.NewOppShiye(),
+		youmiya: benchpreset.NewOppYoumiya(),
+		aaa:     benchpreset.NewOppAAA(),
 	}
 }
 
 func (b *nativeBank) decide(slot int32, v *mathai.GameView) mathai.Action {
 	switch slot {
-	case SlotNativeV8:
+	case SlotNativeV8, SlotNativeV7:
 		return b.v8.Decide(v)
-	case SlotNativeV7:
-		return b.v7.Decide(v)
 	case SlotNativeShiye:
 		return b.shiye.Decide(v)
 	case SlotNativeYoumiya:
@@ -472,7 +462,7 @@ func (b *nativeBank) decide(slot int32, v *mathai.GameView) mathai.Action {
 	case SlotNativeAAA:
 		return b.aaa.Decide(v)
 	case SlotNativeStdEV:
-		return b.stdEV.Decide(v)
+		return b.greedy.Decide(v)
 	default:
 		return b.greedy.Decide(v)
 	}

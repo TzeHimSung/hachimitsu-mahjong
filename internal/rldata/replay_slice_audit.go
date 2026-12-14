@@ -675,7 +675,7 @@ func RunSliceAudit(opts SliceAuditOptions) (string, error) {
 	for wID := range numW {
 		go func(wid int) {
 			defer wg.Done()
-			v8 := mathai.NewFullMathSolver()
+			v8 := mathai.NewMathSolver()
 			auds := workerAudits[wid]
 			var rlPlayer *rlinfer.RLPlayer
 			if eng != nil {

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/timing"
+	"github.com/TzeHimSung/hachimitsu-mahjong/internal/version"
 )
 
 const (
@@ -26,7 +27,6 @@ const (
 	maxResponse       = 8 << 20
 	maxReplayResponse = 16 << 20
 	maxErrorBody      = 64 << 10
-	clientName        = "hachimitsu-go/1"
 )
 
 var (
@@ -67,10 +67,6 @@ type Client struct {
 	lifetime   context.Context
 	shutdown   context.CancelFunc
 	identityH2 atomic.Bool
-}
-
-func NewClient(baseURL, token string) *Client {
-	return newClient(baseURL, token, "env")
 }
 
 // NewRoutedClient pins a single proxy policy to all requests on a new pool.
@@ -153,11 +149,6 @@ func (c *Client) me(ctx context.Context, op string) (Me, error) {
 		return false
 	})
 	return me, err
-}
-
-// Warmup primes the existing pool with concurrent read-only identity requests.
-func (c *Client) Warmup(ctx context.Context, connections int) error {
-	return errors.Join(c.WarmupFailures(ctx, connections)...)
 }
 
 // WarmupFailures returns one error per failed slot, so a retry need not reissue
@@ -439,8 +430,8 @@ func (c *Client) request(ctx context.Context, method, path string, payload []byt
 		req.Header.Set("If-None-Match", cond.tag)
 	}
 	req.Header.Set("Accept-Encoding", "gzip")
-	req.Header.Set("User-Agent", clientName)
-	req.Header.Set("X-Majiang-Client", clientName)
+	req.Header.Set("User-Agent", version.ClientName())
+	req.Header.Set("X-Majiang-Client", version.ClientName())
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

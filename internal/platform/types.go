@@ -69,9 +69,14 @@ func (g *Game) UnmarshalJSON(b []byte) error {
 }
 
 type Config struct {
-	Kind                                                                   string
-	M, Rounds, BaseScore, PengTimeoutSec, ChiTimeoutSec, DiscardTimeoutSec int
-	YouCaiBiKao                                                            bool
+	Kind              string `json:"Kind"`
+	M                 int    `json:"M"`
+	Rounds            int    `json:"Rounds"`
+	BaseScore         int    `json:"BaseScore"`
+	PengTimeoutSec    int    `json:"PengTimeoutSec"`
+	ChiTimeoutSec     int    `json:"ChiTimeoutSec"`
+	DiscardTimeoutSec int    `json:"DiscardTimeoutSec"`
+	YouCaiBiKao       bool   `json:"YouCaiBiKao"`
 }
 
 type RankingEntry struct {

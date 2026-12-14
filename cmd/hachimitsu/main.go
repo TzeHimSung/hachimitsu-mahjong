@@ -17,9 +17,10 @@ import (
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/routecheck"
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/timing"
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/timingreport"
+	"github.com/TzeHimSung/hachimitsu-mahjong/internal/version"
 )
 
-const usage = "Usage: hachimitsu check [--route env|direct | --compare-routes] [--trace-dir DIR]\n       hachimitsu test-room [--strategy math|rl|tsumogiri] [--model FILE] [--poll-mode legacy|adaptive] [--state-cache off|etag] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu match-once [--strategy math|rl|tsumogiri] [--model FILE] [--rooms N] [--target-elo N] [--poll-mode legacy|adaptive] [--state-cache off|etag] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu timing-report --trace-dir DIR [--replay FILE | --replay-dir DIR] [--budget-config FILE] [--budget-csv FILE]\nDefaults: strategy=" + bot.DefaultStrategy + ", rooms=1, target-elo=0 (off), route=env, poll-mode=" + bot.DefaultPollMode + ", state-cache=" + bot.DefaultStateCache + ". Set MAJIANG_TOKEN for player commands only. Only match-once enters public matchmaking. For either room command, Ctrl+C finishes the admitted room and archives configured replays; press twice to cancel."
+const usage = "Usage: hachimitsu check [--route env|direct | --compare-routes] [--trace-dir DIR]\n       hachimitsu test-room [--strategy math|rl|tsumogiri] [--model FILE] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu match-once [--strategy math|rl|tsumogiri] [--model FILE] [--rooms N] [--target-elo N] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu timing-report --trace-dir DIR [--replay FILE | --replay-dir DIR] [--budget-config FILE] [--budget-csv FILE]\n       hachimitsu version | --version\nDefaults: strategy=" + bot.DefaultStrategy + ", rooms=1, target-elo=0 (off), route=env. Set MAJIANG_TOKEN for player commands only. Only match-once enters public matchmaking. For either room command, Ctrl+C finishes the admitted room and archives configured replays; press twice to cancel."
 
 const origin = "https://www.aihangma.com"
 
@@ -34,20 +35,13 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 	return l.w.Write(p)
 }
 
-func run(ctx context.Context, args []string, token string, out io.Writer) int {
-	return runIO(ctx, args, token, out, out)
-}
-func runIO(ctx context.Context, args []string, token string, stdout, out io.Writer) int {
-	return runWithOrigin(ctx, origin, args, token, stdout, out)
-}
-
-func runWithOrigin(ctx context.Context, endpoint string, args []string, token string, stdout, out io.Writer) int {
-	return runWithSignals(ctx, endpoint, args, token, stdout, out, nil)
-}
-
 func runWithSignals(ctx context.Context, endpoint string, args []string, token string, stdout, out io.Writer, interrupts <-chan os.Signal) int {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
 		fmt.Fprintln(stdout, usage)
+		return 0
+	}
+	if len(args) == 1 && (args[0] == "--version" || args[0] == "-v" || args[0] == "version") {
+		fmt.Fprintf(stdout, "hachimitsu %s\n", version.Version)
 		return 0
 	}
 	if len(args) == 0 || args[0] != "check" && args[0] != "test-room" && args[0] != "match-once" && args[0] != "timing-report" {
@@ -58,8 +52,7 @@ func runWithSignals(ctx context.Context, endpoint string, args []string, token s
 	fs.SetOutput(io.Discard)
 	dir := fs.String("trace-dir", "", "local timing directory")
 	var report timingreport.Options
-	route, poll := "env", bot.DefaultPollMode
-	cache := bot.DefaultStateCache
+	route := "env"
 	strategy := bot.DefaultStrategy
 	modelPath := ""
 	replayDir := ""
@@ -78,8 +71,6 @@ func runWithSignals(ctx context.Context, endpoint string, args []string, token s
 		} else {
 			fs.StringVar(&strategy, "strategy", bot.DefaultStrategy, "decision strategy (math, rl, or tsumogiri)")
 			fs.StringVar(&modelPath, "model", "", "path to Actor ONNX model (required when --strategy rl)")
-			fs.StringVar(&poll, "poll-mode", bot.DefaultPollMode, "state scheduling mode")
-			fs.StringVar(&cache, "state-cache", bot.DefaultStateCache, "full-state validation mode")
 			fs.StringVar(&replayDir, "replay-dir", "", "save post-room replay event logs into directory")
 			if args[0] == "match-once" {
 				fs.IntVar(&rooms, "rooms", 1, "number of sequential public match rooms to play")
@@ -97,7 +88,7 @@ func runWithSignals(ctx context.Context, endpoint string, args []string, token s
 			routeSet = true
 		}
 	})
-	if route != "env" && route != "direct" || poll != "adaptive" && poll != "legacy" || cache != "off" && cache != "etag" ||
+	if route != "env" && route != "direct" ||
 		(strategy != bot.StrategyMath && strategy != bot.StrategyRL && strategy != bot.StrategyTsumogiri) ||
 		(roomCommand(args[0]) && strategy == bot.StrategyRL && strings.TrimSpace(modelPath) == "") ||
 		(roomCommand(args[0]) && strategy != bot.StrategyRL && strings.TrimSpace(modelPath) != "") ||
@@ -151,10 +142,7 @@ func runWithSignals(ctx context.Context, endpoint string, args []string, token s
 	}
 	runner := bot.NewRunner(client, log)
 	defer runner.Close()
-	if err = runner.SetPollMode(poll); err == nil {
-		err = runner.SetStateCache(cache)
-	}
-	if err == nil && (args[0] == "test-room" || args[0] == "match-once") {
+	if args[0] == "test-room" || args[0] == "match-once" {
 		err = runner.SetStrategy(strategy)
 		if err == nil && strategy == bot.StrategyRL {
 			err = runner.SetRLModel(strings.TrimSpace(modelPath))
@@ -228,7 +216,7 @@ func main() {
 		os.Exit(code)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	code := runIO(ctx, os.Args[1:], os.Getenv("MAJIANG_TOKEN"), os.Stdout, os.Stderr)
+	code := runWithSignals(ctx, origin, os.Args[1:], os.Getenv("MAJIANG_TOKEN"), os.Stdout, os.Stderr, nil)
 	stop()
 	os.Exit(code)
 }

@@ -12,7 +12,7 @@ import (
 func TestRawFrameRoundtripExactFeatureParity(t *testing.T) {
 	cfg := mathai.DefaultRuleConfig()
 	env := rlenv.NewMatchEnv(cfg, 97401)
-	solver := mathai.NewFullMathSolver()
+	solver := mathai.NewMathSolver()
 
 	directTile := make([]float32, rlfeat.TileFeatSize)
 	directSeq := make([]int32, rlfeat.SeqFeatSize)

@@ -46,7 +46,6 @@ type Event struct {
 	Source            string           `json:"source,omitempty"`
 	EffectiveSource   string           `json:"effective_source,omitempty"`
 	Route             string           `json:"route,omitempty"`
-	PollMode          string           `json:"poll_mode,omitempty"`
 	Round             int              `json:"round,omitempty"`
 	Seat              int              `json:"seat"`
 	Phase             string           `json:"phase,omitempty"`
@@ -76,8 +75,8 @@ type scope struct {
 	game        string
 	cycle       uint64
 	attempt     int
-	request     uint64
-	route, poll string
+	request uint64
+	route   string
 }
 type scopeKey struct{}
 
@@ -116,14 +115,6 @@ func WithRoute(ctx context.Context, route string) context.Context {
 		return ctx
 	}
 	s.route = route
-	return context.WithValue(ctx, scopeKey{}, s)
-}
-func WithPollMode(ctx context.Context, mode string) context.Context {
-	s := get(ctx)
-	if s.r == nil || s.poll == mode || (mode != "legacy" && mode != "adaptive") {
-		return ctx
-	}
-	s.poll = mode
 	return context.WithValue(ctx, scopeKey{}, s)
 }
 func WithRequest(ctx context.Context) context.Context {
@@ -180,9 +171,6 @@ func Open(dir string, summary io.Writer) (*Recorder, error) {
 	return startRecorder(run, f, summary, 2048), nil
 }
 
-func newRecorder(detail io.WriteCloser, summary io.Writer, capacity int) *Recorder {
-	return startRecorder(rand.Text(), detail, summary, capacity)
-}
 func startRecorder(run string, detail io.WriteCloser, summary io.Writer, capacity int) *Recorder {
 	if summary == nil {
 		summary = io.Discard
@@ -250,7 +238,7 @@ func Emit(ctx context.Context, e Event) {
 		return
 	}
 	e.Game, e.Cycle, e.Attempt = s.game, s.cycle, s.attempt
-	e.Route, e.PollMode = s.route, s.poll
+	e.Route = s.route
 	if e.RequestID == 0 {
 		e.RequestID = s.request
 	}

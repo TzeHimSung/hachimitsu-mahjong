@@ -65,11 +65,6 @@ func (g *readGate) now() time.Time {
 	return time.Now()
 }
 
-func (g *readGate) acquire(ctx context.Context, prio readPriority) error {
-	_, err := g.acquireSlot(ctx, prio, nil, nil)
-	return err
-}
-
 type readIntent struct {
 	gate      *readGate
 	origin    string

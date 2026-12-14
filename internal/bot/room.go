@@ -62,7 +62,6 @@ func (r *Runner) Run(ctx context.Context, mode string) (result error) {
 	if mode == "match-once" {
 		return r.RunMatches(ctx, 1)
 	}
-	ctx = timing.WithPollMode(ctx, r.pollMode)
 	if mode != "check" && mode != "test-room" {
 		return errors.New("unknown command")
 	}
@@ -144,7 +143,6 @@ func (r *Runner) RunMatches(ctx context.Context, rooms int) error {
 	if r.strategy == StrategyRL && r.rlEngine == nil {
 		return errors.New("strategy rl requires an ONNX model loaded via SetRLModel")
 	}
-	ctx = timing.WithPollMode(ctx, r.pollMode)
 	admissions, cancelAdmissions := r.admissionContext(ctx)
 	defer cancelAdmissions()
 	if r.drainCtx.Err() != nil {
@@ -456,16 +454,6 @@ type gameResult struct {
 	err   error
 }
 
-func (r *Runner) follow(ctx context.Context, id string, private bool) (result error) {
-	_, err := r.followRoom(ctx, id, private, platform.Config{}, "")
-	return err
-}
-
-func (r *Runner) followWithRules(ctx context.Context, id string, private bool, rules platform.Config) (result error) {
-	_, err := r.followRoom(ctx, id, private, rules, "")
-	return err
-}
-
 func (r *Runner) followRoom(ctx context.Context, id string, needsReady bool, rules platform.Config, myUserID string) (summary RoomSummary, result error) {
 	summary.RoomID = id
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -655,7 +643,7 @@ func (r *Runner) followRoom(ctx context.Context, id string, needsReady bool, rul
 				workers.Add(1)
 				go func(id string, peng time.Duration, cfg platform.Config) {
 					defer workers.Done()
-					stats, err := r.playWithConfig(tableCtx, id, peng, cfg)
+					stats, err := r.play(tableCtx, id, peng, cfg)
 					if e := apiError(err); e != nil && (e.Status == 401 || e.Status == 403) {
 						cancel(err)
 					}

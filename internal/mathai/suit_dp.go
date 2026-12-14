@@ -127,15 +127,6 @@ func unpackSuitDeficit(v uint64) SuitDeficit {
 	return d
 }
 
-// suitKey encodes 9 counts (each 0..4) into 0..5^9-1.
-func suitKey(c []uint8) int {
-	key := 0
-	for i := range 9 {
-		key = key*5 + int(c[i])
-	}
-	return key
-}
-
 // LookupSuitDeficit returns the exact SuitDeficit for a 9-rank numbered suit.
 // Uses a lock-free lazy cache: ~1 us on first miss, ~3 ns on hit.
 func LookupSuitDeficit(c []uint8) SuitDeficit {

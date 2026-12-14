@@ -128,9 +128,9 @@ func CanQiduiHu(c *Counts, openMelds int) (ok bool, quads int) {
 
 // branchGain catches progress on an active route hidden by a different route's
 // smaller shanten. A called meld closes the seven-pairs route.
-func (e *Hand13Eval) branchGain(child *Hand13Eval, baotou, closedQ bool) bool {
-	return child.StdShanten < e.StdShanten || baotou && (child.StdBTShanten < e.StdBTShanten ||
-		closedQ && child.QiduiBTShan < e.QiduiBTShan)
+func (e *Hand13Eval) branchGain(child *Hand13Eval, closedQ bool) bool {
+	return child.StdShanten < e.StdShanten || child.StdBTShanten < e.StdBTShanten ||
+		closedQ && child.QiduiBTShan < e.QiduiBTShan
 }
 
 // HuResult holds the exact winning evaluation matching aihangma.com's /portal/api/tools/fan-calc.

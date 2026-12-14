@@ -60,9 +60,6 @@ func (t Tile) String() string {
 	return tileNames[t]
 }
 
-// IsJoker reports whether t is 白板 (财神).
-func (t Tile) IsJoker() bool { return t == TileBai }
-
 // IsSuited reports whether t is a numbered suit tile (Wan/Bing/Tiao).
 func (t Tile) IsSuited() bool { return t >= 0 && t < TileEast }
 

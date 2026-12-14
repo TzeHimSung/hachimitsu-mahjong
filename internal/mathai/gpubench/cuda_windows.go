@@ -101,7 +101,6 @@ func findNVRTCPath() (string, error) {
 		candidates = append(candidates, filepath.Join(cudaPath, "bin"))
 	}
 	if home, err := os.UserHomeDir(); err == nil {
-		// Scan conda environments (e.g. miniconda3/envs/*/Lib/site-packages/torch/lib)
 		for _, base := range []string{"miniconda3", "anaconda3"} {
 			envGlob := filepath.Join(home, base, "envs", "*", "Lib", "site-packages", "torch", "lib")
 			if matches, err := filepath.Glob(envGlob); err == nil {
@@ -132,7 +131,6 @@ func loadNVRTC() (*nvrtcAPI, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	// Add NVRTC directory to DLL search path so nvrtc-builtins64_128.dll resolves cleanly.
 	k32 := syscall.NewLazyDLL("kernel32.dll")
 	setDllDir := k32.NewProc("SetDllDirectoryW")
 	dirPtr, _ := syscall.UTF16PtrFromString(filepath.Dir(p))
@@ -211,7 +209,7 @@ func cstr(s string) []byte {
 }
 
 func compileKernelCached(major, minor int) ([]byte, string, error) {
-	sum := sha256.Sum256([]byte(kernelSource + "|warp96v2"))
+	sum := sha256.Sum256([]byte(kernelSource + "|v8-0.1.0"))
 	hashHex := hex.EncodeToString(sum[:8])
 	arch := fmt.Sprintf("sm_%d%d", major, minor)
 	cachePath := filepath.Join(gpuCacheDir(), fmt.Sprintf("kernel_%s_%s.bin", hashHex, arch))
@@ -286,7 +284,6 @@ func compileKernelCached(major, minor int) ([]byte, string, error) {
 
 	img, err := tryCompile(arch, true)
 	if err != nil {
-		// Fallback to compute_89 PTX JIT if NVRTC lacks native sm_XX codegen.
 		ptxArch := "compute_89"
 		if major < 8 {
 			ptxArch = fmt.Sprintf("compute_%d%d", major, minor)
@@ -302,17 +299,14 @@ func compileKernelCached(major, minor int) ([]byte, string, error) {
 	return img, arch, nil
 }
 
-// Engine holds a live CUDA context, L2-resident DP tables, and compiled simulation kernels.
-// All GPU calls are pinned to one OS thread via LockOSThread or cuCtxSetCurrent.
+// Engine holds a live CUDA context, L2-resident DP tables, and compiled V8 kernels.
 type Engine struct {
 	cu         *cudaAPI
 	dev        int32
 	ctx        uintptr
 	mod        uintptr
-	fnABI      uintptr
 	fnSim      uintptr
 	fnEval     uintptr
-	fnPCG      uintptr
 	dSuit      uintptr
 	dHonor     uintptr
 	deviceName string
@@ -322,8 +316,8 @@ type Engine struct {
 	closed     bool
 }
 
-// NewEngine initializes the CUDA GPU (default ordinal 0 = RTX 5080), uploads the
-// 15.75 MB exact suit+honor DP tables, and loads the compiled Blackwell sm_120 kernels.
+// NewEngine initializes the CUDA GPU, uploads the 15.75 MB exact suit+honor DP tables,
+// and loads the compiled pure-V8 warp-cooperative kernels.
 func NewEngine(deviceOrdinal int) (*Engine, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -384,12 +378,6 @@ func NewEngine(deviceOrdinal int) (*Engine, error) {
 		}
 		return fn, nil
 	}
-	fnABI, err := getFn("abi_sizes_kernel")
-	if err != nil {
-		_, _, _ = cu.cuModuleUnload.Call(mod)
-		_, _, _ = cu.cuCtxDestroy.Call(ctx)
-		return nil, err
-	}
 	fnSim, err := getFn("sim_matches_kernel")
 	if err != nil {
 		_, _, _ = cu.cuModuleUnload.Call(mod)
@@ -397,12 +385,6 @@ func NewEngine(deviceOrdinal int) (*Engine, error) {
 		return nil, err
 	}
 	fnEval, err := getFn("eval_views_kernel")
-	if err != nil {
-		_, _, _ = cu.cuModuleUnload.Call(mod)
-		_, _, _ = cu.cuCtxDestroy.Call(ctx)
-		return nil, err
-	}
-	fnPCG, err := getFn("verify_pcg_decks_kernel")
 	if err != nil {
 		_, _, _ = cu.cuModuleUnload.Call(mod)
 		_, _, _ = cu.cuCtxDestroy.Call(ctx)
@@ -444,10 +426,8 @@ func NewEngine(deviceOrdinal int) (*Engine, error) {
 		dev:        dev,
 		ctx:        ctx,
 		mod:        mod,
-		fnABI:      fnABI,
 		fnSim:      fnSim,
 		fnEval:     fnEval,
-		fnPCG:      fnPCG,
 		dSuit:      dSuit,
 		dHonor:     dHonor,
 		deviceName: devName,
@@ -514,79 +494,8 @@ func (e *Engine) Close() {
 	}
 }
 
-// QueryABISizes returns CUDA sizeof(...) for [GpuRuleConfig, GpuSolverParams, GpuMeld, GpuView, GpuAction, GpuMatchOut].
-func (e *Engine) QueryABISizes() ([6]int32, error) {
-	var out [6]int32
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	if err := e.bindCtx(); err != nil {
-		return out, err
-	}
-	var dOut uintptr
-	sz := uintptr(len(out) * 4)
-	if r, _, _ := e.cu.cuMemAlloc.Call(uintptr(unsafe.Pointer(&dOut)), sz); r != 0 {
-		return out, fmt.Errorf("cuMemAlloc(abi) err=%d", r)
-	}
-	defer e.cu.cuMemFree.Call(dOut)
-	args := [1]unsafe.Pointer{unsafe.Pointer(&dOut)}
-	if r, _, _ := e.cu.cuLaunchKernel.Call(
-		e.fnABI, 1, 1, 1, 1, 1, 1, 0, 0,
-		uintptr(unsafe.Pointer(&args[0])), 0,
-	); r != 0 {
-		return out, fmt.Errorf("cuLaunchKernel(abi) err=%d", r)
-	}
-	if r, _, _ := e.cu.cuCtxSynchronize.Call(); r != 0 {
-		return out, fmt.Errorf("cuCtxSynchronize(abi) err=%d", r)
-	}
-	if r, _, _ := e.cu.cuMemcpyDtoH.Call(uintptr(unsafe.Pointer(&out[0])), dOut, sz); r != 0 {
-		return out, fmt.Errorf("cuMemcpyDtoH(abi) err=%d", r)
-	}
-	return out, nil
-}
-
-// VerifyPCGDecks generates numSeeds * rounds shuffled decks on GPU using the exact same PCG64 seed schedule as Go.
-func (e *Engine) VerifyPCGDecks(baseSeed uint64, numSeeds, rounds int) ([][136]uint8, error) {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	if err := e.bindCtx(); err != nil {
-		return nil, err
-	}
-	totalDecks := numSeeds * rounds
-	outBytes := uintptr(totalDecks * 136)
-	var dOut uintptr
-	if r, _, _ := e.cu.cuMemAlloc.Call(uintptr(unsafe.Pointer(&dOut)), outBytes); r != 0 {
-		return nil, fmt.Errorf("cuMemAlloc(pcg) err=%d", r)
-	}
-	defer e.cu.cuMemFree.Call(dOut)
-
-	nSeeds32 := int32(numSeeds)
-	rounds32 := int32(rounds)
-	args := [4]unsafe.Pointer{
-		unsafe.Pointer(&baseSeed),
-		unsafe.Pointer(&nSeeds32),
-		unsafe.Pointer(&rounds32),
-		unsafe.Pointer(&dOut),
-	}
-	block := uint32(128)
-	grid := (uint32(numSeeds) + block - 1) / block
-	if r, _, _ := e.cu.cuLaunchKernel.Call(
-		e.fnPCG, uintptr(grid), 1, 1, uintptr(block), 1, 1, 0, 0,
-		uintptr(unsafe.Pointer(&args[0])), 0,
-	); r != 0 {
-		return nil, fmt.Errorf("cuLaunchKernel(pcg) err=%d", r)
-	}
-	if r, _, _ := e.cu.cuCtxSynchronize.Call(); r != 0 {
-		return nil, fmt.Errorf("cuCtxSynchronize(pcg) err=%d", r)
-	}
-	out := make([][136]uint8, totalDecks)
-	if r, _, _ := e.cu.cuMemcpyDtoH.Call(uintptr(unsafe.Pointer(&out[0][0])), dOut, outBytes); r != 0 {
-		return nil, fmt.Errorf("cuMemcpyDtoH(pcg) err=%d", r)
-	}
-	return out, nil
-}
-
-// EvalViews evaluates a batch of serialized GpuViews on RTX 5080 using params for exact CPU-GPU parity testing.
-func (e *Engine) EvalViews(views []GpuView, params GpuSolverParams) ([]GpuAction, error) {
+// EvalViews evaluates a batch of serialized GpuViews with the V8 solver on GPU.
+func (e *Engine) EvalViews(views []GpuView) ([]GpuAction, error) {
 	if len(views) == 0 {
 		return nil, nil
 	}
@@ -597,18 +506,13 @@ func (e *Engine) EvalViews(views []GpuView, params GpuSolverParams) ([]GpuAction
 	}
 
 	viewBytes := uintptr(len(views)) * unsafe.Sizeof(GpuView{})
-	paramBytes := unsafe.Sizeof(GpuSolverParams{})
 	actBytes := uintptr(len(views)) * unsafe.Sizeof(GpuAction{})
 
-	var dViews, dParams, dActs uintptr
+	var dViews, dActs uintptr
 	if r, _, _ := e.cu.cuMemAlloc.Call(uintptr(unsafe.Pointer(&dViews)), viewBytes); r != 0 {
 		return nil, fmt.Errorf("cuMemAlloc(views) err=%d", r)
 	}
 	defer e.cu.cuMemFree.Call(dViews)
-	if r, _, _ := e.cu.cuMemAlloc.Call(uintptr(unsafe.Pointer(&dParams)), paramBytes); r != 0 {
-		return nil, fmt.Errorf("cuMemAlloc(params) err=%d", r)
-	}
-	defer e.cu.cuMemFree.Call(dParams)
 	if r, _, _ := e.cu.cuMemAlloc.Call(uintptr(unsafe.Pointer(&dActs)), actBytes); r != 0 {
 		return nil, fmt.Errorf("cuMemAlloc(acts) err=%d", r)
 	}
@@ -617,20 +521,15 @@ func (e *Engine) EvalViews(views []GpuView, params GpuSolverParams) ([]GpuAction
 	if r, _, _ := e.cu.cuMemcpyHtoD.Call(dViews, uintptr(unsafe.Pointer(&views[0])), viewBytes); r != 0 {
 		return nil, fmt.Errorf("cuMemcpyHtoD(views) err=%d", r)
 	}
-	if r, _, _ := e.cu.cuMemcpyHtoD.Call(dParams, uintptr(unsafe.Pointer(&params)), paramBytes); r != 0 {
-		return nil, fmt.Errorf("cuMemcpyHtoD(params) err=%d", r)
-	}
 
 	n32 := int32(len(views))
-	args := [6]unsafe.Pointer{
+	args := [5]unsafe.Pointer{
 		unsafe.Pointer(&e.dSuit),
 		unsafe.Pointer(&e.dHonor),
 		unsafe.Pointer(&dViews),
-		unsafe.Pointer(&dParams),
 		unsafe.Pointer(&n32),
 		unsafe.Pointer(&dActs),
 	}
-	// 1 warp (32 threads) cooperatively evaluates 1 view!
 	block := uint32(32)
 	grid := uint32(len(views))
 	if r, _, _ := e.cu.cuLaunchKernel.Call(
@@ -650,22 +549,21 @@ func (e *Engine) EvalViews(views []GpuView, params GpuSolverParams) ([]GpuAction
 	return acts, nil
 }
 
-// RunMatchesBatch executes totalThreads independent matches on RTX 5080 in WDDM-safe chunks.
-// mode == 0: 2v2 duplicate (2*numSeeds threads; lane 2k = A,B,A,B; lane 2k+1 = B,A,B,A sharing seed baseSeed+k*seedStride).
-// mode == 1: 1v3 4-seat rotation (4*numSeeds threads; lane 4k+r puts seat0=A rotated by r vs params[1..3] sharing seed baseSeed+k*seedStride).
-func (e *Engine) RunMatchesBatch(baseSeed, seedStride uint64, numSeeds int, mode int32, cfg GpuRuleConfig, params [4]GpuSolverParams, batchSeeds int) ([]GpuMatchOut, error) {
+// RunMatchesBatch executes independent matches on GPU in WDDM-safe chunks.
+// mode == 0: 4x V8 self-play (1 match per seed).
+// mode == 1: 2v2 duplicate (2 matches per seed; lane 0 = [V8, B, V8, B], lane 1 = [B, V8, B, V8]).
+func (e *Engine) RunMatchesBatch(baseSeed, seedStride uint64, numSeeds int, mode int32, policyB PolicyKind, cfg GpuRuleConfig, batchSeeds int) ([]GpuMatchOut, error) {
 	if numSeeds <= 0 {
 		return nil, nil
 	}
 	if seedStride == 0 {
 		seedStride = 1
 	}
-	lanesPerSeed := 2
+	lanesPerSeed := 1
 	if mode == 1 {
-		lanesPerSeed = 4
+		lanesPerSeed = 2
 	}
 	if batchSeeds <= 0 {
-		// 1 warp (32 threads) = 1 match -> 16384 matches = 16384 blocks (195 warps/SM -> 131k rounds/chunk)
 		batchSeeds = 16384 / lanesPerSeed
 	}
 
@@ -673,16 +571,6 @@ func (e *Engine) RunMatchesBatch(baseSeed, seedStride uint64, numSeeds int, mode
 	defer runtime.UnlockOSThread()
 	if err := e.bindCtx(); err != nil {
 		return nil, err
-	}
-
-	paramBytes := unsafe.Sizeof(params)
-	var dParams uintptr
-	if r, _, _ := e.cu.cuMemAlloc.Call(uintptr(unsafe.Pointer(&dParams)), paramBytes); r != 0 {
-		return nil, fmt.Errorf("cuMemAlloc(params4) err=%d", r)
-	}
-	defer e.cu.cuMemFree.Call(dParams)
-	if r, _, _ := e.cu.cuMemcpyHtoD.Call(dParams, uintptr(unsafe.Pointer(&params[0])), paramBytes); r != 0 {
-		return nil, fmt.Errorf("cuMemcpyHtoD(params4) err=%d", r)
 	}
 
 	maxChunkThreads := min(numSeeds, batchSeeds) * lanesPerSeed
@@ -693,6 +581,7 @@ func (e *Engine) RunMatchesBatch(baseSeed, seedStride uint64, numSeeds int, mode
 	}
 	defer e.cu.cuMemFree.Call(dOut)
 
+	pol32 := int32(policyB)
 	allOut := make([]GpuMatchOut, numSeeds*lanesPerSeed)
 	for done := 0; done < numSeeds; done += batchSeeds {
 		cnt := min(batchSeeds, numSeeds-done)
@@ -702,7 +591,7 @@ func (e *Engine) RunMatchesBatch(baseSeed, seedStride uint64, numSeeds int, mode
 		args := [9]unsafe.Pointer{
 			unsafe.Pointer(&e.dSuit),
 			unsafe.Pointer(&e.dHonor),
-			unsafe.Pointer(&dParams),
+			unsafe.Pointer(&pol32),
 			unsafe.Pointer(&cfg),
 			unsafe.Pointer(&chunkSeed),
 			unsafe.Pointer(&seedStride),
@@ -710,7 +599,6 @@ func (e *Engine) RunMatchesBatch(baseSeed, seedStride uint64, numSeeds int, mode
 			unsafe.Pointer(&mode),
 			unsafe.Pointer(&dOut),
 		}
-		// 1 warp (32 threads) = 1 match! Zero match-to-match warp divergence!
 		block := uint32(32)
 		grid := uint32(chunkThreads)
 		if r, _, _ := e.cu.cuLaunchKernel.Call(

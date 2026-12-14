@@ -16,7 +16,6 @@ func (p *MathPlayer) Name() string              { return p.name }
 func (p *MathPlayer) Decide(v *GameView) Action { return p.solver.Decide(v) }
 
 // TsumogiriBot always discards the drawn tile and passes every response window.
-// Matches the baseline bot currently in internal/bot/strategy.go.
 type TsumogiriBot struct{}
 
 func (TsumogiriBot) Name() string { return "Tsumogiri" }
@@ -35,7 +34,7 @@ func (TsumogiriBot) Decide(v *GameView) Action {
 	return Action{Kind: ActPass}
 }
 
-// GreedyShantenBot is a classic rule-based shanten + ukeire Mahjong bot:
+// GreedyShantenBot is a rule-based shanten + ukeire baseline bot:
 //   - Always takes immediate Hu when legal (never piao, never gang, never upgrade to baotou)
 //   - Minimizes standard shanten, tie-breaking by unweighted 1-step ukeire
 //   - Greedily calls Peng/Chi whenever it strictly decreases standard shanten
@@ -67,7 +66,6 @@ func (GreedyShantenBot) Decide(v *GameView) Action {
 			if v.Hand[t] == 0 {
 				continue
 			}
-			// Avoid discarding 白板 unless forced
 			if t == TileBai && v.Hand.Total() > int(v.Hand[TileBai]) {
 				continue
 			}
@@ -75,7 +73,7 @@ func (GreedyShantenBot) Decide(v *GameView) Action {
 			h13[t]--
 			ev := EvaluateHand13(&h13, openMelds)
 			sh := ev.StdShanten
-			uke := countSimpleUkeire(&h13, &b.Rem, openMelds, sh)
+			uke := countSimpleUkeire(&h13, &b.Rem, openMelds)
 			if sh < bestSh || (sh == bestSh && uke > bestUke) {
 				bestSh = sh
 				bestUke = uke
@@ -132,7 +130,7 @@ func (GreedyShantenBot) Decide(v *GameView) Action {
 	return Action{Kind: ActPass}
 }
 
-func countSimpleUkeire(h13 *Counts, rem *Counts, openMelds, curSh int) int {
+func countSimpleUkeire(h13 *Counts, rem *Counts, openMelds int) int {
 	uke := 0
 	needMelds := 4 - openMelds
 	baseDef := int(ComputeHandDeficits(h13).MeldPair[needMelds])
@@ -144,7 +142,7 @@ func countSimpleUkeire(h13 *Counts, rem *Counts, openMelds, curSh int) int {
 			uke += int(rem[t])
 			continue
 		}
-		if !isTileRelevant(h13, Tile(t), false) {
+		if !isTileRelevant(h13, Tile(t)) {
 			continue
 		}
 		h14 := *h13
@@ -156,47 +154,8 @@ func countSimpleUkeire(h13 *Counts, rem *Counts, openMelds, curSh int) int {
 	return uke
 }
 
-// StandardEVBot is a strong general-Mahjong pure-efficiency baseline that knows
-// wildcards + Qidui + careful melding + basic fan, WITHOUT Hangzhou-specific
-// Baotou DP, Bellman 财飘/杠爆/弃胡改爆头, or Dealer-weighted feeding defense.
-type StandardEVBot struct{}
-
-func (StandardEVBot) Name() string { return "StandardEV" }
-
-func (StandardEVBot) Decide(v *GameView) Action {
-	s := &MathSolver{
-		EnablePiao:          false,
-		EnableGangChain:     false,
-		EnableUpgradeBaotou: false,
-		EnableBaotouDP:      false,
-		EnableQiduiDP:       true,
-		EnableFeedingModel:  false,
-		EnableMelds:         true,
-	}
-	return s.Decide(v)
-}
-
-// StandardEVWithBaotouNoStop is an intermediate reference bot: understands Baotou DP
-// and Qidui, but does NOT perform Bellman optimal stopping (no 财飘, no 杠爆, no 弃胡改爆头).
-type StandardEVWithBaotouNoStop struct{}
-
-func (StandardEVWithBaotouNoStop) Name() string { return "BaotouDP_NoStop" }
-
-func (StandardEVWithBaotouNoStop) Decide(v *GameView) Action {
-	s := &MathSolver{
-		EnablePiao:          false,
-		EnableGangChain:     false,
-		EnableUpgradeBaotou: false,
-		EnableBaotouDP:      true,
-		EnableQiduiDP:       true,
-		EnableFeedingModel:  true,
-		EnableMelds:         true,
-	}
-	return s.Decide(v)
-}
-
 // PairwiseEloDiff converts an empirical pairwise win rate p in (0, 1) to an
-// aihangma.com Elo gap using the platform's exact 500-scale (§1.7):
+// aihangma.com Elo gap using the platform's exact 500-scale formula:
 //
 //	E = 1 / (1 + 10^(-ΔR / 500))  =>  ΔR = 500 * log10(p / (1 - p)).
 func PairwiseEloDiff(winRate float64) float64 {

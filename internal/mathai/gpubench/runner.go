@@ -12,7 +12,7 @@ import (
 // TeamStats holds aggregated per-team performance and behavioral fingerprint metrics.
 type TeamStats struct {
 	Name       string
-	SeatMatch  int // total seat-matches (e.g. 2v2: 4 * numSeeds; 1v3 candidate: 4 * numSeeds)
+	SeatMatch  int // total seat-matches (e.g. 4 * matches for self-play; 4 * numSeeds for 2v2)
 	Rounds     int // total table rounds
 	SumScore   float64
 	SumRank    float64
@@ -160,6 +160,86 @@ func (t *TeamStats) addSeat(m *GpuMatchOut, seat int) {
 	t.NonScore += int(m.NonScore[seat])
 }
 
+// SummarySelfPlay holds aggregated statistics for a 4x V8 GPU self-play run.
+type SummarySelfPlay struct {
+	Title     string
+	SeedCount int
+	Matches   int
+	Rounds    int
+	Ryukyoku  int
+	Elapsed   time.Duration
+	Stats     TeamStats
+}
+
+func (s SummarySelfPlay) RoundsPerSec() float64 {
+	if s.Elapsed <= 0 {
+		return 0
+	}
+	return float64(s.Rounds) / s.Elapsed.Seconds()
+}
+
+func (s SummarySelfPlay) FormatReport() string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "\n================================================================================\n")
+	fmt.Fprintf(&sb, " [CUDA GPU Self-Play] %s\n", s.Title)
+	fmt.Fprintf(&sb, " Seeds=%d (%d matches, %d rounds, ryukyoku=%.2f%%) in %.2fs (%.0f rounds/s)\n",
+		s.SeedCount, s.Matches, s.Rounds, 100.0*float64(s.Ryukyoku)/float64(max(1, s.Rounds)),
+		s.Elapsed.Seconds(), s.RoundsPerSec())
+	fmt.Fprintf(&sb, "--------------------------------------------------------------------------------\n")
+	t := s.Stats
+	fmt.Fprintf(&sb, " %-22s Win=%5.2f%%  Fan=%.2f  BT=%4.1f%%  7p=%4.1f%%  Piao=%d(2P:%d)  Gang=%.3f  Peng=%.3f  Chi=%.3f  WDraw=%.2f  MaxF=%d\n",
+		t.Name, t.WinRatePerSeatRound(), t.AvgFan(), t.BTRate(), t.QiduiRate(),
+		t.Piao1, t.Piao2, t.GangPerSeatRound(), t.PengPerSeatRound(), t.ChiPerSeatRound(),
+		t.AvgWinDraw(), t.MaxFan)
+	fmt.Fprintf(&sb, "--------------------------------------------------------------------------------\n")
+	fmt.Fprintf(&sb, " Stratified per seat-round:\n")
+	for j, lbl := range []string{"TotJ=0", "TotJ=1", "TotJ=2+"} {
+		avg := float64(t.JScore[j]) / float64(max(1, t.JCount[j]))
+		wr := 100.0 * float64(t.JWin[j]) / float64(max(1, t.JCount[j]))
+		fmt.Fprintf(&sb, "   %-7s: AvgSc=%+6.3f pts/rd  Win=%5.2f%%  (n=%d)\n", lbl, avg, wr, t.JCount[j])
+	}
+	dlrAvg := float64(t.DlrScore) / float64(max(1, t.DlrCnt))
+	nonAvg := float64(t.NonScore) / float64(max(1, t.NonCnt))
+	fmt.Fprintf(&sb, "   Dealer : AvgSc=%+6.3f pts/rd  Win=%5.2f%%\n",
+		dlrAvg, 100.0*float64(t.DlrWin)/float64(max(1, t.DlrCnt)))
+	fmt.Fprintf(&sb, "   NonDlr : AvgSc=%+6.3f pts/rd  Win=%5.2f%%\n",
+		nonAvg, 100.0*float64(t.NonWin)/float64(max(1, t.NonCnt)))
+	fmt.Fprintf(&sb, "================================================================================\n")
+	return sb.String()
+}
+
+// RunSelfPlay runs seedCount 4x V8 self-play matches on GPU.
+func (e *Engine) RunSelfPlay(title string, cfg mathai.RuleConfig, seedCount int, baseSeed uint64, batchSeeds int) (SummarySelfPlay, error) {
+	start := time.Now()
+	gcfg := GpuRuleConfig{
+		BaseScore:   int32(max(1, cfg.BaseScore)),
+		Rounds:      int32(max(1, cfg.Rounds)),
+		YouCaiBiKao: b2i(cfg.YouCaiBiKao),
+	}
+	outs, err := e.RunMatchesBatch(baseSeed+97, 1000003, seedCount, 0, PolicyV8, gcfg, batchSeeds)
+	if err != nil {
+		return SummarySelfPlay{}, err
+	}
+
+	var sum SummarySelfPlay
+	sum.Title = title
+	sum.SeedCount = seedCount
+	sum.Matches = seedCount
+	sum.Rounds = seedCount * int(gcfg.Rounds)
+	sum.Stats.Name = "V8-SelfPlay"
+	sum.Stats.Rounds = sum.Rounds
+
+	for i := range outs {
+		m := &outs[i]
+		sum.Ryukyoku += int(m.Ryukyoku)
+		for seat := range 4 {
+			sum.Stats.addSeat(m, seat)
+		}
+	}
+	sum.Elapsed = time.Since(start)
+	return sum, nil
+}
+
 // Summary2v2 holds complete statistical results for a 2v2 duplicate GPU benchmark.
 type Summary2v2 struct {
 	RoomStats
@@ -188,13 +268,13 @@ func (s Summary2v2) RoundsPerSec() float64 {
 func (s Summary2v2) FormatReport() string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "\n================================================================================\n")
-	fmt.Fprintf(&sb, " [RTX 5080 GPU] %s\n", s.Title)
+	fmt.Fprintf(&sb, " [CUDA GPU 2v2] %s\n", s.Title)
 	fmt.Fprintf(&sb, " Duplicate seeds=%d (%d matches, %d rounds, ryukyoku=%.2f%%) in %.2fs (%.0f rounds/s)\n",
 		s.SeedCount, s.Matches, s.Rounds, 100.0*float64(s.Ryukyoku)/float64(max(1, s.Rounds)),
 		s.Elapsed.Seconds(), s.RoundsPerSec())
 	fmt.Fprintf(&sb, "--------------------------------------------------------------------------------\n")
 	printTeam := func(t TeamStats) {
-		fmt.Fprintf(&sb, " %-26s AvgSc=%+7.2f  Rank=%.3f  1st=%4.1f%%  Win=%5.2f%%  Fan=%.2f  BT=%4.1f%%  7p=%4.1f%%  Piao=%d(2P:%d)  Gang=%.3f  Peng=%.3f  Chi=%.3f  WDraw=%.2f  MaxF=%d\n",
+		fmt.Fprintf(&sb, " %-22s AvgSc=%+7.2f  Rank=%.3f  1st=%4.1f%%  Win=%5.2f%%  Fan=%.2f  BT=%4.1f%%  7p=%4.1f%%  Piao=%d(2P:%d)  Gang=%.3f  Peng=%.3f  Chi=%.3f  WDraw=%.2f  MaxF=%d\n",
 			t.Name, t.AvgScore(), t.AvgRank(),
 			100.0*float64(t.Firsts)/float64(max(1, t.SeatMatch)),
 			t.WinRatePerSeatRound(), t.AvgFan(), t.BTRate(), t.QiduiRate(),
@@ -230,17 +310,16 @@ func (s Summary2v2) FormatReport() string {
 	return sb.String()
 }
 
-// Run2v2Duplicate runs seedCount duplicate pairs (2*seedCount matches, 2*seedCount*cfg.Rounds rounds) on RTX 5080.
-// Uses the exact same seed sequence as cmd/mathbench CPU: baseSeed + uint64(sIdx)*1000003 + 97.
-func (e *Engine) Run2v2Duplicate(title, nameA, nameB string, pA, pB GpuSolverParams, cfg mathai.RuleConfig, seedCount int, baseSeed uint64, batchSeeds int) (Summary2v2, error) {
+// Run2v2Duplicate runs seedCount duplicate pairs (2*seedCount matches, 2*seedCount*cfg.Rounds rounds) on GPU.
+// Uses the same seed sequence as cmd/mathbench CPU: baseSeed + uint64(sIdx)*1000003 + 97.
+func (e *Engine) Run2v2Duplicate(title, nameA, nameB string, policyB PolicyKind, cfg mathai.RuleConfig, seedCount int, baseSeed uint64, batchSeeds int) (Summary2v2, error) {
 	start := time.Now()
 	gcfg := GpuRuleConfig{
 		BaseScore:   int32(max(1, cfg.BaseScore)),
 		Rounds:      int32(max(1, cfg.Rounds)),
 		YouCaiBiKao: b2i(cfg.YouCaiBiKao),
 	}
-	params4 := [4]GpuSolverParams{pA, pB, pA, pB}
-	outs, err := e.RunMatchesBatch(baseSeed+97, 1000003, seedCount, 0, gcfg, params4, batchSeeds)
+	outs, err := e.RunMatchesBatch(baseSeed+97, 1000003, seedCount, 1, policyB, gcfg, batchSeeds)
 	if err != nil {
 		return Summary2v2{}, err
 	}
@@ -332,144 +411,6 @@ func (e *Engine) Run2v2Duplicate(title, nameA, nameB string, pA, pB GpuSolverPar
 		sum.PairWinRateA = h2hWinA / float64(h2hPairs)
 		p := math.Min(0.9999, math.Max(0.0001, sum.PairWinRateA))
 		sum.H2HElo500 = 500.0 * math.Log10(p/(1.0-p))
-	}
-	return sum, nil
-}
-
-// Summary1v3 holds complete statistical results for a 1v3 4-seat rotated mixed-table GPU benchmark.
-type Summary1v3 struct {
-	RoomStats
-	Title     string
-	SeedCount int
-	Matches   int
-	Rounds    int
-	Ryukyoku  int
-	Elapsed   time.Duration
-	Players   [4]TeamStats // Players[0] = Candidate; Players[1..3] = 3 diverse opponents
-	CandDiff  float64      // mean(CandidateScore - avgOppScore) per match
-	CandSE    float64
-	TStat     float64
-	PValue    float64
-	CandPairW float64 // Candidate pairwise win rate vs the 3 opponents (in [0, 1])
-	Elo500    float64
-}
-
-func (s Summary1v3) RoundsPerSec() float64 {
-	if s.Elapsed <= 0 {
-		return 0
-	}
-	return float64(s.Rounds) / s.Elapsed.Seconds()
-}
-
-func (s Summary1v3) FormatReport() string {
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "\n================================================================================\n")
-	fmt.Fprintf(&sb, " [RTX 5080 GPU 1v3 Mixed Table] %s\n", s.Title)
-	fmt.Fprintf(&sb, " Rotated seeds=%d (%d matches, %d rounds, ryukyoku=%.2f%%) in %.2fs (%.0f rounds/s)\n",
-		s.SeedCount, s.Matches, s.Rounds, 100.0*float64(s.Ryukyoku)/float64(max(1, s.Rounds)),
-		s.Elapsed.Seconds(), s.RoundsPerSec())
-	fmt.Fprintf(&sb, "--------------------------------------------------------------------------------\n")
-	for i := range 4 {
-		t := s.Players[i]
-		tag := "OPP"
-		if i == 0 {
-			tag = "CAND"
-		}
-		fmt.Fprintf(&sb, " [%4s] %-22s AvgSc=%+7.2f  Rank=%.3f  1st=%4.1f%%  Win=%5.2f%%  Fan=%.2f  BT=%4.1f%%  7p=%4.1f%%  Peng=%.3f  Chi=%.3f  WDraw=%.2f\n",
-			tag, t.Name, t.AvgScore(), t.AvgRank(),
-			100.0*float64(t.Firsts)/float64(max(1, t.SeatMatch)),
-			t.WinRatePerSeatRound(), t.AvgFan(), t.BTRate(), t.QiduiRate(),
-			t.PengPerSeatRound(), t.ChiPerSeatRound(), t.AvgWinDraw())
-	}
-	fmt.Fprintf(&sb, "--------------------------------------------------------------------------------\n")
-	fmt.Fprintf(&sb, " Candidate (%s) vs Field Mean = %+.3f ± %.3f pts/match  |  t = %+.2f  p = %.4g  |  PairW = %.2f%%  ELO500 = %+.1f\n",
-		s.Players[0].Name, s.CandDiff, s.CandSE, s.TStat, s.PValue, 100.0*s.CandPairW, s.Elo500)
-	sb.WriteString(s.FormatRoomReport())
-	fmt.Fprintf(&sb, "================================================================================\n")
-	return sb.String()
-}
-
-// Run1v3Rotational runs seedCount 4-seat rotated blocks (4*seedCount matches, 4*seedCount*cfg.Rounds rounds).
-// params[0] is the candidate; params[1..3] are 3 potentially distinct opponents.
-func (e *Engine) Run1v3Rotational(title string, names [4]string, params [4]GpuSolverParams, cfg mathai.RuleConfig, seedCount int, baseSeed uint64, batchSeeds int) (Summary1v3, error) {
-	start := time.Now()
-	gcfg := GpuRuleConfig{
-		BaseScore:   int32(max(1, cfg.BaseScore)),
-		Rounds:      int32(max(1, cfg.Rounds)),
-		YouCaiBiKao: b2i(cfg.YouCaiBiKao),
-	}
-	outs, err := e.RunMatchesBatch(baseSeed+97, 1000003, seedCount, 1, gcfg, params, batchSeeds)
-	if err != nil {
-		return Summary1v3{}, err
-	}
-
-	var sum Summary1v3
-	sum.Title = title
-	sum.SeedCount = seedCount
-	sum.Matches = seedCount * 4
-	sum.Rounds = sum.Matches * int(gcfg.Rounds)
-	for i := range 4 {
-		sum.Players[i].Name = names[i]
-		sum.Players[i].Rounds = sum.Rounds
-	}
-
-	var sumDiff, sumDiffSq float64
-	var candPairW float64
-	candPairs := 0
-	rooms := new1v3Rooms(seedCount)
-
-	for sIdx := range seedCount {
-		var blockDiff float64
-		for lane := range 4 {
-			m := &outs[4*sIdx+lane]
-			rooms.addGPUMatch(sIdx, lane, m)
-			sum.Ryukyoku += int(m.Ryukyoku)
-			// In mode=1: params[offset] sits at seat (lane + offset) % 4
-			candSeat := lane
-			candScore := float64(m.Scores[candSeat])
-			var oppSum float64
-			for offset := range 4 {
-				seat := (lane + offset) & 3
-				sum.Players[offset].addSeat(m, seat)
-				if offset > 0 {
-					oppSum += float64(m.Scores[seat])
-				}
-			}
-			// Since zero-sum table: oppSum == -candScore, cand - avgOpp = (4/3)*candScore
-			blockDiff += (candScore - oppSum/3.0) / 4.0
-			candPairW += float64(m.PairW[candSeat])
-			candPairs += 3
-		}
-		sumDiff += blockDiff
-		sumDiffSq += blockDiff * blockDiff
-	}
-
-	sum.RoomStats = rooms.Stats()
-	sum.Elapsed = time.Since(start)
-	n := float64(seedCount)
-	mean := sumDiff / n
-	variance := 0.0
-	if seedCount > 1 {
-		variance = (sumDiffSq - n*mean*mean) / (n - 1.0)
-		if variance < 0 {
-			variance = 0
-		}
-	}
-	se := math.Sqrt(variance / n)
-	tStat := 0.0
-	pVal := 1.0
-	if se > 1e-9 {
-		tStat = mean / se
-		pVal = math.Erfc(math.Abs(tStat) / math.Sqrt2)
-	}
-	sum.CandDiff = mean
-	sum.CandSE = se
-	sum.TStat = tStat
-	sum.PValue = pVal
-	if candPairs > 0 {
-		sum.CandPairW = candPairW / float64(candPairs)
-		p := math.Min(0.9999, math.Max(0.0001, sum.CandPairW))
-		sum.Elo500 = 500.0 * math.Log10(p/(1.0-p))
 	}
 	return sum, nil
 }

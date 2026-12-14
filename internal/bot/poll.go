@@ -61,10 +61,6 @@ func (p *pollPlan) next() (time.Time, string) {
 	return p.watchdog, "timer"
 }
 
-func (p *pollPlan) observe(st platform.State, start, end time.Time, source string) string {
-	return p.observeContext(st, start, end, source, false, false)
-}
-
 func (p *pollPlan) observeContext(st platform.State, start, end time.Time, source string, sseHealthy, acted bool) string {
 	return p.observeRead(st, start, end, source, sseHealthy, acted, time.Time{}, true)
 }

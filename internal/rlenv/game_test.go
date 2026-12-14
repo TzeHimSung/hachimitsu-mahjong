@@ -13,8 +13,8 @@ func TestMatchEnvExactParityWithSimulator(t *testing.T) {
 	cfg := mathai.DefaultRuleConfig()
 	sim := mathai.NewSimulator(cfg)
 
-	v8 := mathai.NewMathPlayer("v8", mathai.NewFullMathSolver())
-	v7 := mathai.NewMathPlayer("v7", mathai.NewV7MathSolver())
+	v8 := mathai.NewMathPlayer("v8", mathai.NewMathSolver())
+	v7 := mathai.GreedyShantenBot{}
 	players := [4]mathai.Player{v8, v7, v8, v7}
 
 	nMatches := uint64(4)

@@ -4,7 +4,7 @@ import "testing"
 
 func TestDecideWithEVParityWithDecide(t *testing.T) {
 	sim := NewSimulator(DefaultRuleConfig())
-	solver := NewFullMathSolver()
+	solver := NewMathSolver()
 	checked := 0
 	p := &evParityPlayer{t: t, solver: solver, checked: &checked}
 	for seed := uint64(97401); seed < 97405; seed++ {
