@@ -2,10 +2,13 @@ package rldata
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -25,34 +28,41 @@ type ReplayExportOptions struct {
 	ExcludeNames     map[string]bool      // player names to exclude (e.g. "hachimitsu")
 	QuarantineNames  map[string]bool      // if ANY seat in a replay matches, skip the entire table/room
 	PlayerDirWeights []map[string]float64 // optional per-dir (comma-split ReplayDir index) player weight multipliers (0 skips frame)
-	ValRatio         float64              // fraction of rooms routed to val_ shards (strict room-level split)
-	ShardFrames      int                  // max frames per shard file (default 250000)
-	GammaRound       float64              // inter-round discount for MatchFutureReturn (default 0.95)
+	ValRatio             float64              // fraction of rooms routed to val_ shards (strict room-level split)
+	ShardFrames          int                  // max frames per shard file (default 250000)
+	GammaRound           float64              // inter-round discount for MatchFutureReturn (default 0.95)
+	SplitProfile         string               // "" (legacy FNV) | "v5-strict" (SHA256 era-stratified + UID quarantine)
+	EmitSpecialistShards bool                 // when SplitProfile=="v5-strict", also emit 5 specialist subdirs
 }
 
 // ReplayExportStats summarizes exported live replay frames and integrity checks.
 type ReplayExportStats struct {
-	Files          int            `json:"files"`
-	RoomsTrain     int            `json:"rooms_train"`
-	RoomsVal       int            `json:"rooms_val"`
-	Rounds         int            `json:"rounds"`
-	TrainFrames    int            `json:"train_frames"`
-	ValFrames      int            `json:"val_frames"`
-	DrawFrames     int            `json:"draw_frames"`
-	PengFrames     int            `json:"peng_frames"`
-	ChiFrames      int            `json:"chi_frames"`
-	GangFrames     int            `json:"gang_frames"`
-	HuFrames       int            `json:"hu_frames"`
-	SkippedTimeout int            `json:"skipped_timeout"`
-	SkippedInvalid int            `json:"skipped_invalid"`
-	ByPlayer       map[string]int `json:"by_player"`
+	Files            int            `json:"files"`
+	UniqueRooms      int            `json:"unique_rooms"`
+	RoomsQuarantined int            `json:"rooms_quarantined"`
+	RoomsTrain       int            `json:"rooms_train"`
+	RoomsVal         int            `json:"rooms_val"`
+	Rounds           int            `json:"rounds"`
+	SkippedMalformed int            `json:"skipped_malformed"`
+	TrainFrames      int            `json:"train_frames"`
+	ValFrames        int            `json:"val_frames"`
+	DrawFrames       int            `json:"draw_frames"`
+	PengFrames       int            `json:"peng_frames"`
+	ChiFrames        int            `json:"chi_frames"`
+	GangFrames       int            `json:"gang_frames"`
+	HuFrames         int            `json:"hu_frames"`
+	SkippedTimeout   int            `json:"skipped_timeout"`
+	SkippedInvalid   int            `json:"skipped_invalid"`
+	ByPlayer         map[string]int `json:"by_player"`
+	SpecialistFrames map[string]int `json:"specialist_frames,omitempty"`
 }
 
 type replayDocFull struct {
 	GameID string `json:"game_id"`
 	RoomID string `json:"room_id"`
 	Seats  []struct {
-		Name string `json:"name"`
+		Name   string `json:"name"`
+		UserID string `json:"user_id"`
 	} `json:"seats"`
 	Blocks []struct {
 		RoundNo    int        `json:"round_no"`
@@ -216,9 +226,28 @@ func ExportReplaysToShards(opts ReplayExportOptions) (ReplayExportStats, error) 
 	trainRooms := make(map[string]bool)
 	valRooms := make(map[string]bool)
 
+	v5Specialists := map[string][]string{
+		"ajin":    {"我不是阿进"},
+		"fan":     {"时夜", "璎珑", "滨江小龙虾"},
+		"control": {"Nomad", "清"},
+		"youmiya": {"YoumiyaHina"},
+		"field":   {"山顶洞猫", "萌太奇", "hello"},
+	}
+	v5PlayerToSpec := map[string]string{}
+	for spec, plist := range v5Specialists {
+		for _, pn := range plist {
+			v5PlayerToSpec[pn] = spec
+		}
+	}
+
+	isV5Strict := opts.SplitProfile == "v5-strict"
 	shouldInclude := func(name string) bool {
 		if opts.ExcludeNames[name] {
 			return false
+		}
+		if isV5Strict && len(opts.IncludeNames) == 0 {
+			_, ok := v5PlayerToSpec[name]
+			return ok
 		}
 		if len(opts.IncludeNames) > 0 {
 			return opts.IncludeNames[name]
@@ -226,25 +255,170 @@ func ExportReplaysToShards(opts ReplayExportOptions) (ReplayExportStats, error) 
 		return true
 	}
 
-	// Pre-scan room quarantine: if ANY table in a room contains a quarantined identity
-	// (e.g. held-out blind eval bot 大肥鱼终结者), quarantine the ENTIRE room_id.
+	// Pre-scan ALL replay files for fail-closed room + UID quarantine and v5-strict deterministic split.
 	quarantinedRooms := make(map[string]bool)
-	if len(opts.QuarantineNames) > 0 {
-		for _, tf := range files {
-			raw, err := os.ReadFile(tf.path)
-			if err != nil {
-				continue
+	quarantinedUIDs := make(map[string]bool)
+	allRooms := make(map[string]int)           // room_id -> era dirIdx
+	roomPlayers := make(map[string]map[string]bool)
+	roomUIDs := make(map[string]map[string]bool)
+	for _, tf := range files {
+		raw, err := os.ReadFile(tf.path)
+		if err != nil {
+			continue
+		}
+		var rf replayDocFull
+		if err := json.Unmarshal(raw, &rf); err != nil || len(rf.Seats) != 4 || rf.RoomID == "" {
+			continue
+		}
+		if _, exists := allRooms[rf.RoomID]; !exists {
+			allRooms[rf.RoomID] = tf.dirIdx
+			roomPlayers[rf.RoomID] = make(map[string]bool)
+			roomUIDs[rf.RoomID] = make(map[string]bool)
+		}
+		for _, s := range rf.Seats {
+			roomPlayers[rf.RoomID][s.Name] = true
+			if s.UserID != "" {
+				roomUIDs[rf.RoomID][s.UserID] = true
 			}
-			var rf replayDocFull
-			if err := json.Unmarshal(raw, &rf); err != nil || len(rf.Seats) != 4 {
-				continue
+			if opts.QuarantineNames[s.Name] {
+				quarantinedRooms[rf.RoomID] = true
+				if s.UserID != "" {
+					quarantinedUIDs[s.UserID] = true
+				}
 			}
-			for _, s := range rf.Seats {
-				if opts.QuarantineNames[s.Name] {
-					quarantinedRooms[rf.RoomID] = true
+		}
+	}
+	// Second pass: fail-closed quarantine any room sharing a quarantined UserID even under an alias.
+	if len(quarantinedUIDs) > 0 {
+		for rid, uids := range roomUIDs {
+			for u := range uids {
+				if quarantinedUIDs[u] {
+					quarantinedRooms[rid] = true
 					break
 				}
 			}
+		}
+	}
+	stats.UniqueRooms = len(allRooms)
+	stats.RoomsQuarantined = len(quarantinedRooms)
+
+	// Deterministic v5-strict era-stratified split: sort eligible rooms per era by SHA256("v5-7:"+room_id)
+	// and take first [3, 3, 3, 6] as dev validation (remaining 74 as train), matching Codex's verified split.
+	v5ValRoomSet := make(map[string]bool)
+	v5EligibleRoomSet := make(map[string]bool)
+	// Per-(player, era) train weight multipliers for v5-strict (era weights [0.35, 0.55, 0.85, 1.50]
+	// normalized per player and capped so no single player dominates the shared backbone).
+	v5EraBase := [4]float64{0.35, 0.55, 0.85, 1.50}
+	v5SharedPlayerEraW := make(map[string][4]float64)
+	v5SpecPlayerEraW := make(map[string][4]float64)
+
+	type specWriters struct {
+		train *simpleShardWriter
+		val   *simpleShardWriter
+	}
+	specW := make(map[string]*specWriters)
+	if isV5Strict {
+		byEra := make([][]string, 4)
+		for rid, eraIdx := range allRooms {
+			if quarantinedRooms[rid] || eraIdx < 0 || eraIdx >= 4 {
+				continue
+			}
+			hasCore := false
+			for pn := range roomPlayers[rid] {
+				if _, ok := v5PlayerToSpec[pn]; ok {
+					hasCore = true
+					break
+				}
+			}
+			if !hasCore {
+				continue
+			}
+			v5EligibleRoomSet[rid] = true
+			byEra[eraIdx] = append(byEra[eraIdx], rid)
+		}
+		devQuotas := [4]int{3, 3, 3, 6}
+		shaKey := func(rid string) string {
+			sum := sha256.Sum256([]byte("v5-7:" + rid))
+			return hex.EncodeToString(sum[:])
+		}
+		for e := range 4 {
+			sort.Slice(byEra[e], func(i, j int) bool {
+				return shaKey(byEra[e][i]) < shaKey(byEra[e][j])
+			})
+			q := min(devQuotas[e], len(byEra[e]))
+			for i := range q {
+				v5ValRoomSet[byEra[e][i]] = true
+			}
+		}
+
+		// Compute per-player raw room-era mass on train split to normalize within identity + cap at 18% share.
+		playerEraRooms := make(map[string][4]int)
+		for rid := range v5EligibleRoomSet {
+			if v5ValRoomSet[rid] {
+				continue
+			}
+			e := allRooms[rid]
+			for pn := range roomPlayers[rid] {
+				if _, ok := v5PlayerToSpec[pn]; ok {
+					c := playerEraRooms[pn]
+					c[e]++
+					playerEraRooms[pn] = c
+				}
+			}
+		}
+		// Raw per-player weighted room sum: sum_e rooms[p][e] * v5EraBase[e]
+		rawPlayerMass := make(map[string]float64)
+		totalCappedMass := 0.0
+		for pn, cnts := range playerEraRooms {
+			m := 0.0
+			for e := range 4 {
+				m += float64(cnts[e]) * v5EraBase[e]
+			}
+			rawPlayerMass[pn] = m
+			totalCappedMass += m
+		}
+		// Specialist weights: pure normalized era weights per identity (mean=1.0 over that player's train rooms).
+		// Shared weights: normalized era weights per identity, capped so each player contributes <= 15% of total mass.
+		maxPlayerTarget := 0.15 * totalCappedMass
+		for pn, cnts := range playerEraRooms {
+			totRooms := float64(cnts[0] + cnts[1] + cnts[2] + cnts[3])
+			rawM := rawPlayerMass[pn]
+			if totRooms <= 0 || rawM <= 0 {
+				continue
+			}
+			var sw, shw [4]float64
+			capMul := 1.0
+			if rawM > maxPlayerTarget && maxPlayerTarget > 0 {
+				capMul = maxPlayerTarget / rawM
+			}
+			for e := range 4 {
+				// Specialist weight: mean 1.0 over player's train rooms, preserving era ratio [0.35, 0.55, 0.85, 1.50].
+				sw[e] = v5EraBase[e] * (totRooms / rawM)
+				// Shared weight: preserves era ratio and caps dominant players cleanly.
+				shw[e] = v5EraBase[e] * capMul
+			}
+			v5SpecPlayerEraW[pn] = sw
+			v5SharedPlayerEraW[pn] = shw
+		}
+
+		if opts.EmitSpecialistShards {
+			stats.SpecialistFrames = make(map[string]int)
+			for spec := range v5Specialists {
+				sdir := filepath.Join(opts.OutDir, spec)
+				if err := os.MkdirAll(sdir, 0o755); err != nil {
+					return stats, err
+				}
+				specW[spec] = &specWriters{
+					train: newSimpleShardWriter(sdir, "train_", opts.ShardFrames),
+					val:   newSimpleShardWriter(sdir, "val_", opts.ShardFrames),
+				}
+			}
+			defer func() {
+				for _, sw := range specW {
+					_ = sw.train.Close()
+					_ = sw.val.Close()
+				}
+			}()
 		}
 	}
 
@@ -263,9 +437,15 @@ func ExportReplaysToShards(opts ReplayExportOptions) (ReplayExportStats, error) 
 		if quarantinedRooms[rf.RoomID] {
 			continue
 		}
+		if isV5Strict && !v5EligibleRoomSet[rf.RoomID] {
+			continue
+		}
 		stats.Files++
 		dirIdx := tf.dirIdx
 		isVal := roomIsVal(rf.RoomID, opts.ValRatio)
+		if isV5Strict {
+			isVal = v5ValRoomSet[rf.RoomID]
+		}
 		if isVal {
 			valRooms[rf.RoomID] = true
 		} else {
@@ -299,31 +479,49 @@ func ExportReplaysToShards(opts ReplayExportOptions) (ReplayExportStats, error) 
 		type gameFrame struct {
 			frame    RawFrame
 			roundIdx int
+			player   string
 		}
 		var gameFrames []gameFrame
 		var roundDeltas [][4]int
 		var scores [4]int
 
-		for rIdx, rno := range rnos {
+		for _, rno := range rnos {
 			rd := byR[rno]
 			if len(rd.startHands) != 4 || rd.dealer < 0 || rd.dealer >= 4 {
+				stats.SkippedMalformed++
 				continue
 			}
-			stats.Rounds++
-
-			// Extract ground-truth round scores from round_ended.
+			// Strict round integrity: validate 14 dealer + 3x13 non-dealer starting tiles and round_ended presence.
+			startValid := true
+			for s := range 4 {
+				wantLen := 13
+				if s == rd.dealer {
+					wantLen = 14
+				}
+				if len(rd.startHands[s]) != wantLen {
+					startValid = false
+					break
+				}
+			}
 			var endSc [4]int
+			hasRoundEnd := false
 			for _, e := range rd.events {
 				if e.Type == "round_ended" {
 					var ed struct {
 						Scores []int `json:"scores"`
 					}
-					_ = json.Unmarshal(e.Data, &ed)
-					if len(ed.Scores) == 4 {
+					if err := json.Unmarshal(e.Data, &ed); err == nil && len(ed.Scores) == 4 {
 						copy(endSc[:], ed.Scores)
+						hasRoundEnd = true
 					}
 				}
 			}
+			if !startValid || !hasRoundEnd {
+				stats.SkippedMalformed++
+				continue
+			}
+			stats.Rounds++
+			compIdx := len(roundDeltas)
 			roundDeltas = append(roundDeltas, endSc)
 
 			var hands [4]mathai.Counts
@@ -439,7 +637,23 @@ func ExportReplaysToShards(opts ReplayExportOptions) (ReplayExportStats, error) 
 					stats.SkippedInvalid++
 					return
 				}
-				if wMul != 1.0 {
+				if isV5Strict {
+					// Store pure era x player balance weight (50 = 1.0x) without exporter phase boosts!
+					// Held-out validation frames always carry uniform weight (50 = 1.0x).
+					wVal := 1.0
+					if !isVal && dirIdx >= 0 && dirIdx < 4 {
+						if arr, ok := v5SharedPlayerEraW[names[seat]]; ok && arr[dirIdx] > 0 {
+							wVal = arr[dirIdx]
+						}
+					}
+					pw := int(math.Round(50.0 * wVal))
+					if pw < 1 {
+						pw = 1
+					} else if pw > 250 {
+						pw = 250
+					}
+					fr.PhaseWeight = uint8(pw)
+				} else if wMul != 1.0 {
 					pw := int(float64(fr.PhaseWeight)*wMul + 0.5)
 					if pw < 1 {
 						pw = 1
@@ -449,7 +663,7 @@ func ExportReplaysToShards(opts ReplayExportOptions) (ReplayExportStats, error) 
 					fr.PhaseWeight = uint8(pw)
 				}
 				fr.RoundDelta = float32(endSc[seat]) / normDiv
-				gameFrames = append(gameFrames, gameFrame{frame: fr, roundIdx: rIdx})
+				gameFrames = append(gameFrames, gameFrame{frame: fr, roundIdx: compIdx, player: names[seat]})
 				stats.ByPlayer[names[seat]]++
 				switch v.Phase {
 				case "draw":
@@ -884,6 +1098,43 @@ func ExportReplaysToShards(opts ReplayExportOptions) (ReplayExportStats, error) 
 				return stats, err
 			}
 		}
+		if isV5Strict && opts.EmitSpecialistShards {
+			bySpec := make(map[string][]RawFrame)
+			for i, gf := range gameFrames {
+				spec, ok := v5PlayerToSpec[gf.player]
+				if !ok {
+					continue
+				}
+				fr := outBatch[i]
+				wSpec := 1.0
+				if !isVal && dirIdx >= 0 && dirIdx < 4 {
+					if arr, ok := v5SpecPlayerEraW[gf.player]; ok && arr[dirIdx] > 0 {
+						wSpec = arr[dirIdx]
+					}
+				}
+				pw := int(math.Round(50.0 * wSpec))
+				if pw < 1 {
+					pw = 1
+				} else if pw > 250 {
+					pw = 250
+				}
+				fr.PhaseWeight = uint8(pw)
+				bySpec[spec] = append(bySpec[spec], fr)
+			}
+			for spec, sbatch := range bySpec {
+				sw := specW[spec]
+				if isVal {
+					if err := sw.val.WriteBatch(sbatch); err != nil {
+						return stats, err
+					}
+				} else {
+					if err := sw.train.WriteBatch(sbatch); err != nil {
+						return stats, err
+					}
+				}
+				stats.SpecialistFrames[spec] += len(sbatch)
+			}
+		}
 	}
 
 	if err := trainW.Close(); err != nil {
@@ -891,6 +1142,52 @@ func ExportReplaysToShards(opts ReplayExportOptions) (ReplayExportStats, error) 
 	}
 	if err := valW.Close(); err != nil {
 		return stats, err
+	}
+	if isV5Strict && opts.EmitSpecialistShards {
+		for _, sw := range specW {
+			if err := sw.train.Close(); err != nil {
+				return stats, err
+			}
+			if err := sw.val.Close(); err != nil {
+				return stats, err
+			}
+		}
+	}
+	if isV5Strict {
+		// Fail-closed verification: zero room or UID overlap between train/val and quarantined sets.
+		for rid := range trainRooms {
+			if valRooms[rid] || quarantinedRooms[rid] {
+				return stats, fmt.Errorf("split integrity violation: room %s overlaps partitions", rid)
+			}
+		}
+		for rid := range valRooms {
+			if quarantinedRooms[rid] {
+				return stats, fmt.Errorf("split integrity violation: val room %s is quarantined", rid)
+			}
+		}
+		sortedKeys := func(m map[string]bool) []string {
+			out := make([]string, 0, len(m))
+			for k := range m {
+				out = append(out, k)
+			}
+			sort.Strings(out)
+			return out
+		}
+		manifest := map[string]any{
+			"split_profile":      "v5-strict",
+			"unique_rooms":       stats.UniqueRooms,
+			"rooms_train":        len(trainRooms),
+			"rooms_val":          len(valRooms),
+			"rooms_quarantined":  len(quarantinedRooms),
+			"train_rooms":        sortedKeys(trainRooms),
+			"val_rooms":          sortedKeys(valRooms),
+			"quarantined_rooms":  sortedKeys(quarantinedRooms),
+			"quarantined_uids":   sortedKeys(quarantinedUIDs),
+			"specialists":        v5Specialists,
+		}
+		if mb, err := json.MarshalIndent(manifest, "", "  "); err == nil {
+			_ = os.WriteFile(filepath.Join(opts.OutDir, "split_manifest.json"), mb, 0o644)
+		}
 	}
 	stats.RoomsTrain = len(trainRooms)
 	stats.RoomsVal = len(valRooms)

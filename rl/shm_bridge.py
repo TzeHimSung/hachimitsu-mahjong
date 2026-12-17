@@ -178,7 +178,8 @@ class VecEnvClient:
             "learner_seats": np.frombuffer(self.mm, dtype=np.uint8, count=n * 4, offset=o["learner_seats"]).reshape(n, 4),
         }
         if "env_active" in o:
-            k_ev = 4
+            k_ev = int(info.get("max_round_events", 4))
+            self.max_round_events = k_ev
             self.views["env_active"] = np.frombuffer(self.mm, dtype=np.uint8, count=n, offset=o["env_active"])
             self.views["event_count"] = np.frombuffer(self.mm, dtype=np.uint8, count=n, offset=o["event_count"])
             self.views["event_round_no"] = np.frombuffer(self.mm, dtype=np.uint8, count=n * k_ev, offset=o["event_round_no"]).reshape(n, k_ev)

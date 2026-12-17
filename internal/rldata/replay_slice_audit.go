@@ -771,9 +771,40 @@ func RunSliceAudit(opts SliceAuditOptions) (string, error) {
 					var disc [4][]mathai.Tile
 					var chainCount [4]int
 					var chainPiao [4]int
+					var preBTState [4]bool
+					preBTState[rd.dealer] = dealerPreBT
 					wall := 136 - 53
 					godDisc := -1
-					lastD, lastDS := mathai.NoTile, -1
+					lastDS := -1
+
+					publicMeldsFor := func(viewer int) [4][]mathai.Meld {
+						out := melds
+						for s := range 4 {
+							if s == viewer {
+								continue
+							}
+							hasExposedAn := false
+							for _, m := range melds[s] {
+								if m.Kind == mathai.MeldAnGang && m.Len > 0 {
+									hasExposedAn = true
+									break
+								}
+							}
+							if !hasExposedAn {
+								continue
+							}
+							cp := make([]mathai.Meld, len(melds[s]))
+							copy(cp, melds[s])
+							for i := range cp {
+								if cp[i].Kind == mathai.MeldAnGang {
+									cp[i].Tiles = [4]mathai.Tile{}
+									cp[i].Len = 0
+								}
+							}
+							out[s] = cp
+						}
+						return out
+					}
 
 					var seatTurns [4]int
 					var firstTenpaiTurn [4]int
@@ -802,6 +833,7 @@ func RunSliceAudit(opts SliceAuditOptions) (string, error) {
 					}
 
 					analyzeFrame := func(seat int, v *mathai.GameView, act mathai.Action) {
+						v.Melds = publicMeldsFor(seat)
 						actID, ok := rlfeat.ActionToID(v, act)
 						if !ok {
 							return
@@ -1041,11 +1073,11 @@ func RunSliceAudit(opts SliceAuditOptions) (string, error) {
 									btLoss = float64(bestBTUkeAtBestBT - candBTUke[at])
 								}
 								evLoss := 0.0
-								if hasActEV {
+								if hasActEV && !math.IsInf(bestV8EV, 0) && !math.IsNaN(bestV8EV) && !math.IsInf(actV8EV, 0) && !math.IsNaN(actV8EV) {
 									evLoss = math.Max(0, bestV8EV-actV8EV)
 								}
 								rlEvLoss := 0.0
-								if hasRLEV {
+								if hasRLEV && !math.IsInf(bestV8EV, 0) && !math.IsNaN(bestV8EV) && !math.IsInf(rlV8EV, 0) && !math.IsNaN(rlV8EV) {
 									rlEvLoss = math.Max(0, bestV8EV-rlV8EV)
 								}
 
@@ -1085,7 +1117,7 @@ func RunSliceAudit(opts SliceAuditOptions) (string, error) {
 								if bestMinSh >= 3 {
 									shKey = "Sh3+"
 								}
-								keys := []string{shKey, jStr, roleStr, tBucket, roleStr + "_" + jStr, shKey + "_" + jStr}
+								keys := []string{shKey, jStr, roleStr, tBucket, roleStr + "_" + jStr, shKey + "_" + jStr, shKey + "_" + roleStr}
 								rlIsDisc := rlID >= 0 && rlID < rlfeat.NumTiles && valid[rlID]
 
 								// Update turn curve & first-tenpai tracking
@@ -1415,6 +1447,7 @@ func RunSliceAudit(opts SliceAuditOptions) (string, error) {
 								continue
 							}
 							preBT := mathai.EvaluateHand13(&hands[ev.Seat], len(melds[ev.Seat])).Baotou
+							preBTState[ev.Seat] = preBT
 							hands[ev.Seat][t]++
 							wall--
 							seatTurns[ev.Seat]++
@@ -1422,10 +1455,10 @@ func RunSliceAudit(opts SliceAuditOptions) (string, error) {
 								v := mathai.GameView{
 									Seat: ev.Seat, Dealer: rd.dealer, RoundNo: rno, TotalRounds: 8, Phase: "draw",
 									Hand: hands[ev.Seat], DrawnTile: t, Melds: melds, Discards: disc,
-									LastDiscard: lastD, LastDiscardSeat: lastDS, WallRemaining: max(wall, 0),
+									LastDiscard: mathai.NoTile, LastDiscardSeat: -1, WallRemaining: max(wall, 0),
 									Scores: scores, PreDrawBaotou: preBT,
 									ChainCount: chainCount[ev.Seat], ChainPiao: chainPiao[ev.Seat],
-									CatchPlay: godDisc >= 0 && godDisc != ev.Seat, GodDiscarderSeat: godDisc, Config: cfg,
+									CatchPlay: godDisc >= 0, GodDiscarderSeat: godDisc, Config: cfg,
 								}
 								analyzeFrame(ev.Seat, &v, act)
 							}
@@ -1438,14 +1471,20 @@ func RunSliceAudit(opts SliceAuditOptions) (string, error) {
 							if err != nil {
 								continue
 							}
+							handBefore := hands[ev.Seat]
 							disc[ev.Seat] = append(disc[ev.Seat], t)
-							lastD, lastDS = t, ev.Seat
+							lastDS = ev.Seat
 							if hands[ev.Seat][t] > 0 {
 								hands[ev.Seat][t]--
 							}
 							if t == mathai.TileBai {
-								chainCount[ev.Seat]++
-								chainPiao[ev.Seat]++
+								if mathai.IsPiaoDiscard(&handBefore, preBTState[ev.Seat] || godDisc == ev.Seat, len(melds[ev.Seat])) {
+									chainCount[ev.Seat]++
+									chainPiao[ev.Seat]++
+								} else {
+									chainCount[ev.Seat] = 0
+									chainPiao[ev.Seat] = 0
+								}
 								godDisc = ev.Seat
 							} else {
 								chainCount[ev.Seat] = 0
@@ -1454,6 +1493,7 @@ func RunSliceAudit(opts SliceAuditOptions) (string, error) {
 									godDisc = -1
 								}
 							}
+							preBTState[ev.Seat] = false
 
 							var respPass [4]bool
 							pengSeat, mingGangSeat, chiSeat := -1, -1, -1
@@ -1506,7 +1546,7 @@ func RunSliceAudit(opts SliceAuditOptions) (string, error) {
 										Hand: hands[osSeat], DrawnTile: mathai.NoTile, Melds: melds, Discards: disc,
 										LastDiscard: t, LastDiscardSeat: ev.Seat, WallRemaining: max(wall, 0),
 										Scores: scores, ChainCount: chainCount[osSeat], ChainPiao: chainPiao[osSeat],
-										CatchPlay: restricted, GodDiscarderSeat: godDisc, Config: cfg,
+										CatchPlay: godDisc >= 0, GodDiscarderSeat: godDisc, Config: cfg,
 									}
 									act := mathai.Action{Kind: mathai.ActPass}
 									if mingGangSeat == osSeat {
@@ -1517,7 +1557,7 @@ func RunSliceAudit(opts SliceAuditOptions) (string, error) {
 									analyzeFrame(osSeat, &v, act)
 								}
 								if !restricted && osSeat == (ev.Seat+1)%4 && t.IsSuited() && mathai.CountChiMelds(melds[osSeat]) < mathai.MaxChiMelds {
-									preempted := (pengSeat >= 0 && pengSeat != osSeat) || (mingGangSeat >= 0 && mingGangSeat != osSeat)
+									preempted := pengSeat >= 0 || mingGangSeat >= 0
 									if preempted && chiSeat != osSeat {
 										continue
 									}
@@ -1531,7 +1571,7 @@ func RunSliceAudit(opts SliceAuditOptions) (string, error) {
 											Hand: hands[osSeat], DrawnTile: mathai.NoTile, Melds: melds, Discards: disc,
 											LastDiscard: t, LastDiscardSeat: ev.Seat, WallRemaining: max(wall, 0),
 											Scores: scores, ChainCount: chainCount[osSeat], ChainPiao: chainPiao[osSeat],
-											CatchPlay: restricted, GodDiscarderSeat: godDisc, Config: cfg,
+											CatchPlay: godDisc >= 0, GodDiscarderSeat: godDisc, Config: cfg,
 										}
 										act := mathai.Action{Kind: mathai.ActPass}
 										if chiSeat == osSeat {
@@ -1569,14 +1609,15 @@ func RunSliceAudit(opts SliceAuditOptions) (string, error) {
 							if !keepPiao {
 								chainCount[ev.Seat], chainPiao[ev.Seat], godDisc = 0, 0, -1
 							}
+							preBTState[ev.Seat] = wasBT || keepPiao
 							if act, ok, to := findDrawAction(ei+1, ev.Seat); !to && ok {
 								v := mathai.GameView{
 									Seat: ev.Seat, Dealer: rd.dealer, RoundNo: rno, TotalRounds: 8, Phase: "draw",
 									Hand: hands[ev.Seat], DrawnTile: mathai.NoTile, Melds: melds, Discards: disc,
-									LastDiscard: lastD, LastDiscardSeat: lastDS, WallRemaining: max(wall, 0),
-									Scores: scores, PreDrawBaotou: wasBT || keepPiao,
+									LastDiscard: mathai.NoTile, LastDiscardSeat: -1, WallRemaining: max(wall, 0),
+									Scores: scores, PreDrawBaotou: preBTState[ev.Seat],
 									ChainCount: chainCount[ev.Seat], ChainPiao: chainPiao[ev.Seat],
-									CatchPlay: keepPiao, GodDiscarderSeat: godDisc, Config: cfg,
+									CatchPlay: godDisc >= 0, GodDiscarderSeat: godDisc, Config: cfg,
 								}
 								analyzeFrame(ev.Seat, &v, act)
 							}
@@ -1615,14 +1656,15 @@ func RunSliceAudit(opts SliceAuditOptions) (string, error) {
 							if !keepPiao {
 								chainCount[ev.Seat], chainPiao[ev.Seat], godDisc = 0, 0, -1
 							}
+							preBTState[ev.Seat] = wasBT || keepPiao
 							if act, ok, to := findDrawAction(ei+1, ev.Seat); !to && ok {
 								v := mathai.GameView{
 									Seat: ev.Seat, Dealer: rd.dealer, RoundNo: rno, TotalRounds: 8, Phase: "draw",
 									Hand: hands[ev.Seat], DrawnTile: mathai.NoTile, Melds: melds, Discards: disc,
-									LastDiscard: lastD, LastDiscardSeat: lastDS, WallRemaining: max(wall, 0),
-									Scores: scores, PreDrawBaotou: wasBT || keepPiao,
+									LastDiscard: mathai.NoTile, LastDiscardSeat: -1, WallRemaining: max(wall, 0),
+									Scores: scores, PreDrawBaotou: preBTState[ev.Seat],
 									ChainCount: chainCount[ev.Seat], ChainPiao: chainPiao[ev.Seat],
-									CatchPlay: keepPiao, GodDiscarderSeat: godDisc, Config: cfg,
+									CatchPlay: godDisc >= 0, GodDiscarderSeat: godDisc, Config: cfg,
 								}
 								analyzeFrame(ev.Seat, &v, act)
 							}
@@ -1674,8 +1716,14 @@ func RunSliceAudit(opts SliceAuditOptions) (string, error) {
 									hands[ev.Seat][t] = 0
 								}
 							}
+							if k == mathai.MeldMingGang {
+								if godDisc != ev.Seat {
+									chainPiao[ev.Seat] = 0
+									godDisc = -1
+								}
+							}
 							chainCount[ev.Seat]++
-							godDisc = -1
+							preBTState[ev.Seat] = mathai.EvaluateHand13(&hands[ev.Seat], len(melds[ev.Seat])).Baotou
 						}
 					}
 
@@ -1802,7 +1850,7 @@ func RunSliceAudit(opts SliceAuditOptions) (string, error) {
 	fmt.Fprintf(&sb, "\n[SLICE B] DRAW-PHASE DISCARD EFFICIENCY, 2-STEP SHAPE & COUNTERFACTUAL RL/V8 ALIGNMENT\n")
 	fmt.Fprintf(&sb, "%-12s %-10s %6s | %6s %6s %6s %6s | %6s %6s | %6s %6s | %6s %6s %6s\n",
 		"Group", "Slice", "N", "OptSh%", "OptUk%", "UkLoss", "BTSh%", "2Stp%", "2SLoss", "V8Loss", "RLLoss", "AgrRL%", "AgrV8%", "Uk-RL")
-	discSlices := []string{"ALL", "Sh0", "Sh1", "Sh2", "Sh3+", "J0", "J1", "J2+", "Dlr", "Non", "T1-4", "T5-8", "T9+"}
+	discSlices := []string{"ALL", "Sh0", "Sh1", "Sh2", "Sh3+", "Sh3+_Dlr", "Sh3+_Non", "J0", "J1", "J2+", "Dlr", "Non", "T1-4", "T5-8", "T9+"}
 	for _, sl := range discSlices {
 		for _, gn := range []string{"hachimitsu", "TopApex", "OtherOpps"} {
 			var da *discAgg
@@ -1827,20 +1875,20 @@ func RunSliceAudit(opts SliceAuditOptions) (string, error) {
 	}
 
 	// Tenpai Wait Quality sub-table
-	fmt.Fprintf(&sb, "\n[SLICE B2] TENPAI DISCARD WAIT QUALITY (Actual vs RL v3 on same frames)\n")
+	fmt.Fprintf(&sb, "\n[SLICE B2] TENPAI DISCARD WAIT QUALITY (Actual vs Model on same frames)\n")
 	for _, gn := range append([]string{"hachimitsu", "TopApex", "OtherOpps"}, indivNames...) {
 		da := &merged[gn].DiscAll
 		if da.TenpaiN == 0 {
 			continue
 		}
 		tn := float64(da.TenpaiN)
-		fmt.Fprintf(&sb, "%-14s TenpaiN=%5d | Actual: AvgUke=%5.1f BT=%4.1f%% AvgFanDens=%5.1f | RLv3: AvgUke=%5.1f BT=%4.1f%%\n",
+		fmt.Fprintf(&sb, "%-14s TenpaiN=%5d | Actual: AvgUke=%5.1f BT=%4.1f%% AvgFanDens=%5.1f | Model: AvgUke=%5.1f BT=%4.1f%%\n",
 			gn, da.TenpaiN, da.TenpaiUkeSum/tn, 100*float64(da.TenpaiBT)/tn, da.TenpaiFanSum/tn,
 			da.TenpaiRLUkeSum/tn, 100*float64(da.TenpaiRLBT)/tn)
 	}
 
 	// SLICE C: Response Phase Peng / Chi Selectivity
-	fmt.Fprintf(&sb, "\n[SLICE C] RESPONSE-PHASE (PENG / CHI) CALL SELECTIVITY vs RL v3 & V8\n")
+	fmt.Fprintf(&sb, "\n[SLICE C] RESPONSE-PHASE (PENG / CHI) CALL SELECTIVITY vs Model & V8\n")
 	fmt.Fprintf(&sb, "%-12s %-16s %5s | %6s %6s %6s | %6s %6s | %7s %7s | %6s %6s\n",
 		"Group", "Slice", "N", "Call%", "RLCl%", "V8Cl%", "AgrRL%", "AgrV8%", "EV-RL", "EV-Bst", "ScCall", "ScPass")
 	respSlices := []string{

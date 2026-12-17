@@ -246,6 +246,21 @@ class HangzhouActor(nn.Module):
         nn.init.zeros_(self.resp_shortcut[2].weight)
         nn.init.zeros_(self.resp_shortcut[2].bias)
 
+        # Schema v5 bias-free separate residual adapters on appended Schema v3 inputs so AdamW
+        # can assign higher LRs to new features without reparameterizing legacy stem/ctx slices.
+        # Algebraically folded into stem[:, 80:] and ctx_mlp[0][:, 96:152] on ONNX export.
+        self.stem_v3 = SuitAwareConv1d(TILE_CHANNELS - TILE_CHANNELS_V2, dim, bias=False)
+        nn.init.zeros_(self.stem_v3.suit_conv.weight)
+        nn.init.zeros_(self.stem_v3.honor_conv.weight)
+        self.ctx_v3 = nn.Linear(GLOBAL_DIM - GLOBAL_DIM_V2, dim, bias=False)
+        nn.init.zeros_(self.ctx_v3.weight)
+        self._adapters_folded = False
+
+        # Differentiable gated early-turn efficiency residual (0.0 by default for exact legacy parity;
+        # analytically initialized to beta_sh2=1.35, beta_sh3=2.50 in v5-analytic-init and trainable in PPO).
+        self.eff_beta_sh2 = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+        self.eff_beta_sh3 = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+
         # Training-only auxiliary opponent-belief heads (never exported to ONNX)
         self.aux_opp_state = nn.Sequential(
             nn.Linear(dim * 2, dim),
@@ -265,9 +280,14 @@ class HangzhouActor(nn.Module):
         glob: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         river_emb = self.river_enc(seq)
-        ctx = self.ctx_mlp(torch.cat([glob, river_emb], dim=-1))
-
-        x = self.stem(tile)
+        ctx_in = torch.cat([glob, river_emb], dim=-1)
+        if self._adapters_folded:
+            ctx = self.ctx_mlp(ctx_in)
+            x = self.stem(tile)
+        else:
+            ctx0 = self.ctx_mlp[0](ctx_in) + self.ctx_v3(glob[:, GLOBAL_DIM_V2:])
+            ctx = self.ctx_mlp[1:](ctx0)
+            x = self.stem(tile) + self.stem_v3(tile[:, TILE_CHANNELS_V2:, :])
         for blk in self.conv_blocks:
             x = blk(x, ctx)
         for ablk in self.attn_blocks:
@@ -278,6 +298,52 @@ class HangzhouActor(nn.Module):
         focus_w = (tile[:, 4, :] + tile[:, 5, :]).clamp(0.0, 1.0)
         focus_emb = (x * focus_w.unsqueeze(1)).sum(dim=-1)
         return x, ctx, focus_emb
+
+    @torch.no_grad()
+    def fold_v3_adapters_(self) -> None:
+        """Algebraically folds stem_v3 and ctx_v3 into stem[:, 80:] and ctx_mlp[0][:, 96:152]
+        so exported ONNX graphs incur zero extra projection FLOPs while remaining bit-equivalent.
+        """
+        if self._adapters_folded:
+            return
+        self.stem.suit_conv.weight[:, TILE_CHANNELS_V2:, :].add_(self.stem_v3.suit_conv.weight)
+        self.stem.honor_conv.weight[:, TILE_CHANNELS_V2:, :].add_(self.stem_v3.honor_conv.weight)
+        self.ctx_mlp[0].weight[:, GLOBAL_DIM_V2:GLOBAL_DIM].add_(self.ctx_v3.weight)
+        self.stem_v3.suit_conv.weight.zero_()
+        self.stem_v3.honor_conv.weight.zero_()
+        self.ctx_v3.weight.zero_()
+        self._adapters_folded = True
+
+    def param_groups_v5(
+        self,
+        base_lr: float,
+        adapter_lr: float,
+        shortcut_lr: float,
+        weight_decay: float = 1e-4,
+    ):
+        """Partitions parameters into (legacy, adapter, shortcut) groups with distinct LRs."""
+        legacy_p, adapter_p, shortcut_p = [], [], []
+        for name, p in self.named_parameters():
+            if not p.requires_grad:
+                continue
+            if name.startswith("stem_v3.") or name.startswith("ctx_v3."):
+                adapter_p.append(p)
+            elif (
+                name.startswith("tile_shortcut.")
+                or name.startswith("resp_shortcut.")
+                or name in ("eff_beta_sh2", "eff_beta_sh3")
+            ):
+                shortcut_p.append(p)
+            else:
+                legacy_p.append(p)
+        groups = []
+        if legacy_p:
+            groups.append({"name": "legacy", "params": legacy_p, "lr": base_lr, "base_lr": base_lr, "weight_decay": weight_decay})
+        if adapter_p:
+            groups.append({"name": "adapter", "params": adapter_p, "lr": adapter_lr, "base_lr": adapter_lr, "weight_decay": weight_decay})
+        if shortcut_p:
+            groups.append({"name": "shortcut", "params": shortcut_p, "lr": shortcut_lr, "base_lr": shortcut_lr, "weight_decay": 0.0})
+        return groups
 
     def policy_logits(
         self,
@@ -302,6 +368,34 @@ class HangzhouActor(nn.Module):
         discard_logits = tile_out[:, 0, :]  # [B, 34]
         gang_logits = tile_out[:, 1, :33]  # [B, 33]
 
+        # Differentiable gated early-turn efficiency residual (ONNX-clean; exact 0 when betas == 0).
+        dt = discard_logits.dtype
+        mask_f = mask.to(dt)
+        b2 = self.eff_beta_sh2.clamp(0.0, 3.5).to(dt)
+        b3 = self.eff_beta_sh3.clamp(0.0, 3.5).to(dt)
+        g98 = glob[:, 98].float().clamp(0.0, 0.95)
+        s_val = (4.0 * g98) / (1.0 - g98).clamp_min(1e-4)
+        u2 = (s_val - 1.0).clamp(0.0, 1.0)
+        w_s2 = (u2 * u2 * (3.0 - 2.0 * u2)).to(dt)
+        u3 = (s_val - 2.0).clamp(0.0, 1.0)
+        w_s3 = (u3 * u3 * (3.0 - 2.0 * u3)).to(dt)
+        uw = ((64.0 * glob[:, 19].float() - 16.0) / 24.0).clamp(0.0, 1.0)
+        w_wall = (uw * uw * (3.0 - 2.0 * uw)).to(dt)
+        w_joker = torch.where(
+            glob[:, 22] >= 0.375,
+            torch.tensor(0.5, dtype=dt, device=discard_logits.device),
+            torch.tensor(1.0, dtype=dt, device=discard_logits.device),
+        )
+        is_disc_only = (
+            (glob[:, 0] > 0.5)
+            & (mask_f[:, 34] < 0.5)
+            & (mask_f[:, 41:].sum(dim=-1) < 0.5)
+            & (mask_f[:, :34].sum(dim=-1) > 1.5)
+        ).to(dt)
+        eff_beta = (b2 * w_s2 + (b3 - b2) * w_s3) * w_wall * w_joker * is_disc_only
+        eff_term = (tile[:, 81, :] * (1.0 + tile[:, 85, :] - tile[:, 84, :])).to(dt)
+        discard_logits = discard_logits + eff_beta.unsqueeze(-1) * eff_term
+
         pooled = x.mean(dim=-1)
         resp_in = torch.cat(
             [glob[:, GLOBAL_DIM_V2:], glob[:, 3:4], glob[:, 19:20], glob[:, 22:23], glob[:, 39:41]],
@@ -310,7 +404,6 @@ class HangzhouActor(nn.Module):
         resp_logits = self.resp_head(torch.cat([pooled, focus_emb, ctx], dim=-1)) + self.resp_shortcut(resp_in)  # [B, 7]
 
         raw_logits = torch.cat([discard_logits, resp_logits, gang_logits], dim=-1)  # [B, 74]
-        mask_f = mask.to(raw_logits.dtype)
         return raw_logits + (1.0 - mask_f) * (-1e9)
 
     def forward(
@@ -477,9 +570,15 @@ def load_actor_compat(actor: HangzhouActor, state_dict: Dict[str, torch.Tensor])
             new_w[:, new_g:] = old_w[:, old_g:]
             sd[ctx_key] = new_w
 
-    # 3. Populate zero-output-initialized Schema v3 shortcuts if absent in v1/v2 checkpoints.
+    # 3. Populate zero-output-initialized Schema v3/v5 shortcuts, adapters & eff_beta params if absent.
     for key in cur_sd:
-        if key not in sd and (key.startswith("tile_shortcut.") or key.startswith("resp_shortcut.")):
+        if key not in sd and (
+            key.startswith("tile_shortcut.")
+            or key.startswith("resp_shortcut.")
+            or key.startswith("stem_v3.")
+            or key.startswith("ctx_v3.")
+            or key in ("eff_beta_sh2", "eff_beta_sh3")
+        ):
             sd[key] = cur_sd[key].clone()
 
     actor.load_state_dict(sd, strict=True)

@@ -230,6 +230,27 @@ func TestVecEnvCompleteMatchAndLeagueV4(t *testing.T) {
 
 	roundsPerEnv := make([]int, N)
 	matchEnds := make([]int, N)
+	drainEvents := func() {
+		for e := range N {
+			ec := int(buf.EventCount[e])
+			for k := range ec {
+				idx := e*K + k
+				rno := int(buf.EventRoundNo[idx])
+				if rno != roundsPerEnv[e]+1 {
+					t.Fatalf("env %d out-of-order round event: got round %d after %d", e, rno, roundsPerEnv[e])
+				}
+				roundsPerEnv[e] = rno
+				dSum := buf.EventDelta[idx*4+0] + buf.EventDelta[idx*4+1] + buf.EventDelta[idx*4+2] + buf.EventDelta[idx*4+3]
+				if dSum > 1e-4 || dSum < -1e-4 {
+					t.Fatalf("env %d round %d non-zero-sum event delta: %v", e, rno, buf.EventDelta[idx*4:idx*4+4])
+				}
+				if buf.EventMatchEnd[idx] == 1 {
+					matchEnds[e]++
+				}
+			}
+		}
+	}
+	drainEvents()
 	steps := 0
 	for {
 		active := 0
@@ -254,24 +275,7 @@ func TestVecEnvCompleteMatchAndLeagueV4(t *testing.T) {
 			t.Fatalf("CompleteMatch failed to drain in 5000 steps (active=%d)", active)
 		}
 		ve.StepAll(actions, buf)
-		for e := range N {
-			ec := int(buf.EventCount[e])
-			for k := range ec {
-				idx := e*K + k
-				rno := int(buf.EventRoundNo[idx])
-				if rno != roundsPerEnv[e]+1 {
-					t.Fatalf("env %d out-of-order round event: got round %d after %d", e, rno, roundsPerEnv[e])
-				}
-				roundsPerEnv[e] = rno
-				dSum := buf.EventDelta[idx*4+0] + buf.EventDelta[idx*4+1] + buf.EventDelta[idx*4+2] + buf.EventDelta[idx*4+3]
-				if dSum > 1e-4 || dSum < -1e-4 {
-					t.Fatalf("env %d round %d non-zero-sum event delta: %v", e, rno, buf.EventDelta[idx*4:idx*4+4])
-				}
-				if buf.EventMatchEnd[idx] == 1 {
-					matchEnds[e]++
-				}
-			}
-		}
+		drainEvents()
 	}
 	for e := range N {
 		if roundsPerEnv[e] != 8 || matchEnds[e] != 1 {
@@ -279,4 +283,117 @@ func TestVecEnvCompleteMatchAndLeagueV4(t *testing.T) {
 		}
 	}
 	t.Logf("CompleteMatch V4 drained all %d envs (exact 8 rounds each, 0 truncations) in %d steps", N, steps)
+}
+
+func TestVecEnvLeagueV5CompleteMatchExact(t *testing.T) {
+	// Verify 512-env production League V5 table composition first.
+	prod := DefaultLeagueConfigV5(512)
+	if len(prod) != 512 {
+		t.Fatalf("expected 512 tables, got %d", len(prod))
+	}
+	catCnt := map[int32]int{}
+	seenLiveC := false
+	for i, tb := range prod {
+		catCnt[tb.Category]++
+		for _, s := range tb.Seats {
+			if s == SlotNativeAAA {
+				t.Fatalf("League V5 table %d must NOT contain quarantined SlotNativeAAA", i)
+			}
+			if s == SlotLiveC {
+				seenLiveC = true
+			}
+		}
+	}
+	if !seenLiveC {
+		t.Fatalf("League V5 missing SlotLiveC")
+	}
+	wantCats := map[int32]int{0: 48, 1: 8, 2: 8, 5: 32, 6: 144, 8: 72, 9: 72, 3: 32, 7: 48, 4: 48}
+	for c, w := range wantCats {
+		if catCnt[c] != w {
+			t.Fatalf("League V5 cat %d count=%d want %d (all=%v)", c, catCnt[c], w, catCnt)
+		}
+	}
+
+	// Run full CompleteMatch drain on N=32 verifying exact 32*8=256 round events and 32 match ends.
+	const N = 32
+	cfg := mathai.DefaultRuleConfig()
+	tables := DefaultLeagueConfigV5(N)
+	ve := NewVecEnv(N, 4, cfg, 910001, tables)
+	ve.CompleteMatch = true
+
+	K := MaxRoundEventsPerStep
+	if K < 8 {
+		t.Fatalf("expected MaxRoundEventsPerStep >= 8, got %d", K)
+	}
+	buf := &StepBuffers{
+		Tile: make([]float32, N*rlfeat.TileFeatSize), Seq: make([]int32, N*rlfeat.SeqFeatSize),
+		Glob: make([]float32, N*rlfeat.GlobalDim), Mask: make([]uint8, N*rlfeat.NumActions),
+		OTile: make([]float32, N*rlfeat.OracleTileSize), OGlob: make([]float32, N*rlfeat.OracleGlobalDim),
+		ActiveSeat: make([]int32, N), PolicySlot: make([]int32, N), RoundNo: make([]int32, N),
+		Category: make([]int32, N), RoundDone: make([]uint8, N), MatchDone: make([]uint8, N),
+		RoundDelta: make([]float32, N*4), MatchScores: make([]float32, N*4), LearnerSeats: make([]uint8, N*4),
+		EnvActive: make([]uint8, N), EventCount: make([]uint8, N),
+		EventRoundNo: make([]uint8, N*K), EventDealerBefore: make([]uint8, N*K),
+		EventNextDealer: make([]uint8, N*K), EventMatchEnd: make([]uint8, N*K),
+		EventDelta: make([]float32, N*K*4),
+	}
+	actions := make([]int32, N)
+	ve.ResetAll(buf)
+
+	roundsPerEnv := make([]int, N)
+	matchEnds := make([]int, N)
+	totalEvents := 0
+	drain := func() {
+		for e := range N {
+			ec := int(buf.EventCount[e])
+			for k := range ec {
+				idx := e*K + k
+				rno := int(buf.EventRoundNo[idx])
+				if rno != roundsPerEnv[e]+1 {
+					t.Fatalf("env %d out-of-order round event: got %d after %d", e, rno, roundsPerEnv[e])
+				}
+				roundsPerEnv[e] = rno
+				totalEvents++
+				if buf.EventMatchEnd[idx] == 1 {
+					matchEnds[e]++
+				}
+			}
+		}
+	}
+	drain()
+	steps := 0
+	for {
+		active := 0
+		for e := range N {
+			if buf.EnvActive[e] == 0 {
+				continue
+			}
+			active++
+			mask := buf.Mask[e*rlfeat.NumActions : (e+1)*rlfeat.NumActions]
+			for a := range rlfeat.NumActions {
+				if mask[a] == 1 {
+					actions[e] = int32(a)
+					break
+				}
+			}
+		}
+		if active == 0 {
+			break
+		}
+		steps++
+		if steps > 5000 {
+			t.Fatalf("League V5 CompleteMatch failed to drain in 5000 steps (active=%d)", active)
+		}
+		ve.StepAll(actions, buf)
+		drain()
+	}
+	if totalEvents != N*8 {
+		t.Fatalf("expected exact %d round events, got %d", N*8, totalEvents)
+	}
+	for e := range N {
+		if roundsPerEnv[e] != 8 || matchEnds[e] != 1 {
+			t.Fatalf("env %d rounds=%d matchEnds=%d", e, roundsPerEnv[e], matchEnds[e])
+		}
+	}
+	t.Logf("CompleteMatch V5 drained all %d envs (%d exact round events, 0 AAA, 0 truncations) in %d steps", N, totalEvents, steps)
 }

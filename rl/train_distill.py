@@ -21,10 +21,18 @@ import torch
 import torch.nn.functional as F
 from torch.utils.tensorboard import SummaryWriter
 
+from export_onnx import export_actor_onnx
 from model import (
     FEATURE_SCHEMA_VERSION,
+    GLOBAL_DIM,
     HangzhouActor,
+    NUM_ACTIONS,
+    NUM_TILES,
     OracleCritic,
+    SEQ_LEN,
+    SEQ_PAD_TOKEN,
+    SEQ_SEATS,
+    TILE_CHANNELS,
     compute_aux_belief_loss,
     count_parameters,
     load_actor_compat,
@@ -202,8 +210,108 @@ def evaluate(
     }
 
 
+def run_v5_analytic_init(args) -> None:
+    """Builds the RL v5 analytical Stage-1.5 initialization directly from RL v4:
+    exact RL v4 weights + trainable gated early-turn efficiency residual (beta_sh2, beta_sh3),
+    preserving CanHu/Piao/Gang/Response/Sh0/Sh1 bit-identically by construction.
+    """
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt = torch.load(args.init_ckpt, map_location="cpu", weights_only=False)
+    cfg = dict(ckpt.get("model_cfg", {}))
+    dim = int(cfg.get("dim", 192))
+    conv_blocks = int(cfg.get("conv_blocks", 6))
+    attn_blocks = int(cfg.get("attn_blocks", 2))
+    model_cfg = {
+        "schema_version": FEATURE_SCHEMA_VERSION,
+        "dim": dim,
+        "conv_blocks": conv_blocks,
+        "attn_blocks": attn_blocks,
+    }
+    base_sd = ckpt["actor_ema"] if (args.init_use_ema and "actor_ema" in ckpt) else (ckpt.get("actor_ema") or ckpt["actor"])
+
+    actor_v4 = HangzhouActor(dim=dim, num_conv_blocks=conv_blocks, num_attn_blocks=attn_blocks).eval()
+    load_actor_compat(actor_v4, base_sd)
+
+    actor_v5 = HangzhouActor(dim=dim, num_conv_blocks=conv_blocks, num_attn_blocks=attn_blocks).eval()
+    load_actor_compat(actor_v5, base_sd)
+    with torch.no_grad():
+        actor_v5.eff_beta_sh2.fill_(float(args.beta_sh2))
+        actor_v5.eff_beta_sh3.fill_(float(args.beta_sh3))
+
+    # Protected-behavior invariance gate: verify EXACT 0.0 diff on CanHu, SelfGang, Response, Sh0, Sh1!
+    rng = np.random.default_rng(51000)
+    b = 64
+    t_np = rng.uniform(0.0, 1.0, size=(b, TILE_CHANNELS, NUM_TILES)).astype(np.float32)
+    s_np = rng.integers(0, SEQ_PAD_TOKEN + 1, size=(b, SEQ_SEATS, SEQ_LEN), dtype=np.int32)
+    g_np = rng.uniform(0.0, 0.5, size=(b, GLOBAL_DIM)).astype(np.float32)
+    m_np = np.zeros((b, NUM_ACTIONS), dtype=np.float32)
+    # 0..15: CanHu legal; 16..31: SelfGang legal; 32..47: Response phase; 48..63: Sh0/Sh1 draw
+    for i in range(b):
+        m_np[i, :14] = 1.0
+        g_np[i, 0] = 1.0
+        g_np[i, 19] = 0.9
+        g_np[i, 22] = 0.0
+        g_np[i, 98] = 3.0 / 7.0  # Sh3
+        if i < 16:
+            m_np[i, 34] = 1.0  # CanHu
+        elif i < 32:
+            m_np[i, 45] = 1.0  # SelfGang
+        elif i < 48:
+            g_np[i, 0] = 0.0   # Response
+            m_np[i, :14] = 0.0
+            m_np[i, 35:37] = 1.0
+        else:
+            g_np[i, 98] = 0.0 if i < 56 else 0.2  # Sh0 / Sh1
+    with torch.no_grad():
+        l4 = actor_v4.policy_logits(torch.from_numpy(t_np), torch.from_numpy(s_np), torch.from_numpy(g_np), torch.from_numpy(m_np))
+        l5 = actor_v5.policy_logits(torch.from_numpy(t_np), torch.from_numpy(s_np), torch.from_numpy(g_np), torch.from_numpy(m_np))
+    prot_diff = float((l4 - l5).abs().max().item())
+    if prot_diff > 1e-6:
+        raise RuntimeError(f"v5-analytic-init FAILED protected-behavior gate: max_diff={prot_diff}")
+
+    payload = {
+        "model_cfg": model_cfg,
+        "actor": actor_v5.state_dict(),
+        "actor_ema": actor_v5.state_dict(),
+        "init_meta": {
+            "source_actor": args.init_ckpt,
+            "beta_sh2": float(args.beta_sh2),
+            "beta_sh3": float(args.beta_sh3),
+            "protected_max_diff": prot_diff,
+        },
+    }
+    if args.critic_ckpt:
+        cck = torch.load(args.critic_ckpt, map_location="cpu", weights_only=False)
+        if "critic" in cck:
+            critic = OracleCritic(dim=int(cck.get("model_cfg", {}).get("critic_dim", args.critic_dim)))
+            load_critic_compat(critic, cck["critic"])
+            payload["critic"] = critic.state_dict()
+            payload["init_meta"]["source_critic"] = args.critic_ckpt
+
+    pt_path = out_dir / "actor.pt"
+    onnx_path = out_dir / "actor.onnx"
+    parity_path = out_dir / "actor_parity.bin"
+    torch.save(payload, pt_path)
+    max_diff = export_actor_onnx(
+        actor_v5, onnx_path, model_id="hachimitsu_rl_v5_init", parity_out=parity_path, parity_samples=32
+    )
+    print(
+        f"[v5-analytic-init] saved {pt_path} & {onnx_path} "
+        f"(beta_sh2={args.beta_sh2:.2f}, beta_sh3={args.beta_sh3:.2f}, "
+        f"protected_diff={prot_diff:.2e}, onnx_parity={max_diff:.2e}, critic={'yes' if 'critic' in payload else 'no'})",
+        flush=True,
+    )
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Stage-1 V8 soft-EV distillation + Oracle Critic pretraining")
+    parser = argparse.ArgumentParser(description="Stage-1 V8 soft-EV distillation / RL v5 analytical init")
+    parser.add_argument("--mode", type=str, default="stage1", choices=["stage1", "v5-analytic-init"])
+    parser.add_argument("--init-ckpt", type=str, default="")
+    parser.add_argument("--init-use-ema", action="store_true")
+    parser.add_argument("--critic-ckpt", type=str, default="")
+    parser.add_argument("--beta-sh2", type=float, default=1.35)
+    parser.add_argument("--beta-sh3", type=float, default=2.50)
     parser.add_argument("--data-dir", type=str, default="./data/v8_distill")
     parser.add_argument("--rldata-bin", type=str, default="./bin/rldata.exe")
     parser.add_argument("--out-dir", type=str, default="./checkpoints/stage1")
@@ -225,6 +333,12 @@ def main():
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--resume", type=str, default="")
     args = parser.parse_args()
+
+    if args.mode == "v5-analytic-init":
+        if not args.init_ckpt:
+            raise ValueError("--mode v5-analytic-init requires --init-ckpt")
+        run_v5_analytic_init(args)
+        return
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)

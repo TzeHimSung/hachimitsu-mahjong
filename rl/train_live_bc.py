@@ -47,6 +47,8 @@ def compute_bc_loss(
     aux_weight: float,
     gang_boost: float,
     use_bf16: bool,
+    profile: str = "legacy",
+    is_train: bool = True,
 ):
     tile = batch["tile"]
     seq = batch["seq"]
@@ -57,13 +59,43 @@ def compute_bc_loss(
     action = batch["action"].long()
     weight = batch["weight"].float()
 
-    # Optional extra focus on self-gang decision frames (ActIDSelfGangBase = 41..73, NOT 40=MingGang!)
-    if gang_boost > 1.0:
-        has_self_gang = mask[:, 41:].sum(dim=-1) > 0
+    is_draw = glob[:, 0] > 0.5
+    is_resp = ~is_draw
+    has_ming = mask[:, 40] > 0.5
+    has_self_gang = mask[:, 41:].sum(dim=-1) > 0
+    has_angang = ((mask[:, 41:] > 0.5) & (tile[:, 95, :33] < 0.5)).any(dim=-1)
+    has_bugang_tp = ((mask[:, 41:] > 0.5) & (tile[:, 95, :33] > 0.5) & (tile[:, 73, :33] > 0.5)).any(dim=-1)
+    has_bugang_nt = ((mask[:, 41:] > 0.5) & (tile[:, 95, :33] > 0.5) & (tile[:, 73, :33] <= 0.5)).any(dim=-1)
+
+    # V5 opportunity-based weighting (never double-counting exporter phase weights!)
+    if profile in ("v5-shared", "v5-specialist"):
+        if is_train:
+            opp_boost = torch.ones_like(weight)
+            opp_boost = torch.where(has_bugang_tp, torch.maximum(opp_boost, torch.full_like(weight, 1.5)), opp_boost)
+            opp_boost = torch.where(has_angang | has_ming, torch.maximum(opp_boost, torch.full_like(weight, 2.0)), opp_boost)
+            weight = weight * opp_boost
+        else:
+            # Held-out validation uses strictly unweighted empirical likelihood.
+            weight = torch.ones_like(weight)
+    elif gang_boost > 1.0:
         weight = torch.where(has_self_gang, weight * gang_boost, weight)
 
+    # V5 shared training ONLY: legacy redundancy dropout forcing Schema v3 adapters/shortcuts to activate!
+    tile_in = tile
+    glob_in = glob
+    if is_train and profile == "v5-shared":
+        b = tile.shape[0]
+        drop_draw = is_draw & (mask[:, 34] < 0.5) & (torch.rand(b, device=tile.device) < 0.20)
+        if drop_draw.any():
+            tile_in = tile.clone()
+            tile_in[drop_draw, 49:52, :] = 0.0
+        drop_resp = is_resp & (torch.rand(b, device=tile.device) < 0.15)
+        if drop_resp.any():
+            glob_in = glob.clone()
+            glob_in[drop_resp, 76:96] = 0.0
+
     with torch.amp.autocast(device_type=tile.device.type, dtype=torch.bfloat16, enabled=use_bf16):
-        logits, aux = actor(tile, seq, glob, mask)
+        logits, aux = actor(tile_in, seq, glob_in, mask)
         with torch.no_grad():
             ref_logits = ref_actor.policy_logits(tile, seq, glob, mask)
 
@@ -85,15 +117,38 @@ def compute_bc_loss(
     with torch.no_grad():
         preds = logits_f.argmax(dim=-1)
         correct = (preds == action).float()
-        is_draw = glob[:, 0] > 0.5
-        is_resp = ~is_draw
-        has_gang = mask[:, 41:].sum(dim=-1) > 0
-        gang_ok = float(correct[has_gang].sum().item())
-        gang_n = int(has_gang.sum().item())
+        unw_ce = float(ce_per.mean().item())
+        d_ce_sum = float(ce_per[is_draw].sum().item())
+        r_ce_sum = float(ce_per[is_resp].sum().item())
+        gang_ok = float(correct[has_self_gang].sum().item())
+        gang_n = int(has_self_gang.sum().item())
+
+        # Conditional gang call calibration & precision/recall per opportunity type
+        pred_is_ming = preds == 40
+        act_is_ming = action == 40
+        pred_is_sg = preds >= 41
+        act_is_sg = action >= 41
+
+        def opp_cal(omask, p_call, a_call):
+            n = int(omask.sum().item())
+            if n == 0:
+                return (0, 0, 0, 0)
+            tp = int((omask & p_call & a_call).sum().item())
+            pc = int((omask & p_call).sum().item())
+            ac = int((omask & a_call).sum().item())
+            return (n, tp, pc, ac)
+
+        cal_ming = opp_cal(has_ming, pred_is_ming, act_is_ming)
+        cal_an = opp_cal(has_angang, pred_is_sg, act_is_sg)
+        cal_butp = opp_cal(has_bugang_tp, pred_is_sg, act_is_sg)
+        cal_bunt = opp_cal(has_bugang_nt, pred_is_sg, act_is_sg)
 
     return total, {
         "loss": float(total.item()),
         "ce": float(loss_ce.item()),
+        "unw_ce": unw_ce,
+        "d_ce_sum": d_ce_sum,
+        "r_ce_sum": r_ce_sum,
         "kl": float(loss_kl.item()),
         "top1": float(correct.mean().item()),
         "draw_ok": float(correct[is_draw].sum().item()),
@@ -102,6 +157,10 @@ def compute_bc_loss(
         "resp_n": int(is_resp.sum().item()),
         "gang_ok": gang_ok,
         "gang_n": gang_n,
+        "cal_ming": cal_ming,
+        "cal_an": cal_an,
+        "cal_butp": cal_butp,
+        "cal_bunt": cal_bunt,
     }
 
 
@@ -115,20 +174,24 @@ def evaluate(
     aux_weight: float,
     gang_boost: float,
     use_bf16: bool,
+    profile: str = "legacy",
 ) -> Dict[str, float]:
     actor.eval()
     client.reset()
     n_tot = 0
-    sums = {"loss": 0.0, "ce": 0.0, "kl": 0.0, "top1": 0.0}
+    sums = {"loss": 0.0, "ce": 0.0, "unw_ce": 0.0, "kl": 0.0, "top1": 0.0}
     d_ok = d_n = r_ok = r_n = g_ok = g_n = 0.0
-    # Evaluate validation with gang_boost=1.0 so checkpoint selection optimizes true unboosted calibration/NLL.
+    d_ce_sum = r_ce_sum = 0.0
+    cals = {k: [0, 0, 0, 0] for k in ("cal_ming", "cal_an", "cal_butp", "cal_bunt")}
     while True:
         item = client.next_batch()
         if item is None:
             break
         views, cnt = item
         batch = to_device_batch(views, cnt, device)
-        _, st = compute_bc_loss(actor, ref_actor, batch, ref_kl_weight, aux_weight, 1.0, use_bf16)
+        _, st = compute_bc_loss(
+            actor, ref_actor, batch, ref_kl_weight, aux_weight, 1.0, use_bf16, profile=profile, is_train=False
+        )
         n_tot += cnt
         for k in sums:
             sums[k] += st[k] * cnt
@@ -138,10 +201,19 @@ def evaluate(
         r_n += st["resp_n"]
         g_ok += st["gang_ok"]
         g_n += st["gang_n"]
+        d_ce_sum += st["d_ce_sum"]
+        r_ce_sum += st["r_ce_sum"]
+        for ck in cals:
+            for j in range(4):
+                cals[ck][j] += st[ck][j]
     denom = max(n_tot, 1)
-    return {
+    d_nll = d_ce_sum / max(d_n, 1)
+    r_nll = r_ce_sum / max(r_n, 1)
+    out = {
         "loss": sums["loss"] / denom,
-        "ce": sums["ce"] / denom,
+        "ce": sums["unw_ce"] / denom if profile in ("v5-shared", "v5-specialist") else sums["ce"] / denom,
+        "unw_nll": sums["unw_ce"] / denom,
+        "pb_nll": 0.5 * (d_nll + r_nll),
         "kl": sums["kl"] / denom,
         "top1": sums["top1"] / denom,
         "draw_top1": d_ok / max(d_n, 1),
@@ -149,20 +221,75 @@ def evaluate(
         "gang_top1": g_ok / max(g_n, 1),
         "frames": float(n_tot),
     }
+    for ck, (n, tp, pc, ac) in cals.items():
+        out[ck + "_n"] = float(n)
+        out[ck + "_prec"] = float(tp) / max(pc, 1)
+        out[ck + "_rec"] = float(tp) / max(ac, 1)
+        out[ck + "_pred_rate"] = float(pc) / max(n, 1)
+        out[ck + "_emp_rate"] = float(ac) / max(n, 1)
+    return out
+
+
+@torch.no_grad()
+def evaluate_v3_ablation(actor: HangzhouActor, client: ShardServerClient, device: torch.device, use_bf16: bool) -> Dict[str, float]:
+    """Measures Schema v3 functional utilization: NLL delta and argmax flip rate when zeroing ch80..95 & glob96..151."""
+    actor.eval()
+    client.reset()
+    n_tot = 0
+    nll_orig = 0.0
+    nll_zero = 0.0
+    flips = 0
+    sh3_n = 0
+    sh3_flips = 0
+    while True:
+        item = client.next_batch()
+        if item is None:
+            break
+        views, cnt = item
+        batch = to_device_batch(views, cnt, device)
+        t, s, g, m, a = batch["tile"], batch["seq"], batch["glob"], batch["mask"], batch["action"].long()
+        t0 = t.clone()
+        t0[:, 80:, :] = 0.0
+        g0 = g.clone()
+        g0[:, 96:] = 0.0
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            lo = actor.policy_logits(t, s, g, m).float()
+            lz = actor.policy_logits(t0, s, g0, m).float()
+        nll_orig += float(F.cross_entropy(lo, a, reduction="sum").item())
+        nll_zero += float(F.cross_entropy(lz, a, reduction="sum").item())
+        po = lo.argmax(dim=-1)
+        pz = lz.argmax(dim=-1)
+        fl = po != pz
+        flips += int(fl.sum().item())
+        is_sh3 = (g[:, 0] > 0.5) & (g[:, 98] >= 0.42)  # S >= 3 -> 3/7 = 0.42857
+        sh3_n += int(is_sh3.sum().item())
+        sh3_flips += int((fl & is_sh3).sum().item())
+        n_tot += cnt
+    return {
+        "nll_orig": nll_orig / max(n_tot, 1),
+        "nll_zero": nll_zero / max(n_tot, 1),
+        "nll_delta": (nll_zero - nll_orig) / max(n_tot, 1),
+        "flip_rate": float(flips) / max(n_tot, 1),
+        "sh3_flip_rate": float(sh3_flips) / max(sh3_n, 1),
+    }
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train LiveTopBC opponent from archived live replay shards")
+    parser = argparse.ArgumentParser(description="Train LiveTopBC / LiveV5 BC opponent from archived live replay shards")
     parser.add_argument("--data-dir", type=str, default="./data/live_top_430")
     parser.add_argument("--init-ckpt", type=str, default="./checkpoints/stage1_15k/stage1_best.pt")
     parser.add_argument("--init-use-ema", action="store_true")
     parser.add_argument("--rldata-bin", type=str, default="./bin/rldata.exe")
     parser.add_argument("--out-dir", type=str, default="./checkpoints/live_top_bc")
+    parser.add_argument("--profile", type=str, default="legacy", choices=["legacy", "v5-shared", "v5-specialist"])
     parser.add_argument("--epochs", type=int, default=14)
     parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--lr", type=float, default=1.2e-4)
-    parser.add_argument("--weight-decay", type=float, default=5e-4)
+    parser.add_argument("--adapter-lr", type=float, default=0.0, help="Higher LR for Schema v3 stem_v3/ctx_v3 adapters (0 = same as --lr)")
+    parser.add_argument("--shortcut-lr", type=float, default=0.0, help="Higher LR for tile_shortcut/resp_shortcut (0 = same as --lr)")
+    parser.add_argument("--freeze-legacy-epochs", type=int, default=0, help="Freeze legacy backbone params for first K epochs")
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--ref-kl-weight", type=float, default=0.22)
     parser.add_argument("--aux-weight", type=float, default=0.15)
     parser.add_argument("--gang-boost", type=float, default=2.5)
@@ -193,16 +320,27 @@ def main():
 
     actor = HangzhouActor(dim=dim, num_conv_blocks=conv_blocks, num_attn_blocks=attn_blocks).to(device)
     ref_actor = HangzhouActor(dim=dim, num_conv_blocks=conv_blocks, num_attn_blocks=attn_blocks).to(device)
-    sd = ckpt["actor_ema"] if (args.init_use_ema and "actor_ema" in ckpt) else ckpt["actor"]
+    sd = ckpt["actor_ema"] if (args.init_use_ema and "actor_ema" in ckpt) else (ckpt.get("actor_ema") or ckpt["actor"])
     load_actor_compat(actor, sd)
     load_actor_compat(ref_actor, sd)
+    # Never impose champion analytical efficiency bias onto empirical BC opponent labels!
+    with torch.no_grad():
+        actor.eff_beta_sh2.zero_()
+        actor.eff_beta_sh3.zero_()
+        ref_actor.eff_beta_sh2.zero_()
+        ref_actor.eff_beta_sh3.zero_()
+    actor.eff_beta_sh2.requires_grad_(False)
+    actor.eff_beta_sh3.requires_grad_(False)
     ref_actor.eval()
     for p in ref_actor.parameters():
         p.requires_grad_(False)
 
+    adapter_lr = args.adapter_lr if args.adapter_lr > 0 else args.lr
+    shortcut_lr = args.shortcut_lr if args.shortcut_lr > 0 else args.lr
     print(
-        f"[live_bc] device={device} params={count_parameters(actor):,} "
-        f"init={args.init_ckpt} kl={args.ref_kl_weight} gang_boost={args.gang_boost}",
+        f"[live_bc] profile={args.profile} device={device} params={count_parameters(actor):,} "
+        f"init={args.init_ckpt} lr=({args.lr:.1e}/{adapter_lr:.1e}/{shortcut_lr:.1e}) "
+        f"freeze_ep={args.freeze_legacy_epochs} kl={args.ref_kl_weight}",
         flush=True,
     )
 
@@ -221,18 +359,20 @@ def main():
         "-shuffle-seed", str(args.seed + 1),
     ])
 
-    optimizer = torch.optim.AdamW(actor.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    if args.profile in ("v5-shared", "v5-specialist"):
+        pgroups = actor.param_groups_v5(args.lr, adapter_lr, shortcut_lr, weight_decay=args.weight_decay)
+    else:
+        pgroups = [{"name": "all", "params": [p for p in actor.parameters() if p.requires_grad], "lr": args.lr, "base_lr": args.lr, "weight_decay": args.weight_decay}]
+    optimizer = torch.optim.AdamW(pgroups)
     steps_per_epoch = max(1, (train_client.total_frames + args.batch_size - 1) // args.batch_size)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(steps_per_epoch * args.epochs, 1), eta_min=args.lr * 0.05
-    )
+    total_steps = max(steps_per_epoch * args.epochs, 1)
 
     best_val_ce = 1e9
+    global_step = 0
     try:
-        # Baseline zero-shot eval on live top opponents BEFORE fine-tuning!
-        z0 = evaluate(actor, ref_actor, val_client, device, args.ref_kl_weight, args.aux_weight, args.gang_boost, use_bf16)
+        z0 = evaluate(actor, ref_actor, val_client, device, args.ref_kl_weight, args.aux_weight, args.gang_boost, use_bf16, profile=args.profile)
         print(
-            f"[live_bc] ep 00 (init) | val_ce={z0['ce']:.4f} top1={100*z0['top1']:.2f}% "
+            f"[live_bc] ep 00 (init) | val_nll={z0['unw_nll']:.4f} pb_nll={z0['pb_nll']:.4f} top1={100*z0['top1']:.2f}% "
             f"(draw={100*z0['draw_top1']:.2f}% resp={100*z0['resp_top1']:.2f}% gang={100*z0['gang_top1']:.2f}%) "
             f"[train={train_client.total_frames:,} val={int(z0['frames']):,}]",
             flush=True,
@@ -241,6 +381,11 @@ def main():
         for ep in range(1, args.epochs + 1):
             t0 = time.perf_counter()
             actor.train()
+            freeze_legacy = ep <= args.freeze_legacy_epochs
+            for pg in optimizer.param_groups:
+                if pg.get("name") == "legacy":
+                    for p in pg["params"]:
+                        p.requires_grad_(not freeze_legacy)
             train_client.reset()
             tr_ce = 0.0
             tr_kl = 0.0
@@ -253,20 +398,28 @@ def main():
                     break
                 views, cnt = item
                 batch = to_device_batch(views, cnt, device)
+                frac = min(1.0, float(global_step) / float(total_steps))
+                cos_mult = 0.10 + 0.90 * 0.5 * (1.0 + np.cos(np.pi * frac))
+                for pg in optimizer.param_groups:
+                    if pg.get("name") == "legacy" and freeze_legacy:
+                        pg["lr"] = 0.0
+                    else:
+                        pg["lr"] = pg["base_lr"] * cos_mult
                 optimizer.zero_grad(set_to_none=True)
                 loss, st = compute_bc_loss(
-                    actor, ref_actor, batch, args.ref_kl_weight, args.aux_weight, args.gang_boost, use_bf16
+                    actor, ref_actor, batch, args.ref_kl_weight, args.aux_weight, args.gang_boost, use_bf16,
+                    profile=args.profile, is_train=True,
                 )
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(actor.parameters(), 1.0)
                 optimizer.step()
-                scheduler.step()
+                global_step += 1
                 tr_ce += st["ce"] * cnt
                 tr_kl += st["kl"] * cnt
                 tr_ok += st["top1"] * cnt
                 tr_n += cnt
 
-            val = evaluate(actor, ref_actor, val_client, device, args.ref_kl_weight, args.aux_weight, args.gang_boost, use_bf16)
+            val = evaluate(actor, ref_actor, val_client, device, args.ref_kl_weight, args.aux_weight, args.gang_boost, use_bf16, profile=args.profile)
             dt = time.perf_counter() - t0
             mark = ""
             if val["ce"] < best_val_ce:
@@ -275,6 +428,7 @@ def main():
                 torch.save(
                     {
                         "epoch": ep,
+                        "profile": args.profile,
                         "model_cfg": model_cfg,
                         "val": val,
                         "actor": actor.state_dict(),
@@ -282,20 +436,36 @@ def main():
                     out_dir / "live_top_opp.pt",
                 )
             print(
-                f"[live_bc] ep {ep:02d}/{args.epochs} ({dt:.1f}s) | "
+                f"[live_bc] ep {ep:02d}/{args.epochs} ({dt:.1f}s{' FRZ' if freeze_legacy else ''}) | "
                 f"tr_ce={tr_ce/max(tr_n,1):.4f} tr_top1={100*tr_ok/max(tr_n,1):.2f}% kl={tr_kl/max(tr_n,1):.3f} | "
-                f"val_ce={val['ce']:.4f} val_top1={100*val['top1']:.2f}% "
-                f"(draw={100*val['draw_top1']:.2f}% resp={100*val['resp_top1']:.2f}% gang={100*val['gang_top1']:.2f}%){mark}",
+                f"val_nll={val['unw_nll']:.4f} pb_nll={val['pb_nll']:.4f} val_top1={100*val['top1']:.2f}% "
+                f"(d={100*val['draw_top1']:.1f}% r={100*val['resp_top1']:.1f}% g={100*val['gang_top1']:.1f}%){mark}",
                 flush=True,
             )
 
         best_ckpt = torch.load(out_dir / "live_top_opp.pt", map_location="cpu", weights_only=False)
-        actor_best = HangzhouActor(dim=dim, num_conv_blocks=conv_blocks, num_attn_blocks=attn_blocks)
-        actor_best.load_state_dict(best_ckpt["actor"])
+        actor_best = HangzhouActor(dim=dim, num_conv_blocks=conv_blocks, num_attn_blocks=attn_blocks).to(device)
+        load_actor_compat(actor_best, best_ckpt["actor"])
+        bv = best_ckpt["val"]
+        print(
+            f"[live_bc] gang calibration (best ep {best_ckpt['epoch']}): "
+            f"Ming(n={int(bv['cal_ming_n'])} pred={100*bv['cal_ming_pred_rate']:.1f}% emp={100*bv['cal_ming_emp_rate']:.1f}% P/R={100*bv['cal_ming_prec']:.1f}/{100*bv['cal_ming_rec']:.1f}%) "
+            f"An(n={int(bv['cal_an_n'])} pred={100*bv['cal_an_pred_rate']:.1f}% emp={100*bv['cal_an_emp_rate']:.1f}%) "
+            f"BuTP(n={int(bv['cal_butp_n'])} pred={100*bv['cal_butp_pred_rate']:.1f}% emp={100*bv['cal_butp_emp_rate']:.1f}%) "
+            f"BuNT(n={int(bv['cal_bunt_n'])} pred={100*bv['cal_bunt_pred_rate']:.1f}% emp={100*bv['cal_bunt_emp_rate']:.1f}%)",
+            flush=True,
+        )
+        abl = evaluate_v3_ablation(actor_best, val_client, device, use_bf16)
+        print(
+            f"[live_bc] Schema v3 ablation: nll_orig={abl['nll_orig']:.4f} nll_zero_v3={abl['nll_zero']:.4f} "
+            f"(delta={abl['nll_delta']:+.4f}) flip_all={100*abl['flip_rate']:.2f}% flip_sh3={100*abl['sh3_flip_rate']:.2f}%",
+            flush=True,
+        )
+        model_id = f"live_v5_{out_dir.name}" if args.profile != "legacy" else "live_top_bc_430"
         diff = export_actor_onnx(
-            actor_best,
+            actor_best.cpu(),
             out_dir / "live_top_opp.onnx",
-            model_id="live_top_bc_430",
+            model_id=model_id,
             parity_samples=16,
         )
         print(f"[live_bc] exported {out_dir / 'live_top_opp.onnx'} (parity max_diff={diff:.2e})", flush=True)

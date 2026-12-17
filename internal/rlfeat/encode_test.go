@@ -126,6 +126,51 @@ func TestEncodeOracleBasic(t *testing.T) {
 	}
 }
 
+func TestEncodeActorDrawLastDiscardSeatCanonical(t *testing.T) {
+	var hand mathai.Counts
+	for _, ts := range []string{"1w", "2w", "3w", "4b", "5b", "6b", "2t", "3t", "7t", "9t", "东", "南", "西", "北"} {
+		tl, err := mathai.ParseTile(ts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hand[tl]++
+	}
+	vDrawA := mathai.GameView{
+		Seat: 0, Dealer: 1, RoundNo: 2, TotalRounds: 8, Phase: "draw",
+		Hand: hand, DrawnTile: mathai.Tile(0), WallRemaining: 72,
+		LastDiscardSeat: -1, Config: mathai.DefaultRuleConfig(),
+	}
+	vDrawB := vDrawA
+	vDrawB.LastDiscardSeat = 3 // live fallback value on draw phase
+
+	tileA, seqA, globA, maskA := make([]float32, TileFeatSize), make([]int32, SeqFeatSize), make([]float32, GlobalDim), make([]uint8, NumActions)
+	tileB, seqB, globB, maskB := make([]float32, TileFeatSize), make([]int32, SeqFeatSize), make([]float32, GlobalDim), make([]uint8, NumActions)
+	EncodeActor(&vDrawA, tileA, seqA, globA, maskA)
+	EncodeActor(&vDrawB, tileB, seqB, globB, maskB)
+
+	for i := 35; i < 39; i++ {
+		if globA[i] != 0 || globB[i] != 0 {
+			t.Fatalf("expected draw glob[%d] == 0, got A=%v B=%v", i, globA[i], globB[i])
+		}
+	}
+	for i := range globA {
+		if globA[i] != globB[i] {
+			t.Fatalf("draw encoding skewed by LastDiscardSeat at glob[%d]: %v != %v", i, globA[i], globB[i])
+		}
+	}
+
+	// Response phase MUST still encode LastDiscardSeat accurately.
+	vResp := vDrawB
+	vResp.Phase = "response_peng"
+	vResp.DrawnTile = mathai.NoTile
+	vResp.LastDiscard = mathai.Tile(0)
+	vResp.Hand[0] = 2
+	EncodeActor(&vResp, tileB, seqB, globB, maskB)
+	if globB[35+3] != 1.0 {
+		t.Fatalf("expected response glob[38] == 1.0 for rel=3 discarder, got %v", globB[38])
+	}
+}
+
 func BenchmarkEncodeActor(b *testing.B) {
 	// Capture a realistic corpus of V8 GameViews across 2 matches (~750 frames).
 	sim := mathai.NewSimulator(mathai.DefaultRuleConfig())

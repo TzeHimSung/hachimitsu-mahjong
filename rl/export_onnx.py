@@ -47,8 +47,12 @@ def export_actor_onnx(
     parity_samples: int = 32,
 ) -> float:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    # Deep-copy onto CPU so training-loop callers never have their live CUDA actor moved off GPU.
-    actor_cpu = copy.deepcopy(actor).eval().cpu()
+    # Deep-copy onto CPU and algebraically fold v3 residual adapters into stem/ctx_mlp
+    # so exported ONNX has zero extra projection overhead while remaining bit-equivalent.
+    actor_orig_cpu = copy.deepcopy(actor).eval().cpu()
+    actor_cpu = copy.deepcopy(actor_orig_cpu).eval().cpu()
+    if hasattr(actor_cpu, "fold_v3_adapters_"):
+        actor_cpu.fold_v3_adapters_()
     wrapper = ActorONNXWrapper(actor_cpu).eval().cpu()
 
     dummy_tile = torch.zeros(2, TILE_CHANNELS, NUM_TILES, dtype=torch.float32)
@@ -108,7 +112,8 @@ def export_actor_onnx(
         m_np[i, legal] = 1.0
 
     with torch.no_grad():
-        pt_logits = wrapper(
+        # Verify against UNFOLDED PyTorch actor so adapter folding itself is also parity-verified!
+        pt_logits = actor_orig_cpu.policy_logits(
             torch.from_numpy(t_np),
             torch.from_numpy(s_np),
             torch.from_numpy(g_np),

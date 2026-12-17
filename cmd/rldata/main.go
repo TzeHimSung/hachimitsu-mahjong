@@ -56,6 +56,8 @@ func main() {
 	excludePlayers := flag.String("exclude-players", "hachimitsu", "comma-separated player names to exclude in export-replays")
 	quarantinePlayers := flag.String("quarantine-players", "", "comma-separated player names whose entire rooms are excluded in export-replays")
 	eraWeights := flag.String("era-weights", "", "semicolon-separated per-player per-dir weights: name=w0:w1:w2;name2=w0:w1:w2")
+	splitProfile := flag.String("split-profile", "", "optional replay split profile: v5-strict (deterministic SHA256 era-stratified + UID quarantine)")
+	emitSpec := flag.Bool("emit-specialist-shards", false, "with -split-profile v5-strict, emit 5 specialist shard subdirs (ajin,fan,control,youmiya,field)")
 	modelPath := flag.String("model", "", "optional ONNX model path for slice-audit counterfactual evaluation")
 	apexPlayers := flag.String("apex-players", "山顶洞猫,璎珑,时夜,清,大肥鱼终结者", "comma-separated apex player names for slice-audit")
 
@@ -136,14 +138,16 @@ func main() {
 			}
 		}
 		st, err := rldata.ExportReplaysToShards(rldata.ReplayExportOptions{
-			ReplayDir:        *replayDir,
-			OutDir:           *outDir,
-			IncludeNames:     inc,
-			ExcludeNames:     exc,
-			QuarantineNames:  quar,
-			PlayerDirWeights: dirWeights,
-			ValRatio:         *valRatio,
-			ShardFrames:      *shardFrames,
+			ReplayDir:            *replayDir,
+			OutDir:               *outDir,
+			IncludeNames:         inc,
+			ExcludeNames:         exc,
+			QuarantineNames:      quar,
+			PlayerDirWeights:     dirWeights,
+			ValRatio:             *valRatio,
+			ShardFrames:          *shardFrames,
+			SplitProfile:         *splitProfile,
+			EmitSpecialistShards: *emitSpec,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "export-replays failed: %v\n", err)

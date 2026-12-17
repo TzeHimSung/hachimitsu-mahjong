@@ -17,8 +17,9 @@ const (
 	SlotHistA       int32 = 2
 	SlotHistB       int32 = 3
 	SlotSelfEMA     int32 = 4 // Deterministic latest EMA self-play opponent (zero slow-T=1.0 distortion)
-	SlotLiveTop     int32 = 5 // V2: LiveTopBC | V3: LiveApexFanBC (山顶洞猫/璎珑/滨江小龙虾)
-	SlotLiveCtrl    int32 = 6 // V3: LiveApexCtrlBC (清/Nomad/hello)
+	SlotLiveTop     int32 = 5 // V2: LiveTopBC | V3/V4: LiveApexFanBC | V5: LiveSpecA (cycling)
+	SlotLiveCtrl    int32 = 6 // V3/V4: LiveApexCtrlBC | V5: LiveSpecB (cycling)
+	SlotLiveC       int32 = 7 // V5: LiveSpecC (cycling 3rd specialist)
 	NativeSlotStart int32 = 10
 
 	SlotNativeV8      int32 = 10
@@ -29,7 +30,7 @@ const (
 	SlotNativeStdEV   int32 = 15
 	SlotNativeGreedy  int32 = 16
 
-	MaxRoundEventsPerStep = 4
+	MaxRoundEventsPerStep = 8
 )
 
 // EnvTableConfig assigns each of the 4 seats in one parallel match to a policy slot
@@ -391,6 +392,144 @@ func DefaultLeagueConfigV4(numEnvs int) []EnvTableConfig {
 	return cfgs
 }
 
+// DefaultLeagueConfigV5 builds the RL v5 75%-1v3 / 25%-2v2 heterogeneous league
+// with 3 cycling neural live BC specialist slots (SlotLiveTop=5, SlotLiveCtrl=6,
+// SlotLiveC=7), ZERO quarantined AAA native tables, complete 4-seat x 6-permutation
+// rotations, and slow native-Go tables placed at high indices for optimal LPT scheduling.
+// Exact 512-env production layout:
+//   -  48 ( 9.38%): 2v2 vs SelfEMA (Cat 0)
+//   -  16 ( 3.12%): 2v2 vs PFSP HistA/HistB (Cat 1: 8 HistA, Cat 2: 8 HistB -> scaled cleanly)
+//   -  32 ( 6.25%): 2v2 vs Frozen RL v4 (SlotV8Student=1, Cat 5)
+//   - 144 (28.12%): 1v3 Three Live BC Specialists [LiveA, LiveB, LiveC] (Cat 6, 6x24 rotations)
+//   -  72 (14.06%): 1v3 Two Live BC + Frozen RL v4 (Cat 8, 3 pairings x 24 rotations)
+//   -  72 (14.06%): 1v3 Two Live BC + SelfEMA (Cat 9, 3 pairings x 24 rotations)
+//   -  32 ( 6.25%): 2v2 vs Native V8 (Cat 3)
+//   -  48 ( 9.38%): 1v3 One Live BC + Two Native [LiveX, Shiye/Youmiya, V8] (Cat 7, 12x4 blocks)
+//   -  48 ( 9.38%): 1v3 Native [Shiye, Youmiya, V8] (Cat 4, 2x24 rotations, ZERO AAA)
+func DefaultLeagueConfigV5(numEnvs int) []EnvTableConfig {
+	cfgs := make([]EnvTableConfig, numEnvs)
+	nSelf := max(2, int(float64(numEnvs)*0.09375)&^1)
+	nHistA := max(2, int(float64(numEnvs)*0.015625)&^1)
+	nHistB := max(2, int(float64(numEnvs)*0.015625)&^1)
+	nV4 := max(2, int(float64(numEnvs)*0.0625)&^1)
+	nLive3 := max(4, int(float64(numEnvs)*0.28125)&^3)
+	nLive2V4 := max(4, int(float64(numEnvs)*0.140625)&^3)
+	nLive2EMA := max(4, int(float64(numEnvs)*0.140625)&^3)
+	nV8 := max(2, int(float64(numEnvs)*0.0625)&^1)
+	nNat3 := max(4, int(float64(numEnvs)*0.09375)&^3)
+	if numEnvs == 512 {
+		nSelf, nHistA, nHistB, nV4 = 48, 8, 8, 32
+		nLive3, nLive2V4, nLive2EMA = 144, 72, 72
+		nV8, nNat3 = 32, 48
+	}
+	used := nSelf + nHistA + nHistB + nV4 + nLive3 + nLive2V4 + nLive2EMA + nV8 + nNat3
+	nLive1Nat2 := max(0, (numEnvs-used)&^3)
+	rem := numEnvs - (used + nLive1Nat2)
+	if rem < 0 {
+		// Small test sizes (e.g. N=32): shrink nLive3 proportionally.
+		nLive3 = max(4, nLive3+rem)
+		rem = numEnvs - (nSelf + nHistA + nHistB + nV4 + nLive3 + nLive2V4 + nLive2EMA + nV8 + nNat3 + nLive1Nat2)
+	}
+	nSelf += rem
+
+	perms6 := [6][3]int{
+		{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0},
+	}
+	fill1v3List := func(idx, localK int, bases [][3]int32, cat int32) {
+		rot := localK & 3
+		block := localK / 4
+		base := bases[block%len(bases)]
+		p := perms6[(block/len(bases))%6]
+		var seats [4]int32
+		seats[rot] = SlotLearner
+		seats[(rot+1)&3] = base[p[0]]
+		seats[(rot+2)&3] = base[p[1]]
+		seats[(rot+3)&3] = base[p[2]]
+		cfgs[idx] = EnvTableConfig{Seats: seats, Category: cat}
+	}
+
+	live3Bases := [][3]int32{
+		{SlotLiveTop, SlotLiveCtrl, SlotLiveC},
+	}
+	live2V4Bases := [][3]int32{
+		{SlotLiveTop, SlotLiveCtrl, SlotV8Student},
+		{SlotLiveTop, SlotLiveC, SlotV8Student},
+		{SlotLiveCtrl, SlotLiveC, SlotV8Student},
+	}
+	live2EMABases := [][3]int32{
+		{SlotLiveTop, SlotLiveCtrl, SlotSelfEMA},
+		{SlotLiveTop, SlotLiveC, SlotSelfEMA},
+		{SlotLiveCtrl, SlotLiveC, SlotSelfEMA},
+	}
+	live1Nat2Bases := [][3]int32{
+		{SlotLiveTop, SlotNativeShiye, SlotNativeV8},
+		{SlotLiveCtrl, SlotNativeYoumiya, SlotNativeV8},
+		{SlotLiveC, SlotNativeShiye, SlotNativeYoumiya},
+		{SlotLiveTop, SlotNativeYoumiya, SlotNativeV8},
+		{SlotLiveCtrl, SlotNativeShiye, SlotNativeV8},
+		{SlotLiveC, SlotNativeShiye, SlotNativeV8},
+	}
+	nat3Bases := [][3]int32{
+		{SlotNativeShiye, SlotNativeYoumiya, SlotNativeV8},
+	}
+
+	c1 := nSelf
+	c2 := c1 + nHistA
+	c3 := c2 + nHistB
+	c4 := c3 + nV4
+	c5 := c4 + nLive3
+	c6 := c5 + nLive2V4
+	c7 := c6 + nLive2EMA
+	c8 := c7 + nV8
+	c9 := c8 + nLive1Nat2
+
+	for i := range numEnvs {
+		switch {
+		case i < c1:
+			if i%2 == 0 {
+				cfgs[i] = EnvTableConfig{Seats: [4]int32{SlotLearner, SlotSelfEMA, SlotLearner, SlotSelfEMA}, Category: 0}
+			} else {
+				cfgs[i] = EnvTableConfig{Seats: [4]int32{SlotSelfEMA, SlotLearner, SlotSelfEMA, SlotLearner}, Category: 0}
+			}
+		case i < c2:
+			if (i-c1)%2 == 0 {
+				cfgs[i] = EnvTableConfig{Seats: [4]int32{SlotLearner, SlotHistA, SlotLearner, SlotHistA}, Category: 1}
+			} else {
+				cfgs[i] = EnvTableConfig{Seats: [4]int32{SlotHistA, SlotLearner, SlotHistA, SlotLearner}, Category: 1}
+			}
+		case i < c3:
+			if (i-c2)%2 == 0 {
+				cfgs[i] = EnvTableConfig{Seats: [4]int32{SlotLearner, SlotHistB, SlotLearner, SlotHistB}, Category: 2}
+			} else {
+				cfgs[i] = EnvTableConfig{Seats: [4]int32{SlotHistB, SlotLearner, SlotHistB, SlotLearner}, Category: 2}
+			}
+		case i < c4:
+			if (i-c3)%2 == 0 {
+				cfgs[i] = EnvTableConfig{Seats: [4]int32{SlotLearner, SlotV8Student, SlotLearner, SlotV8Student}, Category: 5}
+			} else {
+				cfgs[i] = EnvTableConfig{Seats: [4]int32{SlotV8Student, SlotLearner, SlotV8Student, SlotLearner}, Category: 5}
+			}
+		case i < c5:
+			fill1v3List(i, i-c4, live3Bases, 6)
+		case i < c6:
+			fill1v3List(i, i-c5, live2V4Bases, 8)
+		case i < c7:
+			fill1v3List(i, i-c6, live2EMABases, 9)
+		case i < c8:
+			if (i-c7)%2 == 0 {
+				cfgs[i] = EnvTableConfig{Seats: [4]int32{SlotLearner, SlotNativeV8, SlotLearner, SlotNativeV8}, Category: 3}
+			} else {
+				cfgs[i] = EnvTableConfig{Seats: [4]int32{SlotNativeV8, SlotLearner, SlotNativeV8, SlotLearner}, Category: 3}
+			}
+		case i < c9:
+			fill1v3List(i, i-c8, live1Nat2Bases, 7)
+		default:
+			fill1v3List(i, i-c9, nat3Bases, 4)
+		}
+	}
+	return cfgs
+}
+
 // StepBuffers holds flat caller-owned slices (backed by Windows shared memory)
 // written by VecEnv.ResetAll and VecEnv.StepAll.
 type StepBuffers struct {
@@ -499,7 +638,13 @@ func NewVecEnv(numEnvs, workers int, cfg mathai.RuleConfig, baseSeed uint64, tab
 			catStart[cat] = i
 		}
 		seedGroup := i
-		is1v3Cat := cat == 4 || cat == 6 || cat == 7 || cat == 8
+		learnerSeats := 0
+		for s := range 4 {
+			if tables[i].Seats[s] == SlotLearner {
+				learnerSeats++
+			}
+		}
+		is1v3Cat := learnerSeats == 1
 		if !is1v3Cat {
 			// Antithetic 2v2 duplicate pairing: (2k, 2k+1) share the exact same dealt-wall
 			// sequence with swapped [L,O,L,O] vs [O,L,O,L] seats, cancelling draw-order luck.
@@ -545,7 +690,7 @@ func (ve *VecEnv) ResetAll(buf *StepBuffers) {
 				buf.LearnerSeats[e*4+s] = 0
 			}
 		}
-		ve.advanceUntilNN(e, bank, buf, false)
+		ve.advanceUntilNN(e, bank, buf, true)
 		if len(buf.EnvActive) > e {
 			if ve.CompleteMatch && ve.envs[e].MatchDone {
 				buf.EnvActive[e] = 0
@@ -666,7 +811,7 @@ func (ve *VecEnv) advanceUntilNN(e int, bank *nativeBank, buf *StepBuffers, reco
 		if slot < NativeSlotStart {
 			return
 		}
-		v := env.CurrentView()
+		v := env.PublicView()
 		act := bank.decide(slot, &v)
 		env.Step(act)
 		if recordRewards {

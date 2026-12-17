@@ -92,7 +92,7 @@ func main() {
 	ycbk := flag.Bool("ycbk", false, "enable YouCaiBiKao rule")
 	shmName := flag.String("shm-name", "", "optional Windows shared memory name")
 	pureSelfPlay := flag.Bool("pure-selfplay", false, "if true, all envs use 4-seat self-play (fast smoke/debug)")
-	league := flag.String("league", "v1", "league preset: v1 | v2 | v3 | v4 (v4 = 75% heterogeneous 1v3 + 25% 2v2)")
+	league := flag.String("league", "v1", "league preset: v1 | v2 | v3 | v4 | v5 (v5 = 75% 1v3 w/ 3 cycling live BC slots, zero AAA)")
 	completeMatch := flag.Bool("complete-match", false, "if true, envs pause at MatchDone until RESET (complete-match rollouts, zero trajectory truncation)")
 	flag.Parse()
 
@@ -152,6 +152,8 @@ func main() {
 				Category: 0,
 			}
 		}
+	} else if *league == "v5" {
+		tables = rlenv.DefaultLeagueConfigV5(N)
 	} else if *league == "v4" {
 		tables = rlenv.DefaultLeagueConfigV4(N)
 	} else if *league == "v3" {
@@ -178,12 +180,13 @@ func main() {
 	port := ln.Addr().(*net.TCPAddr).Port
 
 	ready, _ := json.Marshal(map[string]any{
-		"ready":   true,
-		"port":    port,
-		"shm":     *shmName,
-		"bytes":   offs.TotalBytes,
-		"envs":    N,
-		"offsets": offs,
+		"ready":            true,
+		"port":             port,
+		"shm":              *shmName,
+		"bytes":            offs.TotalBytes,
+		"envs":             N,
+		"max_round_events": rlenv.MaxRoundEventsPerStep,
+		"offsets":          offs,
 	})
 	fmt.Println(string(ready))
 

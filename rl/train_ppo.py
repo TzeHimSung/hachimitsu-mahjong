@@ -50,6 +50,17 @@ from model import (
     load_critic_compat,
 )
 from shm_bridge import VecEnvClient
+from v5_routing import (
+    CLS_DLR,
+    CLS_E2,
+    CLS_E3,
+    CLS_HP,
+    compute_v5_dual_target_log_probs,
+    masked_kl,
+    masked_log_softmax,
+    v5_dual_free_kl_weights,
+    v5_dual_kl_weights,
+)
 
 
 @dataclass
@@ -238,6 +249,11 @@ def main():
     parser.add_argument("--v8-student-use-ema", action="store_true", help="Load actor_ema from --v8-student-ckpt if present")
     parser.add_argument("--live-top-ckpt", type=str, default="", help="LiveTopBC / LiveApexFanBC checkpoint for GPU SlotLiveTop=5")
     parser.add_argument("--live-ctrl-ckpt", type=str, default="", help="Optional LiveApexCtrlBC checkpoint for GPU SlotLiveCtrl=6 (with --live-top-ckpt activates -league v3 60% 1v3)")
+    parser.add_argument("--live-v5-dir", type=str, default="", help="Directory of 5 LiveV5 BC specialist subdirs (ajin,fan,control,youmiya,field) for cycling League V5 slots 5..7")
+    parser.add_argument("--adapter-lr", type=float, default=0.0, help="Separate higher LR for Schema v3 stem_v3/ctx_v3 adapters (0 = use --actor-lr)")
+    parser.add_argument("--shortcut-lr", type=float, default=0.0, help="Separate higher LR for tile_shortcut/resp_shortcut/eff_beta (0 = use --actor-lr)")
+    parser.add_argument("--kl-profile", type=str, default="scalar", choices=["scalar", "v5-selective", "v5-soup", "v5-dual", "v5-dual-free"], help="KL anchor weighting: scalar | v5-selective | v5-soup | v5-dual | v5-dual-free (7 v4-protected buckets + E3/E2 0.002->0 by iter 100 to ref=v51_dual_init)")
+    parser.add_argument("--freeze-eff-beta", action="store_true", help="Keep eff_beta_sh2/sh3 frozen at 0 (pure learned Schema v3 weights)")
     parser.add_argument("--gang-live-kl-start", type=float, default=0.0, help="Decaying KL(pi||pi_ctrl_or_live) on exact self-gang frames (mask[:,41:]) decaying to 0 at --gang-live-kl-end-iter")
     parser.add_argument("--fan-live-kl-start", type=float, default=0.0, help="Decaying KL(pi||pi_live_fan) on J>=2 draw frames decaying to 0 at --gang-live-kl-end-iter")
     parser.add_argument("--gang-live-kl-end-iter", type=int, default=120, help="Iteration at which decaying exploration KL bridges reach exactly 0.0")
@@ -250,7 +266,7 @@ def main():
     parser.add_argument("--no-rb-round", dest="use_rb_round", action="store_false", help="Disable Rao-Blackwellized round potential and use raw multi-round GAE")
     parser.add_argument("--gamma-cont", type=float, default=1.0, help="Discount factor for exact lagged dealer continuation potential D_k = d + gamma_cont*rho*D_{k-1} (1.0 = exact 8-round score)")
     parser.add_argument("--complete-match", action="store_true", help="Drain complete 8-round matches per rollout (zero horizon truncation, exact per-round event accounting)")
-    parser.add_argument("--league", type=str, default="", help="Explicit league preset: v1 | v2 | v3 | v4 (empty = auto from live ckpts)")
+    parser.add_argument("--league", type=str, default="", help="Explicit league preset: v1 | v2 | v3 | v4 | v5 (empty = auto from live ckpts)")
     parser.add_argument("--cat-reweight", action="store_true", help="Reweight actor PG loss by env-table target category share so 1v3 categories match table proportions")
     parser.add_argument("--target-kl", type=float, default=0.012, help="Stop additional PPO epochs when approx old-to-new KL exceeds threshold (0 disables)")
     parser.add_argument("--max-clip-frac", type=float, default=0.22, help="Stop additional PPO epochs when clip fraction exceeds threshold (0 disables)")
@@ -333,10 +349,21 @@ def main():
     # Always stamp current code schema_version (e.g. 2) after loading older v1 checkpoints.
     model_cfg["schema_version"] = FEATURE_SCHEMA_VERSION
 
+    if args.kl_profile in ("v5-dual", "v5-dual-free"):
+        if not args.resume and not (args.init_ckpt and os.path.isfile(args.init_ckpt)):
+            raise FileNotFoundError(f"{args.kl_profile} requires existing --init-ckpt, got: {args.init_ckpt!r}")
+        if not (args.ref_ckpt and os.path.isfile(args.ref_ckpt)):
+            raise FileNotFoundError(f"{args.kl_profile} requires existing --ref-ckpt (E3/E2 anchor), got: {args.ref_ckpt!r}")
+        if not (args.v8_student_ckpt and os.path.isfile(args.v8_student_ckpt)):
+            raise FileNotFoundError(f"{args.kl_profile} requires existing --v8-student-ckpt (incumbent v4 teacher), got: {args.v8_student_ckpt!r}")
+        if os.path.abspath(args.ref_ckpt) == os.path.abspath(args.v8_student_ckpt):
+            raise ValueError(f"{args.kl_profile} requires distinct --ref-ckpt and --v8-student-ckpt, both are {args.ref_ckpt!r}")
+
     ref_src = args.ref_ckpt if (args.ref_ckpt and os.path.isfile(args.ref_ckpt)) else args.init_ckpt
     ref_ckpt = torch.load(ref_src, map_location="cpu", weights_only=False) if (ref_src and os.path.isfile(ref_src)) else None
     v8s_src = args.v8_student_ckpt if (args.v8_student_ckpt and os.path.isfile(args.v8_student_ckpt)) else ref_src
     v8s_ckpt = torch.load(v8s_src, map_location="cpu", weights_only=False) if (v8s_src and os.path.isfile(v8s_src)) else None
+    use_v5_live = bool(args.live_v5_dir and os.path.isdir(args.live_v5_dir))
     use_v2_league = bool(args.live_top_ckpt and os.path.isfile(args.live_top_ckpt))
     use_v3_league = bool(use_v2_league and args.live_ctrl_ckpt and os.path.isfile(args.live_ctrl_ckpt))
     live_top_ckpt = torch.load(args.live_top_ckpt, map_location="cpu", weights_only=False) if use_v2_league else None
@@ -358,6 +385,20 @@ def main():
     hist_b = make_actor()
     live_top_opp = make_actor() if use_v2_league else None
     live_ctrl_opp = make_actor() if use_v3_league else None
+    live_v5_specs: Dict[str, HangzhouActor] = {}
+    if use_v5_live:
+        for spec_name in ("ajin", "fan", "control", "youmiya", "field"):
+            sp = Path(args.live_v5_dir) / spec_name / "live_top_opp.pt"
+            if not sp.is_file():
+                raise FileNotFoundError(f"missing LiveV5 specialist checkpoint: {sp}")
+            sck = torch.load(sp, map_location="cpu", weights_only=False)
+            net_s = make_actor()
+            load_actor_compat(net_s, sck["actor"])
+            net_s.eval()
+            for p in net_s.parameters():
+                p.requires_grad_(False)
+            live_v5_specs[spec_name] = net_s
+        print(f"[ppo] loaded 5 LiveV5 BC specialists from {args.live_v5_dir}: {list(live_v5_specs.keys())}", flush=True)
 
     start_iter = 1
     total_learner_steps = 0
@@ -424,24 +465,59 @@ def main():
     cur_hist_a_idx = len(pool.states) - 1
     cur_hist_b_idx = 0
 
-    actor_opt = torch.optim.AdamW(actor.parameters(), lr=args.actor_lr, eps=1e-5, weight_decay=1e-4)
+    if args.freeze_eff_beta:
+        with torch.no_grad():
+            actor.eff_beta_sh2.zero_()
+            actor.eff_beta_sh3.zero_()
+            actor_ema.eff_beta_sh2.zero_()
+            actor_ema.eff_beta_sh3.zero_()
+        actor.eff_beta_sh2.requires_grad_(False)
+        actor.eff_beta_sh3.requires_grad_(False)
+
+    adapter_lr = args.adapter_lr if args.adapter_lr > 0 else args.actor_lr
+    shortcut_lr = args.shortcut_lr if args.shortcut_lr > 0 else args.actor_lr
+    if args.adapter_lr > 0 or args.shortcut_lr > 0:
+        actor_pgroups = actor.param_groups_v5(args.actor_lr, adapter_lr, shortcut_lr, weight_decay=1e-4)
+    else:
+        actor_pgroups = [{"name": "all", "params": list(actor.parameters()), "lr": args.actor_lr, "base_lr": args.actor_lr, "weight_decay": 1e-4}]
+    actor_opt = torch.optim.AdamW(actor_pgroups, eps=1e-5)
     critic_opt = torch.optim.AdamW(critic.parameters(), lr=args.critic_lr, eps=1e-5, weight_decay=1e-4)
     if resume_ckpt is not None and "actor_opt" in resume_ckpt and "critic_opt" in resume_ckpt:
-        actor_opt.load_state_dict(resume_ckpt["actor_opt"])
+        if len(resume_ckpt["actor_opt"].get("param_groups", [])) == len(actor_opt.param_groups):
+            actor_opt.load_state_dict(resume_ckpt["actor_opt"])
         critic_opt.load_state_dict(resume_ckpt["critic_opt"])
-        # Always honor explicit CLI LR overrides on resume!
+        # Always honor explicit CLI LR overrides on resume while preserving per-group ratios!
         for pg in actor_opt.param_groups:
-            pg["lr"] = args.actor_lr
+            nm = pg.get("name", "all")
+            if nm == "adapter":
+                pg["base_lr"] = adapter_lr
+                pg["lr"] = adapter_lr
+            elif nm == "shortcut":
+                pg["base_lr"] = shortcut_lr
+                pg["lr"] = shortcut_lr
+            else:
+                pg["base_lr"] = args.actor_lr
+                pg["lr"] = args.actor_lr
         for pg in critic_opt.param_groups:
             pg["lr"] = args.critic_lr
 
     print(
         f"[ppo] device={device} bf16={use_bf16} envs={args.envs} steps={args.rollout_steps} "
         f"actor={count_parameters(actor):,} critic={count_parameters(critic):,} "
-        f"lr=({args.actor_lr:.1e},{args.critic_lr:.1e}) kl=({args.kl_start}->{args.kl_end}) "
-        f"ent=({args.ent_draw},{args.ent_resp})",
+        f"lr=(base={args.actor_lr:.1e},adp={adapter_lr:.1e},sh={shortcut_lr:.1e},cr={args.critic_lr:.1e}) "
+        f"kl_profile={args.kl_profile} kl=({args.kl_start}->{args.kl_end}) "
+        f"ent=({args.ent_draw}->{args.ent_draw_end},{args.ent_resp}->{args.ent_resp_end}) "
+        f"eff_beta=({actor.eff_beta_sh2.item():.2f},{actor.eff_beta_sh3.item():.2f})",
         flush=True,
     )
+
+    if args.kl_profile in ("v5-dual", "v5-dual-free"):
+        print(
+            f"[ppo] {args.kl_profile} teachers verified: eff_ref={ref_src} (ema={'actor_ema' in ref_ckpt and args.init_use_ema}) "
+            f"| v4_incumbent={v8s_src} (ema={'actor_ema' in v8s_ckpt and args.v8_student_use_ema}) "
+            f"| cat_reweight={args.cat_reweight}",
+            flush=True,
+        )
 
     env_cmd = [
         str(Path(args.rlenv_bin).resolve()),
@@ -451,7 +527,9 @@ def main():
     ]
     league_mode = args.league.strip().lower()
     if not league_mode:
-        if use_v3_league and args.complete_match:
+        if use_v5_live:
+            league_mode = "v5"
+        elif use_v3_league and args.complete_match:
             league_mode = "v4"
         elif use_v3_league:
             league_mode = "v3"
@@ -499,7 +577,12 @@ def main():
         buf_cat = np.resize(buf_cat, (new_cap,))
         max_cap = new_cap
 
-    if league_mode == "v4":
+    if league_mode == "v5":
+        cat_names = {
+            0: "selfplay", 1: "histA", 2: "histB", 3: "real_v8", 4: "nat3_sy8",
+            5: "v4_2v2", 6: "live3_1v3", 7: "live1_nat2", 8: "live2_v4", 9: "live2_ema",
+        }
+    elif league_mode == "v4":
         cat_names = {0: "selfplay", 1: "histA", 2: "histB", 3: "real_v8", 4: "archetypes", 6: "live_1v3_v3", 7: "live_1v3_ema", 8: "live_1v3_mix"}
     elif league_mode == "v3":
         cat_names = {0: "selfplay", 1: "hist", 3: "real_v8", 4: "archetypes", 6: "live_1v3_top", 7: "live_1v3_mix"}
@@ -517,11 +600,22 @@ def main():
             cat_target_share[c] = float(cnt) / float(n_envs)
 
     cat_scores: Dict[int, deque] = {c: deque(maxlen=250) for c in cat_names}
+    live_v5_cycle = [
+        ("ajin", "fan", "control"),
+        ("ajin", "fan", "control"),
+        ("ajin", "youmiya", "field"),
+        ("fan", "control", "field"),
+        ("control", "youmiya", "fan"),
+    ]
     slot_nets = [(0, actor), (1, v8_student), (2, hist_a), (3, hist_b), (4, actor_ema)]
-    if live_top_opp is not None:
-        slot_nets.append((5, live_top_opp))
-    if live_ctrl_opp is not None:
-        slot_nets.append((6, live_ctrl_opp))
+    if use_v5_live:
+        t0_tri = live_v5_cycle[0]
+        slot_nets.extend([(5, live_v5_specs[t0_tri[0]]), (6, live_v5_specs[t0_tri[1]]), (7, live_v5_specs[t0_tri[2]])])
+    else:
+        if live_top_opp is not None:
+            slot_nets.append((5, live_top_opp))
+        if live_ctrl_opp is not None:
+            slot_nets.append((6, live_ctrl_opp))
 
     # Lagged empirical Dealer continuation model (estimated STRICTLY from completed PRIOR rollouts!):
     #   d = EV(dealer) - EV(non_dealer)   [normalized by 24*base]
@@ -550,6 +644,14 @@ def main():
             if args.complete_match and it > start_iter:
                 views = env_client.reset()
 
+            # Cycle active 3 LiveV5 specialist slots across rollouts cleanly.
+            if use_v5_live:
+                tri = live_v5_cycle[(it - 1) % len(live_v5_cycle)]
+                slot_nets = [
+                    (0, actor), (1, v8_student), (2, hist_a), (3, hist_b), (4, actor_ema),
+                    (5, live_v5_specs[tri[0]]), (6, live_v5_specs[tri[1]]), (7, live_v5_specs[tri[2]]),
+                ]
+
             # Freeze lagged dealer continuation table for the entire rollout (ZERO current-round leakage!)
             dealer_pot = build_dealer_potentials(ema_dealer_edge, ema_dealer_rho, args.gamma_cont)
             roll_d_sum = 0.0
@@ -557,6 +659,8 @@ def main():
             roll_dlr_ret = 0
             roll_non_win = 0
             roll_steps_done = 0
+            roll_round_events = 0
+            roll_match_ends = 0
 
             n_buf = 0
             # active_trajs[env][seat] stores current in-progress trajectory
@@ -565,8 +669,104 @@ def main():
             actions_np = np.zeros(n_envs, dtype=np.int32)
             has_events = "event_count" in views and "env_active" in views
 
+            def process_step_events(cur_views) -> None:
+                nonlocal roll_d_sum, roll_d_cnt, roll_dlr_ret, roll_non_win, roll_round_events, roll_match_ends
+                m_done = cur_views["match_done"]
+                m_scores = cur_views["match_scores"]
+                l_seats = cur_views["learner_seats"]
+                cats = cur_views["category"]
+                ev_cnts = cur_views["event_count"]
+                ev_rnos = cur_views["event_round_no"]
+                ev_dlrs = cur_views["event_dealer_before"]
+                ev_next = cur_views["event_next_dealer"]
+                ev_mend = cur_views["event_match_end"]
+                ev_deltas = cur_views["event_delta"]
+
+                ended_envs = np.nonzero((ev_cnts > 0) | (m_done > 0))[0]
+                for env_i in ended_envs:
+                    ec = int(ev_cnts[env_i])
+                    roll_round_events += ec
+                    for k_ev in range(ec):
+                        r_ev = int(ev_rnos[env_i, k_ev])
+                        d_bef = int(ev_dlrs[env_i, k_ev])
+                        d_nxt = int(ev_next[env_i, k_ev])
+                        m_ev = int(ev_mend[env_i, k_ev]) > 0
+                        d_vec = ev_deltas[env_i, k_ev]
+
+                        dlr_d = float(d_vec[d_bef])
+                        non_d = float((float(d_vec.sum()) - dlr_d) / 3.0)
+                        roll_d_sum += (dlr_d - non_d)
+                        roll_d_cnt += 1
+                        if d_nxt == d_bef:
+                            roll_dlr_ret += 1
+                        else:
+                            roll_non_win += 1
+
+                        rb_bonus = np.zeros(4, dtype=np.float32)
+                        if args.use_rb_round and not m_ev and 1 <= r_ev < 8:
+                            pot = float(dealer_pot[8 - r_ev])
+                            rb_bonus[:] = -0.25 * pot
+                            rb_bonus[d_nxt] += pot
+
+                        for s in range(4):
+                            if l_seats[env_i, s] == 0:
+                                continue
+                            traj = active_trajs[env_i][s]
+                            if not traj:
+                                continue
+                            if args.use_rb_round:
+                                if traj[-1].round_no == r_ev:
+                                    rd_val = float(d_vec[s])
+                                    if args.tail_risk_alpha > 0.0 and rd_val < -0.5:
+                                        excess = -rd_val - 0.5
+                                        rd_val -= args.tail_risk_alpha * excess * excess
+                                    traj[-1].reward += rd_val + float(rb_bonus[s])
+                                    traj[-1].round_end = True
+                                    traj[-1].match_end = m_ev
+                                    finished_trajs.append((traj, 0.0, 0.0))
+                                    active_trajs[env_i][s] = []
+                            else:
+                                if traj[-1].round_no == r_ev:
+                                    rd_val = float(d_vec[s])
+                                    if args.tail_risk_alpha > 0.0 and rd_val < -0.5:
+                                        excess = -rd_val - 0.5
+                                        rd_val -= args.tail_risk_alpha * excess * excess
+                                    traj[-1].reward += rd_val
+                                    traj[-1].round_end = True
+                                if m_ev:
+                                    traj[-1].match_end = True
+                                    finished_trajs.append((traj, 0.0, 0.0))
+                                    active_trajs[env_i][s] = []
+
+                    if int(m_done[env_i]) > 0:
+                        roll_match_ends += 1
+                        for s in range(4):
+                            if active_trajs[env_i][s]:
+                                active_trajs[env_i][s][-1].match_end = True
+                                finished_trajs.append((active_trajs[env_i][s], 0.0, 0.0))
+                                active_trajs[env_i][s] = []
+                        cat = int(cats[env_i])
+                        ls = l_seats[env_i] > 0
+                        if ls.any():
+                            avg_l_score = float(m_scores[env_i, ls].mean())
+                            if cat in cat_scores:
+                                cat_scores[cat].append(avg_l_score)
+                            won = 1.0 if avg_l_score > 0 else (0.5 if avg_l_score == 0 else 0.0)
+                            if league_mode in ("v4", "v5"):
+                                if cat == 1:
+                                    pool.update_winrate(cur_hist_a_idx, won)
+                                elif cat == 2:
+                                    pool.update_winrate(cur_hist_b_idx, won)
+                            elif cat == 1:
+                                pool.update_winrate(cur_hist_a_idx, won)
+                                pool.update_winrate(cur_hist_b_idx, won)
+
+            # Capture any rare native-only round endings occurring during ResetAll!
+            if has_events:
+                process_step_events(views)
+
             with torch.no_grad():
-                step_limit = 2000 if args.complete_match else args.rollout_steps
+                step_limit = 6000 if args.complete_match else args.rollout_steps
                 for _ in range(step_limit):
                     if args.complete_match and has_events:
                         active_mask = views["env_active"] > 0
@@ -653,92 +853,7 @@ def main():
                     cats = views["category"]
 
                     if has_events:
-                        ev_cnts = views["event_count"]
-                        ev_rnos = views["event_round_no"]
-                        ev_dlrs = views["event_dealer_before"]
-                        ev_next = views["event_next_dealer"]
-                        ev_mend = views["event_match_end"]
-                        ev_deltas = views["event_delta"]
-
-                        ended_envs = np.nonzero((ev_cnts > 0) | (m_done > 0))[0]
-                        for env_i in ended_envs:
-                            ec = int(ev_cnts[env_i])
-                            for k_ev in range(ec):
-                                r_ev = int(ev_rnos[env_i, k_ev])
-                                d_bef = int(ev_dlrs[env_i, k_ev])
-                                d_nxt = int(ev_next[env_i, k_ev])
-                                m_ev = int(ev_mend[env_i, k_ev]) > 0
-                                d_vec = ev_deltas[env_i, k_ev]
-
-                                # Accumulate prior-rollout lagged statistics (applied AFTER rollout finishes!)
-                                dlr_d = float(d_vec[d_bef])
-                                non_d = float((float(d_vec.sum()) - dlr_d) / 3.0)
-                                roll_d_sum += (dlr_d - non_d)
-                                roll_d_cnt += 1
-                                if d_nxt == d_bef:
-                                    roll_dlr_ret += 1
-                                else:
-                                    roll_non_win += 1
-
-                                rb_bonus = np.zeros(4, dtype=np.float32)
-                                if args.use_rb_round and not m_ev and 1 <= r_ev < 8:
-                                    pot = float(dealer_pot[8 - r_ev])
-                                    rb_bonus[:] = -0.25 * pot
-                                    rb_bonus[d_nxt] += pot
-
-                                for s in range(4):
-                                    if l_seats[env_i, s] == 0:
-                                        continue
-                                    traj = active_trajs[env_i][s]
-                                    if not traj:
-                                        continue
-                                    if args.use_rb_round:
-                                        # Strict per-round matching: NEVER attach a 0-decision round to another round!
-                                        if traj[-1].round_no == r_ev:
-                                            rd_val = float(d_vec[s])
-                                            if args.tail_risk_alpha > 0.0 and rd_val < -0.5:
-                                                excess = -rd_val - 0.5
-                                                rd_val -= args.tail_risk_alpha * excess * excess
-                                            traj[-1].reward += rd_val + float(rb_bonus[s])
-                                            traj[-1].round_end = True
-                                            traj[-1].match_end = m_ev
-                                            finished_trajs.append((traj, 0.0, 0.0))
-                                            active_trajs[env_i][s] = []
-                                    else:
-                                        if traj[-1].round_no == r_ev:
-                                            rd_val = float(d_vec[s])
-                                            if args.tail_risk_alpha > 0.0 and rd_val < -0.5:
-                                                excess = -rd_val - 0.5
-                                                rd_val -= args.tail_risk_alpha * excess * excess
-                                            traj[-1].reward += rd_val
-                                            traj[-1].round_end = True
-                                        if m_ev:
-                                            traj[-1].match_end = True
-                                            finished_trajs.append((traj, 0.0, 0.0))
-                                            active_trajs[env_i][s] = []
-
-                            if int(m_done[env_i]) > 0:
-                                # Flush any remaining unfinished trajectory on match end (defensive)
-                                for s in range(4):
-                                    if active_trajs[env_i][s]:
-                                        active_trajs[env_i][s][-1].match_end = True
-                                        finished_trajs.append((active_trajs[env_i][s], 0.0, 0.0))
-                                        active_trajs[env_i][s] = []
-                                cat = int(cats[env_i])
-                                ls = l_seats[env_i] > 0
-                                if ls.any():
-                                    avg_l_score = float(m_scores[env_i, ls].mean())
-                                    if cat in cat_scores:
-                                        cat_scores[cat].append(avg_l_score)
-                                    won = 1.0 if avg_l_score > 0 else (0.5 if avg_l_score == 0 else 0.0)
-                                    if league_mode == "v4":
-                                        if cat == 1:
-                                            pool.update_winrate(cur_hist_a_idx, won)
-                                        elif cat == 2:
-                                            pool.update_winrate(cur_hist_b_idx, won)
-                                    elif cat == 1:
-                                        pool.update_winrate(cur_hist_a_idx, won)
-                                        pool.update_winrate(cur_hist_b_idx, won)
+                        process_step_events(views)
                     else:
                         # Legacy fallback when running an older rlenv without event ring
                         r_delta = views["round_delta"]
@@ -827,6 +942,20 @@ def main():
                                 br = end_vr.get((env_i, s), traj[-1].v_round)
                                 finished_trajs.append((traj, bm, br))
 
+            if args.complete_match and has_events:
+                if (views["env_active"] > 0).any():
+                    raise RuntimeError(f"complete-match failed to drain all {n_envs} envs within {step_limit} steps")
+                if roll_round_events != n_envs * 8 or roll_match_ends != n_envs:
+                    raise RuntimeError(
+                        f"lossless accounting failed: round_events={roll_round_events} (want {n_envs * 8}), "
+                        f"match_ends={roll_match_ends} (want {n_envs})"
+                    )
+                assigned_steps = sum(len(tr) for tr, _, _ in finished_trajs)
+                if assigned_steps != n_buf:
+                    raise RuntimeError(
+                        f"trajectory assignment mismatch: assigned={assigned_steps} != n_buf={n_buf}"
+                    )
+
             t_roll_s = max(time.perf_counter() - t_roll, 1e-6)
             total_learner_steps += n_buf
 
@@ -838,15 +967,6 @@ def main():
 
             # Exclude forced single-action frames (mask.sum <= 1) from advantage normalization & actor PG/entropy!
             non_forced = buf_mask[:n_buf].sum(axis=1) > 1
-            if non_forced.any():
-                adv_mean = float(np.mean(adv_np[non_forced]))
-                adv_std = float(np.std(adv_np[non_forced]))
-            else:
-                adv_mean = float(np.mean(adv_np))
-                adv_std = float(np.std(adv_np))
-            adv_norm = (adv_np - adv_mean) / max(adv_std, 1e-6)
-
-            # Optional explicit category weighting so 1v3 vs 2v2 actor PG matches exact target env-table shares.
             pg_weight_np = non_forced.astype(np.float32)
             if args.cat_reweight and non_forced.any() and cat_target_share:
                 nf_cats = buf_cat[:n_buf][non_forced]
@@ -859,14 +979,26 @@ def main():
                         w_c = float(np.clip(t_share / max(emp_share, 1e-6), 0.5, 2.0))
                         pg_weight_np[c_mask] = w_c
 
+            # Normalize advantages with the EXACT same effective category weights used in loss_pg!
+            w_tot = float(pg_weight_np.sum())
+            if w_tot > 1e-6:
+                adv_mean = float(np.sum(adv_np * pg_weight_np) / w_tot)
+                adv_var = float(np.sum(((adv_np - adv_mean) ** 2) * pg_weight_np) / w_tot)
+                adv_std = float(np.sqrt(max(adv_var, 1e-12)))
+            else:
+                adv_mean = float(np.mean(adv_np))
+                adv_std = float(np.std(adv_np))
+            adv_norm = (adv_np - adv_mean) / max(adv_std, 1e-6)
+
             frac = min(1.0, float(max(0, it - args.critic_warmup)) / max(1.0, float(max(1, args.iterations - args.critic_warmup))))
             cos_w = 0.5 * (1.0 + np.cos(np.pi * frac))
             kl_coef = args.kl_end + (args.kl_start - args.kl_end) * cos_w
-            cur_actor_lr = args.actor_lr_end + (args.actor_lr - args.actor_lr_end) * cos_w
+            lr_end_ratio = args.actor_lr_end / max(args.actor_lr, 1e-12)
+            lr_mult = lr_end_ratio + (1.0 - lr_end_ratio) * cos_w
             cur_ent_draw = ent_draw_end + (args.ent_draw - ent_draw_end) * cos_w
             cur_ent_resp = ent_resp_end + (args.ent_resp - ent_resp_end) * cos_w
             for pg in actor_opt.param_groups:
-                pg["lr"] = cur_actor_lr
+                pg["lr"] = pg["base_lr"] * lr_mult
             update_actor = it > args.critic_warmup
             gang_live_kl_coef = 0.0
             fan_live_kl_coef = 0.0
@@ -893,10 +1025,29 @@ def main():
             g_ret_m = torch.from_numpy(ret_match_np).to(device, non_blocking=True)
             g_ret_r = torch.from_numpy(ret_round_np).to(device, non_blocking=True)
 
+            use_v5_dual = args.kl_profile in ("v5-dual", "v5-dual-free")
+            use_v5_dual_free = args.kl_profile == "v5-dual-free"
+            g_tgt_lp = None
+            g_route_cls = None
+            dual_e3_pct = 0.0
+            dual_e2_pct = 0.0
+            dual_c_early = 0.0
+            if use_v5_dual and update_actor:
+                g_tgt_lp, g_route_cls = compute_v5_dual_target_log_probs(
+                    ref_actor, v8_student, g_tile, g_seq, g_glob, g_mask,
+                    use_bf16=use_bf16, chunk_size=2048, e2_mix=(not use_v5_dual_free),
+                )
+                nf_all = g_pgw > 0.0
+                nf_cnt = max(1, int(nf_all.sum().item()))
+                dual_e3_pct = 100.0 * float(((g_route_cls == CLS_E3) & nf_all).sum().item()) / nf_cnt
+                dual_e2_pct = 100.0 * float(((g_route_cls == CLS_E2) & nf_all).sum().item()) / nf_cnt
+
             actor.train()
             critic.train()
             mb = min(args.minibatch, max(1, n_buf))
             sum_pg, sum_v, sum_kl, sum_aux, sum_ent_d, sum_ent_r, sum_clip = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+            d_kl_sum = {"13": 0.0, "mix": 0.0, "v4": 0.0, "hp": 0.0, "dlr": 0.0}
+            d_kl_cnt = {"13": 0, "mix": 0, "v4": 0, "hp": 0, "dlr": 0}
             n_updates = 0
             n_actor_updates = 0
             actor_stopped_early = False
@@ -940,17 +1091,26 @@ def main():
                         actor_opt.zero_grad(set_to_none=True)
                         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                             logits, aux = actor(b_tile, b_seq, b_glob, b_mask)
-                            with torch.no_grad():
-                                ref_logits = ref_actor.policy_logits(b_tile, b_seq, b_glob, b_mask)
+                            ref_logits = None
+                            if not use_v5_dual:
+                                with torch.no_grad():
+                                    ref_logits = ref_actor.policy_logits(b_tile, b_seq, b_glob, b_mask)
                         logits_f = logits.float()
-                        log_probs = F.log_softmax(logits_f, dim=-1)
+                        log_probs = masked_log_softmax(logits_f, b_mask) if use_v5_dual else F.log_softmax(logits_f, dim=-1)
                         probs = log_probs.exp()
                         new_lp = log_probs.gather(-1, b_act.unsqueeze(-1)).squeeze(-1)
                         ent = -(probs * log_probs).sum(dim=-1)
 
                         # Exact zero-variance analytical KL(pi_theta || pi_ref) over legal actions
-                        ref_log_probs = F.log_softmax(ref_logits.float(), dim=-1)
-                        kl_per = (probs * (log_probs - ref_log_probs)).sum(dim=-1).clamp_min(0.0)
+                        if use_v5_dual:
+                            assert g_tgt_lp is not None and g_route_cls is not None
+                            b_tgt_lp = g_tgt_lp[idx]
+                            b_rcls = g_route_cls[idx]
+                            kl_per = masked_kl(log_probs, b_tgt_lp, b_mask)
+                        else:
+                            assert ref_logits is not None
+                            ref_log_probs = F.log_softmax(ref_logits.float(), dim=-1)
+                            kl_per = (probs * (log_probs - ref_log_probs)).sum(dim=-1).clamp_min(0.0)
                         valid_nf = b_pgw > 0.0
                         w_sum = b_pgw.sum().clamp_min(1e-6)
                         exact_kl_ref = (kl_per * b_pgw).sum() / w_sum
@@ -968,7 +1128,73 @@ def main():
                         loss_ent = -(cur_ent_draw * ent_d + cur_ent_resp * ent_r)
 
                         loss_aux = compute_aux_belief_loss(aux, b_otile, b_oglob)
-                        loss_actor = loss_pg + loss_ent + kl_coef * exact_kl_ref + args.aux_weight * loss_aux
+                        if args.kl_profile == "v5-selective":
+                            # Per-decision-class cosine KL schedule to frozen pi_15 (protecting CanHu/Piao/NT-BuGang
+                            # while allowing freer exploration on Sh2/Sh3+ efficiency & post-tenpai/MingGang decisions).
+                            g98 = b_glob[:, 98]
+                            is_d_raw = b_glob[:, 0] > 0.5
+                            is_r_raw = ~is_d_raw
+                            is_canhu_piao = is_d_raw & ((b_mask[:, 34] > 0.5) | (b_glob[:, 109] > 0.5))
+                            has_nt_bu = is_d_raw & ((b_mask[:, 41:] > 0.5) & (b_tile[:, 95, :33] > 0.5) & (b_tile[:, 73, :33] <= 0.5)).any(dim=-1)
+                            has_other_gang = (is_d_raw & (b_mask[:, 41:].sum(dim=-1) > 0.5) & (~has_nt_bu)) | (is_r_raw & (b_mask[:, 40] > 0.5))
+
+                            c_sh3 = 0.003 + (0.012 - 0.003) * cos_w
+                            c_sh2 = 0.004 + (0.014 - 0.004) * cos_w
+                            c_sh1 = 0.010 + (0.025 - 0.010) * cos_w
+                            c_sh0 = 0.014 + (0.035 - 0.014) * cos_w
+                            c_resp = 0.008 + (0.025 - 0.008) * cos_w
+                            c_ogang = 0.006 + (0.018 - 0.006) * cos_w
+                            c_prot = 0.020 + (0.050 - 0.020) * cos_w
+
+                            kl_w = torch.full_like(kl_per, c_sh3)
+                            kl_w = torch.where(g98 < 0.39, torch.full_like(kl_w, c_sh2), kl_w)
+                            kl_w = torch.where(g98 < 0.27, torch.full_like(kl_w, c_sh1), kl_w)
+                            kl_w = torch.where(g98 < 0.10, torch.full_like(kl_w, c_sh0), kl_w)
+                            kl_w = torch.where(is_r_raw, torch.full_like(kl_w, c_resp), kl_w)
+                            kl_w = torch.where(has_other_gang, torch.full_like(kl_w, c_ogang), kl_w)
+                            kl_w = torch.where(has_nt_bu | is_canhu_piao, torch.full_like(kl_w, c_prot), kl_w)
+                            kl_term = (kl_per * kl_w * b_pgw).sum() / w_sum
+                            loss_actor = loss_pg + loss_ent + kl_term + args.aux_weight * loss_aux
+                        elif args.kl_profile == "v5-soup":
+                            # Anchor low-SNR early-turn Sh2/Sh3+ efficiency to the Schema-v3 soup (94.6% Sh3+, 90.3% Sh2)
+                            # while freeing high-SNR CanHu/Piao/SelfGang/MingGang for pure match-EV PPO optimization!
+                            g98 = b_glob[:, 98]
+                            is_d_raw = b_glob[:, 0] > 0.5
+                            is_r_raw = ~is_d_raw
+                            is_canhu_piao = is_d_raw & ((b_mask[:, 34] > 0.5) | (b_glob[:, 109] > 0.5))
+                            has_any_gang = (is_d_raw & (b_mask[:, 41:].sum(dim=-1) > 0.5)) | (is_r_raw & (b_mask[:, 40] > 0.5))
+
+                            c_early = 0.010 + (0.028 - 0.010) * cos_w   # Sh2/Sh3+ ordinary discards
+                            c_mid = 0.006 + (0.018 - 0.006) * cos_w     # Sh0/Sh1 discards & ordinary Peng/Chi
+                            c_free = 0.001 + (0.006 - 0.001) * cos_w    # High-SNR CanHu/Piao/SelfGang/MingGang
+
+                            kl_w = torch.full_like(kl_per, c_early)
+                            kl_w = torch.where(g98 < 0.27, torch.full_like(kl_w, c_mid), kl_w)
+                            kl_w = torch.where(is_r_raw, torch.full_like(kl_w, c_mid), kl_w)
+                            kl_w = torch.where(is_canhu_piao | has_any_gang, torch.full_like(kl_w, c_free), kl_w)
+                            kl_term = (kl_per * kl_w * b_pgw).sum() / w_sum
+                            loss_actor = loss_pg + loss_ent + kl_term + args.aux_weight * loss_aux
+                        elif use_v5_dual:
+                            if use_v5_dual_free:
+                                kl_w, dual_c_early = v5_dual_free_kl_weights(b_rcls, cos_w, it)
+                            else:
+                                kl_w = v5_dual_kl_weights(b_rcls, cos_w)
+                            kl_term = (kl_per * kl_w * b_pgw).sum() / w_sum
+                            loss_actor = loss_pg + loss_ent + kl_term + args.aux_weight * loss_aux
+                            with torch.no_grad():
+                                for dk, dmk in (
+                                    ("13", (b_rcls == CLS_E3) & valid_nf),
+                                    ("mix", (b_rcls == CLS_E2) & valid_nf),
+                                    ("v4", (b_rcls != CLS_E3) & (b_rcls != CLS_E2) & valid_nf),
+                                    ("hp", (b_rcls == CLS_HP) & valid_nf),
+                                    ("dlr", (b_rcls == CLS_DLR) & valid_nf),
+                                ):
+                                    dc = int(dmk.sum().item())
+                                    if dc > 0:
+                                        d_kl_sum[dk] += float(kl_per[dmk].sum().item())
+                                        d_kl_cnt[dk] += dc
+                        else:
+                            loss_actor = loss_pg + loss_ent + kl_coef * exact_kl_ref + args.aux_weight * loss_aux
 
                         gang_teacher = live_ctrl_opp if live_ctrl_opp is not None else live_top_opp
                         if gang_live_kl_coef > 0.0 and gang_teacher is not None:
@@ -1023,6 +1249,8 @@ def main():
                     if (args.target_kl > 0 and mean_ep_kl > args.target_kl) or (args.max_clip_frac > 0 and mean_ep_clip > args.max_clip_frac):
                         actor_stopped_early = True
 
+            if g_tgt_lp is not None:
+                del g_tgt_lp, g_route_cls
             del g_tile, g_seq, g_glob, g_mask, g_otile, g_oglob, g_act, g_old_lp, g_adv, g_pgw, g_ret_m, g_ret_r
             t_opt_s = max(time.perf_counter() - t_opt, 1e-6)
             denom = max(n_updates, 1)
@@ -1044,10 +1272,27 @@ def main():
                 if len(dq) > 0
             )
             es_tag = " [ES]" if actor_stopped_early else ""
+            dual_tag = ""
+            if use_v5_dual and update_actor:
+                dk13 = d_kl_sum["13"] / max(1, d_kl_cnt["13"])
+                dkmx = d_kl_sum["mix"] / max(1, d_kl_cnt["mix"])
+                dkv4 = d_kl_sum["v4"] / max(1, d_kl_cnt["v4"])
+                dkhp = d_kl_sum["hp"] / max(1, d_kl_cnt["hp"])
+                dkdl = d_kl_sum["dlr"] / max(1, d_kl_cnt["dlr"])
+                ce_tag = f",ce={dual_c_early:.4f}" if use_v5_dual_free else ""
+                dual_tag = f" dual[e3={dk13:.4f},e2={dkmx:.4f},v4={dkv4:.4f},hp={dkhp:.4f},dlr={dkdl:.4f}{ce_tag},s={dual_e3_pct:.1f}/{dual_e2_pct:.1f}%]"
+                writer.add_scalar("ppo/dual_kl_13", dk13, total_learner_steps)
+                writer.add_scalar("ppo/dual_kl_mix", dkmx, total_learner_steps)
+                writer.add_scalar("ppo/dual_kl_v4", dkv4, total_learner_steps)
+                writer.add_scalar("ppo/dual_kl_hp", dkhp, total_learner_steps)
+                writer.add_scalar("ppo/dual_kl_dlr", dkdl, total_learner_steps)
+                writer.add_scalar("ppo/dual_share_e3", dual_e3_pct, total_learner_steps)
+                writer.add_scalar("ppo/dual_share_e2", dual_e2_pct, total_learner_steps)
             print(
                 f"[iter {it:04d}/{args.iterations}] steps={total_learner_steps:,} ({sps:,.0f} sps | roll={t_roll_s:.2f}s opt={t_opt_s:.2f}s{es_tag}) "
-                f"v={sum_v/denom:.3f}(evM={ev_m:.3f},evR={ev_r:.3f}) pg={sum_pg/a_denom:+.4f} kl={sum_kl/a_denom:.4f}(b={kl_coef:.4f}) "
+                f"v={sum_v/denom:.3f}(evM={ev_m:.3f},evR={ev_r:.3f}) pg={sum_pg/a_denom:+.4f} kl={sum_kl/a_denom:.4f}(b={kl_coef:.4f}){dual_tag} "
                 f"entD={sum_ent_d/a_denom:.3f} entR={sum_ent_r/a_denom:.3f} clip={100*sum_clip/a_denom:.1f}% "
+                f"eff=({actor.eff_beta_sh2.item():.2f},{actor.eff_beta_sh3.item():.2f}) "
                 f"dlr=({ema_dealer_edge*24.0:+.2f},r={ema_dealer_rho:.3f}) | {score_summary}",
                 flush=True,
             )
@@ -1062,6 +1307,8 @@ def main():
             writer.add_scalar("ppo/ent_draw", sum_ent_d / a_denom, total_learner_steps)
             writer.add_scalar("ppo/ent_resp", sum_ent_r / a_denom, total_learner_steps)
             writer.add_scalar("ppo/clip_frac", sum_clip / a_denom, total_learner_steps)
+            writer.add_scalar("ppo/eff_beta_sh2", float(actor.eff_beta_sh2.item()), total_learner_steps)
+            writer.add_scalar("ppo/eff_beta_sh3", float(actor.eff_beta_sh3.item()), total_learner_steps)
             writer.add_scalar("perf/env_sps", sps, total_learner_steps)
             for c, name in cat_names.items():
                 if cat_scores[c]:
@@ -1073,6 +1320,9 @@ def main():
                     "iter": it,
                     "total_learner_steps": total_learner_steps,
                     "best_eval_diff": best_eval_diff,
+                    "args": vars(args),
+                    "ema_dealer_edge": ema_dealer_edge,
+                    "ema_dealer_rho": ema_dealer_rho,
                     "model_cfg": model_cfg,
                     "actor": actor.state_dict(),
                     "actor_ema": actor_ema.state_dict(),
@@ -1082,7 +1332,14 @@ def main():
                 }
                 torch.save(ckpt_payload, out_dir / "ppo_last.pt")
                 torch.save(
-                    {"iter": it, "total_learner_steps": total_learner_steps, "model_cfg": model_cfg, "actor": actor.state_dict(), "actor_ema": actor_ema.state_dict()},
+                    {
+                        "iter": it,
+                        "total_learner_steps": total_learner_steps,
+                        "args": vars(args),
+                        "model_cfg": model_cfg,
+                        "actor": actor.state_dict(),
+                        "actor_ema": actor_ema.state_dict(),
+                    },
                     out_dir / f"snap_it{it:05d}.pt",
                 )
                 if mathbench_path.is_file() and args.eval_rounds > 0:

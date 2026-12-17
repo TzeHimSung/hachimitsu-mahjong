@@ -617,7 +617,7 @@ func EncodeActor(v *mathai.GameView, tileBuf []float32, seqBuf []int32, globBuf 
 		globBuf[34] = 1.0
 	}
 
-	if v.LastDiscardSeat >= 0 && v.LastDiscardSeat < 4 {
+	if isRespPhase && v.LastDiscardSeat >= 0 && v.LastDiscardSeat < 4 {
 		globBuf[35+((v.LastDiscardSeat-v.Seat+4)&3)] = 1.0
 	}
 	if canHu {
