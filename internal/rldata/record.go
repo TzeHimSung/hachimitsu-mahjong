@@ -62,8 +62,8 @@ type RawFrame struct {
 	OppChain      [4]uint8
 
 	ChosenAction uint8
-	PhaseWeight  uint8 // 10=1.0, 20=2.0, 30=3.0
-	Pad0         [2]uint8
+	PhaseWeight  uint8 // 10=1.0, 20=2.0, 30=3.0 (v5/v6-strict: 50=1.0)
+	Pad0         [2]uint8 // v6-strict: Pad0[0]=SpecID (0=pooled/unknown), Pad0[1]=EraID (0..4)
 
 	// Quantized (Q[a] - Q_best) * 100 in [-30000, 0], or EVUnsetCenti if illegal/unscored.
 	EVDiffCenti [rlfeat.NumActions]int16

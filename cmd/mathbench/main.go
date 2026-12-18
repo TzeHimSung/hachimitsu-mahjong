@@ -290,8 +290,8 @@ func run2v2DuplicateCPU(title string, newA, newB func() mathai.Player, cfg matha
 		go func() {
 			defer wg.Done()
 			sim := mathai.NewSimulator(cfg)
-			pA := newA()
-			pB := newB()
+			pA := wrapPublicView(newA())
+			pB := wrapPublicView(newB())
 			for sIdx := range jobs {
 				seed := baseSeed + uint64(sIdx)*1000003 + 97
 				out := seedOut{seedIndex: sIdx}
@@ -491,6 +491,7 @@ func main() {
 	useGPU := flag.Bool("gpu", false, "run on CUDA GPU via internal/mathai/gpubench")
 	gpuDevice := flag.Int("gpu-device", 0, "CUDA device ordinal")
 	gpuBatch := flag.Int("gpu-batch", 0, "seeds per GPU kernel chunk (0 = auto)")
+	shuffleSeats := flag.Bool("shuffle-seats", true, "deterministically reshuffle relative opponent order and candidate seat per table inside 10-table 1v3 rooms")
 	flag.Parse()
 
 	if *showVersion {
@@ -671,7 +672,7 @@ func main() {
 		}
 		seedCount1v3 := max(1, *rounds/(4*cfg.Rounds))
 		title := fmt.Sprintf("1v3 Rotated: %s vs [%s] (YCBK=%v)", candPlayer.Name(), *opps1v3, *ycbk)
-		res := run1v3RotationalCPU(title, seated, cfg, seedCount1v3, *seed, *workers)
+		res := run1v3RotationalCPU(title, seated, cfg, seedCount1v3, *seed, *workers, *shuffleSeats)
 		print1v3CPUSummary(res)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown -mode %q (expected selfplay, 2v2, or 1v3)\n", *mode)

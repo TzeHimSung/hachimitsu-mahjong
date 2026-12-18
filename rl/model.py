@@ -20,17 +20,30 @@ FEATURE_SCHEMA_VERSION = 3
 NUM_TILES = 34
 TILE_CHANNELS_V1 = 72
 TILE_CHANNELS_V2 = 80
+TILE_CHANNELS_V3 = 96
 TILE_CHANNELS = 96
 SEQ_SEATS = 4
 SEQ_LEN = 24
 SEQ_PAD_TOKEN = 34
 GLOBAL_DIM_V1 = 96
 GLOBAL_DIM_V2 = 96
+GLOBAL_DIM_V3 = 152
 GLOBAL_DIM = 152
 NUM_ACTIONS = 74
 
 ORACLE_TILE_CHANNELS = 16
+ORACLE_GLOBAL_DIM_V1 = 24
 ORACLE_GLOBAL_DIM = 24
+
+
+def schema_dims(schema_version: int) -> Tuple[int, int]:
+    if schema_version == 1:
+        return TILE_CHANNELS_V1, GLOBAL_DIM_V1
+    if schema_version == 2:
+        return TILE_CHANNELS_V2, GLOBAL_DIM_V2
+    if schema_version == 3:
+        return TILE_CHANNELS_V3, GLOBAL_DIM_V3
+    raise ValueError(f"unsupported feature schema_version={schema_version}")
 
 
 def symlog(x: torch.Tensor) -> torch.Tensor:
@@ -200,19 +213,28 @@ class HangzhouActor(nn.Module):
     Exported cleanly to ONNX (strip aux heads in ActorONNXWrapper).
     """
 
-    def __init__(self, dim: int = 192, num_conv_blocks: int = 6, num_attn_blocks: int = 2):
+    def __init__(
+        self,
+        dim: int = 192,
+        num_conv_blocks: int = 6,
+        num_attn_blocks: int = 2,
+        schema_version: int = FEATURE_SCHEMA_VERSION,
+    ):
         super().__init__()
         self.dim = dim
+        self.schema_version = int(schema_version)
+        self.tile_channels, self.global_dim = schema_dims(self.schema_version)
+        assert self.schema_version >= 3, "HangzhouActor supports schema_version >= 3"
         self.river_enc = PerSeatRiverEncoder(emb_dim=48, hidden_dim=64, out_per_seat=64)
         self.ctx_mlp = nn.Sequential(
-            nn.Linear(GLOBAL_DIM + self.river_enc.out_dim, dim),
+            nn.Linear(self.global_dim + self.river_enc.out_dim, dim),
             nn.LayerNorm(dim),
             nn.SiLU(),
             nn.Linear(dim, dim),
             nn.LayerNorm(dim),
             nn.SiLU(),
         )
-        self.stem = SuitAwareConv1d(TILE_CHANNELS, dim)
+        self.stem = SuitAwareConv1d(self.tile_channels, dim)
         self.conv_blocks = nn.ModuleList([SuitFiLMResBlock(dim, dim) for _ in range(num_conv_blocks)])
         self.attn_blocks = nn.ModuleList([TileSelfAttentionBlock(dim, num_heads=4) for _ in range(num_attn_blocks)])
         self.final_norm = nn.GroupNorm(8, dim)
@@ -230,29 +252,25 @@ class HangzhouActor(nn.Module):
             nn.Linear(dim, 7),
         )
 
-        # Schema v3 zero-output-initialized direct residual shortcuts (exact step-0 parity with v2 GrandSoup):
-        # 1) Direct tile-efficiency / self-gang shortcut from appended channels 80..95 -> [Discard, SelfGang]
-        self.tile_shortcut = nn.Conv1d(TILE_CHANNELS - TILE_CHANNELS_V2, 2, kernel_size=1)
+        # Schema v3 zero-output-initialized direct residual shortcuts (strictly on 80:96 / 96:152).
+        v3_tc = TILE_CHANNELS_V3 - TILE_CHANNELS_V2
+        v3_gd = GLOBAL_DIM_V3 - GLOBAL_DIM_V2
+        self.tile_shortcut = nn.Conv1d(v3_tc, 2, kernel_size=1)
         nn.init.zeros_(self.tile_shortcut.weight)
         nn.init.zeros_(self.tile_shortcut.bias)
-        # 2) Direct action-conditioned response & Hu-vs-continuation shortcut from appended globals 96..151
-        #    plus [isDealer(3), liveWall(19), ownJokers(22), canHu(39), huFanLog(40)] -> 61 dims -> 32 -> 7.
-        #    Zero-initialize ONLY the final projection so layer-1 gradients flow cleanly at step 1 while output==0 at step 0.
         self.resp_shortcut = nn.Sequential(
-            nn.Linear((GLOBAL_DIM - GLOBAL_DIM_V2) + 5, 32),
+            nn.Linear(v3_gd + 5, 32),
             nn.SiLU(),
             nn.Linear(32, 7),
         )
         nn.init.zeros_(self.resp_shortcut[2].weight)
         nn.init.zeros_(self.resp_shortcut[2].bias)
 
-        # Schema v5 bias-free separate residual adapters on appended Schema v3 inputs so AdamW
-        # can assign higher LRs to new features without reparameterizing legacy stem/ctx slices.
-        # Algebraically folded into stem[:, 80:] and ctx_mlp[0][:, 96:152] on ONNX export.
-        self.stem_v3 = SuitAwareConv1d(TILE_CHANNELS - TILE_CHANNELS_V2, dim, bias=False)
+        # Schema v5 bias-free separate residual adapters on appended Schema v3 inputs (folded on ONNX export).
+        self.stem_v3 = SuitAwareConv1d(v3_tc, dim, bias=False)
         nn.init.zeros_(self.stem_v3.suit_conv.weight)
         nn.init.zeros_(self.stem_v3.honor_conv.weight)
-        self.ctx_v3 = nn.Linear(GLOBAL_DIM - GLOBAL_DIM_V2, dim, bias=False)
+        self.ctx_v3 = nn.Linear(v3_gd, dim, bias=False)
         nn.init.zeros_(self.ctx_v3.weight)
         self._adapters_folded = False
 
@@ -278,16 +296,19 @@ class HangzhouActor(nn.Module):
         tile: torch.Tensor,
         seq: torch.Tensor,
         glob: torch.Tensor,
+        ctx_bias: torch.Tensor | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         river_emb = self.river_enc(seq)
         ctx_in = torch.cat([glob, river_emb], dim=-1)
         if self._adapters_folded:
-            ctx = self.ctx_mlp(ctx_in)
+            ctx0 = self.ctx_mlp[0](ctx_in)
             x = self.stem(tile)
         else:
-            ctx0 = self.ctx_mlp[0](ctx_in) + self.ctx_v3(glob[:, GLOBAL_DIM_V2:])
-            ctx = self.ctx_mlp[1:](ctx0)
-            x = self.stem(tile) + self.stem_v3(tile[:, TILE_CHANNELS_V2:, :])
+            ctx0 = self.ctx_mlp[0](ctx_in) + self.ctx_v3(glob[:, GLOBAL_DIM_V2:GLOBAL_DIM_V3])
+            x = self.stem(tile) + self.stem_v3(tile[:, TILE_CHANNELS_V2:TILE_CHANNELS_V3, :])
+        if ctx_bias is not None:
+            ctx0 = ctx0 + ctx_bias.to(ctx0.dtype)
+        ctx = self.ctx_mlp[1:](ctx0)
         for blk in self.conv_blocks:
             x = blk(x, ctx)
         for ablk in self.attn_blocks:
@@ -300,19 +321,47 @@ class HangzhouActor(nn.Module):
         return x, ctx, focus_emb
 
     @torch.no_grad()
-    def fold_v3_adapters_(self) -> None:
-        """Algebraically folds stem_v3 and ctx_v3 into stem[:, 80:] and ctx_mlp[0][:, 96:152]
-        so exported ONNX graphs incur zero extra projection FLOPs while remaining bit-equivalent.
+    def fold_adapters_(self) -> None:
+        """Algebraically folds stem_v3/ctx_v3 into stem and ctx_mlp[0] so exported
+        ONNX graphs incur zero extra projection FLOPs.
         """
         if self._adapters_folded:
             return
-        self.stem.suit_conv.weight[:, TILE_CHANNELS_V2:, :].add_(self.stem_v3.suit_conv.weight)
-        self.stem.honor_conv.weight[:, TILE_CHANNELS_V2:, :].add_(self.stem_v3.honor_conv.weight)
-        self.ctx_mlp[0].weight[:, GLOBAL_DIM_V2:GLOBAL_DIM].add_(self.ctx_v3.weight)
+        self.stem.suit_conv.weight[:, TILE_CHANNELS_V2:TILE_CHANNELS_V3, :].add_(self.stem_v3.suit_conv.weight)
+        self.stem.honor_conv.weight[:, TILE_CHANNELS_V2:TILE_CHANNELS_V3, :].add_(self.stem_v3.honor_conv.weight)
+        self.ctx_mlp[0].weight[:, GLOBAL_DIM_V2:GLOBAL_DIM_V3].add_(self.ctx_v3.weight)
         self.stem_v3.suit_conv.weight.zero_()
         self.stem_v3.honor_conv.weight.zero_()
         self.ctx_v3.weight.zero_()
         self._adapters_folded = True
+
+    fold_v3_adapters_ = fold_adapters_
+
+    def param_groups_head_trunk(
+        self,
+        trunk_lr: float,
+        head_lr: float,
+        weight_decay: float = 1e-4,
+    ):
+        """Partitions trainable parameters into trunk (trunk_lr) and policy heads (head_lr)."""
+        head_prefixes = (
+            "tile_head.", "resp_head.",
+            "tile_shortcut.", "resp_shortcut.",
+        )
+        trunk_p, head_p = [], []
+        for name, p in self.named_parameters():
+            if not p.requires_grad:
+                continue
+            if name.startswith(head_prefixes):
+                head_p.append(p)
+            else:
+                trunk_p.append(p)
+        groups = []
+        if trunk_p:
+            groups.append({"name": "trunk", "params": trunk_p, "lr": trunk_lr, "base_lr": trunk_lr, "weight_decay": weight_decay})
+        if head_p:
+            groups.append({"name": "heads", "params": head_p, "lr": head_lr, "base_lr": head_lr, "weight_decay": weight_decay})
+        return groups
 
     def param_groups_v5(
         self,
@@ -351,9 +400,12 @@ class HangzhouActor(nn.Module):
         seq: torch.Tensor,
         glob: torch.Tensor,
         mask: torch.Tensor,
+        ctx_bias: torch.Tensor | None = None,
+        resp_bias: torch.Tensor | None = None,
+        tile_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        x, ctx, focus_emb = self.encode_backbone(tile, seq, glob)
-        return self._logits_from_features(x, ctx, focus_emb, tile, glob, mask)
+        x, ctx, focus_emb = self.encode_backbone(tile, seq, glob, ctx_bias=ctx_bias)
+        return self._logits_from_features(x, ctx, focus_emb, tile, glob, mask, resp_bias=resp_bias, tile_bias=tile_bias)
 
     def _logits_from_features(
         self,
@@ -363,8 +415,12 @@ class HangzhouActor(nn.Module):
         tile: torch.Tensor,
         glob: torch.Tensor,
         mask: torch.Tensor,
+        resp_bias: torch.Tensor | None = None,
+        tile_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        tile_out = self.tile_head(x) + self.tile_shortcut(tile[:, TILE_CHANNELS_V2:, :])  # [B, 2, 34]
+        tile_out = self.tile_head(x) + self.tile_shortcut(tile[:, TILE_CHANNELS_V2:TILE_CHANNELS_V3, :])  # [B, 2, 34]
+        if tile_bias is not None:
+            tile_out = tile_out + tile_bias.to(tile_out.dtype).unsqueeze(-1)
         discard_logits = tile_out[:, 0, :]  # [B, 34]
         gang_logits = tile_out[:, 1, :33]  # [B, 33]
 
@@ -381,11 +437,7 @@ class HangzhouActor(nn.Module):
         w_s3 = (u3 * u3 * (3.0 - 2.0 * u3)).to(dt)
         uw = ((64.0 * glob[:, 19].float() - 16.0) / 24.0).clamp(0.0, 1.0)
         w_wall = (uw * uw * (3.0 - 2.0 * uw)).to(dt)
-        w_joker = torch.where(
-            glob[:, 22] >= 0.375,
-            torch.tensor(0.5, dtype=dt, device=discard_logits.device),
-            torch.tensor(1.0, dtype=dt, device=discard_logits.device),
-        )
+        w_joker = torch.where(glob[:, 22] >= 0.375, 0.5, 1.0).to(dt)
         is_disc_only = (
             (glob[:, 0] > 0.5)
             & (mask_f[:, 34] < 0.5)
@@ -398,10 +450,12 @@ class HangzhouActor(nn.Module):
 
         pooled = x.mean(dim=-1)
         resp_in = torch.cat(
-            [glob[:, GLOBAL_DIM_V2:], glob[:, 3:4], glob[:, 19:20], glob[:, 22:23], glob[:, 39:41]],
+            [glob[:, GLOBAL_DIM_V2:GLOBAL_DIM_V3], glob[:, 3:4], glob[:, 19:20], glob[:, 22:23], glob[:, 39:41]],
             dim=-1,
         )
         resp_logits = self.resp_head(torch.cat([pooled, focus_emb, ctx], dim=-1)) + self.resp_shortcut(resp_in)  # [B, 7]
+        if resp_bias is not None:
+            resp_logits = resp_logits + resp_bias.to(resp_logits.dtype)
 
         raw_logits = torch.cat([discard_logits, resp_logits, gang_logits], dim=-1)  # [B, 74]
         return raw_logits + (1.0 - mask_f) * (-1e9)
@@ -412,9 +466,12 @@ class HangzhouActor(nn.Module):
         seq: torch.Tensor,
         glob: torch.Tensor,
         mask: torch.Tensor,
+        ctx_bias: torch.Tensor | None = None,
+        resp_bias: torch.Tensor | None = None,
+        tile_bias: torch.Tensor | None = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-        x, ctx, focus_emb = self.encode_backbone(tile, seq, glob)
-        logits = self._logits_from_features(x, ctx, focus_emb, tile, glob, mask)
+        x, ctx, focus_emb = self.encode_backbone(tile, seq, glob, ctx_bias=ctx_bias)
+        logits = self._logits_from_features(x, ctx, focus_emb, tile, glob, mask, resp_bias=resp_bias, tile_bias=tile_bias)
 
         pooled = x.mean(dim=-1)
         opp_state = self.aux_opp_state(torch.cat([pooled, ctx], dim=-1)).reshape(-1, 3, 6)
@@ -452,33 +509,53 @@ class OracleCritic(nn.Module):
     HL-Gauss SymLog-spaced distributions for both round delta and 8-round match return.
     """
 
-    def __init__(self, dim: int = 160, num_blocks: int = 4, num_bins: int = 101):
+    def __init__(
+        self,
+        dim: int = 192,
+        num_blocks: int = 6,
+        num_bins: int = 101,
+        role_conditioned: bool = True,
+        schema_version: int = FEATURE_SCHEMA_VERSION,
+        oracle_global_dim: int = ORACLE_GLOBAL_DIM,
+    ):
         super().__init__()
+        self.dim = dim
+        self.num_blocks = num_blocks
+        self.role_conditioned = bool(role_conditioned)
+        self.schema_version = int(schema_version)
+        self.tile_channels, self.global_dim = schema_dims(self.schema_version)
+        self.oracle_global_dim = int(oracle_global_dim)
         self.support = HLGaussSupport(num_bins=num_bins, max_abs_val=25.0)
         self.river_enc = PerSeatRiverEncoder(emb_dim=32, hidden_dim=48, out_per_seat=48)
         self.ctx_mlp = nn.Sequential(
-            nn.Linear(GLOBAL_DIM + ORACLE_GLOBAL_DIM + self.river_enc.out_dim, dim),
+            nn.Linear(self.global_dim + self.oracle_global_dim + self.river_enc.out_dim, dim),
             nn.LayerNorm(dim),
             nn.SiLU(),
             nn.Linear(dim, dim),
             nn.LayerNorm(dim),
             nn.SiLU(),
         )
-        self.stem = SuitAwareConv1d(TILE_CHANNELS + ORACLE_TILE_CHANNELS, dim)
+        self.stem = SuitAwareConv1d(self.tile_channels + ORACLE_TILE_CHANNELS, dim)
         self.blocks = nn.ModuleList([SuitFiLMResBlock(dim, dim) for _ in range(num_blocks)])
         self.attn = TileSelfAttentionBlock(dim, num_heads=4)
         self.norm = nn.GroupNorm(8, dim)
 
-        self.round_head = nn.Sequential(
-            nn.Linear(dim * 2, dim),
-            nn.SiLU(),
-            nn.Linear(dim, num_bins),
-        )
-        self.match_head = nn.Sequential(
-            nn.Linear(dim * 2, dim),
-            nn.SiLU(),
-            nn.Linear(dim, num_bins),
-        )
+        if self.role_conditioned:
+            self.round_head_dlr = nn.Sequential(nn.Linear(dim * 2, dim), nn.SiLU(), nn.Linear(dim, num_bins))
+            self.round_head_non = nn.Sequential(nn.Linear(dim * 2, dim), nn.SiLU(), nn.Linear(dim, num_bins))
+            self.match_head_dlr = nn.Sequential(nn.Linear(dim * 2, dim), nn.SiLU(), nn.Linear(dim, num_bins))
+            self.match_head_non = nn.Sequential(nn.Linear(dim * 2, dim), nn.SiLU(), nn.Linear(dim, num_bins))
+        else:
+            self.round_head = nn.Sequential(
+                nn.Linear(dim * 2, dim),
+                nn.SiLU(),
+                nn.Linear(dim, num_bins),
+            )
+            self.match_head = nn.Sequential(
+                nn.Linear(dim * 2, dim),
+                nn.SiLU(),
+                nn.Linear(dim, num_bins),
+            )
 
     def forward(
         self,
@@ -496,6 +573,11 @@ class OracleCritic(nn.Module):
         x = self.attn(x)
         x = F.silu(self.norm(x))
         h = torch.cat([x.mean(dim=-1), ctx], dim=-1)
+        if self.role_conditioned:
+            is_dlr = (glob[:, 3] > 0.5).unsqueeze(-1)
+            r_out = torch.where(is_dlr, self.round_head_dlr(h), self.round_head_non(h))
+            m_out = torch.where(is_dlr, self.match_head_dlr(h), self.match_head_non(h))
+            return r_out, m_out
         return self.round_head(h), self.match_head(h)
 
     def predict_values(
@@ -520,7 +602,7 @@ def compute_aux_belief_loss(
     - o_glob: [B, 24]     -> per opp (8 floats): [..., 3=baotou, 4=jokers/4, ..., 7=tenpai]
     """
     b = o_glob.shape[0]
-    og = o_glob.reshape(b, 3, 8)
+    og = o_glob[:, :ORACLE_GLOBAL_DIM_V1].reshape(b, 3, 8)
     tgt_tenpai_bt = torch.stack([og[:, :, 7], og[:, :, 3]], dim=-1)  # [B, 3, 2]
     loss_tb = F.binary_cross_entropy_with_logits(aux["opp_tenpai_bt"].float(), tgt_tenpai_bt.float())
 
@@ -570,7 +652,7 @@ def load_actor_compat(actor: HangzhouActor, state_dict: Dict[str, torch.Tensor])
             new_w[:, new_g:] = old_w[:, old_g:]
             sd[ctx_key] = new_w
 
-    # 3. Populate zero-output-initialized Schema v3/v5 shortcuts, adapters & eff_beta params if absent.
+    # 3. Populate zero-output-initialized Schema v3 shortcuts, adapters & eff_beta params if absent.
     for key in cur_sd:
         if key not in sd and (
             key.startswith("tile_shortcut.")
@@ -612,16 +694,35 @@ def load_critic_compat(critic: OracleCritic, state_dict: Dict[str, torch.Tensor]
         old_w = sd[ctx_key]
         cur_w = cur_sd[ctx_key]
         if old_w.shape != cur_w.shape:
-            tail_dim = ORACLE_GLOBAL_DIM + critic.river_enc.out_dim
-            old_g = old_w.shape[1] - tail_dim
-            new_g = cur_w.shape[1] - tail_dim
-            assert old_w.shape[0] == cur_w.shape[0] and old_g > 0 and old_g < new_g, (
-                f"incompatible critic {ctx_key}: old={tuple(old_w.shape)} cur={tuple(cur_w.shape)}"
-            )
+            riv = critic.river_enc.out_dim
+            old_non_riv = old_w.shape[1] - riv
+            if old_non_riv - ORACLE_GLOBAL_DIM_V1 in (GLOBAL_DIM_V1, GLOBAL_DIM_V3):
+                old_og = ORACLE_GLOBAL_DIM_V1
+            else:
+                old_og = ORACLE_GLOBAL_DIM
+            new_og = critic.oracle_global_dim
+            old_g = old_non_riv - old_og
+            new_g = cur_w.shape[1] - new_og - riv
+            assert (
+                old_w.shape[0] == cur_w.shape[0]
+                and 0 < old_g <= new_g
+                and 0 < old_og <= new_og
+            ), f"incompatible critic {ctx_key}: old={tuple(old_w.shape)} cur={tuple(cur_w.shape)}"
             new_w = torch.zeros_like(cur_w, device=old_w.device, dtype=old_w.dtype)
             new_w[:, :old_g] = old_w[:, :old_g]
-            new_w[:, new_g:] = old_w[:, old_g:]
+            new_w[:, new_g : new_g + old_og] = old_w[:, old_g : old_g + old_og]
+            new_w[:, new_g + new_og :] = old_w[:, old_g + old_og :]
             sd[ctx_key] = new_w
+
+    # Duplicate shared value heads into (dlr, non) when upgrading a non-role-conditioned critic.
+    if critic.role_conditioned and "round_head.0.weight" in sd and "round_head_dlr.0.weight" not in sd:
+        for pref in ("round_head", "match_head"):
+            for suf in ("0.weight", "0.bias", "2.weight", "2.bias"):
+                k = f"{pref}.{suf}"
+                if k in sd:
+                    sd[f"{pref}_dlr.{suf}"] = sd[k].clone()
+                    sd[f"{pref}_non.{suf}"] = sd[k].clone()
+                    del sd[k]
 
     critic.load_state_dict(sd, strict=True)
 

@@ -2,6 +2,7 @@ package rlinfer
 
 import (
 	"encoding/binary"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -255,6 +256,138 @@ func BenchmarkRLDecisionLatency(b *testing.B) {
 	b.ReportMetric(pct(respDurs, 0.50), "resp_p50_ms")
 	b.ReportMetric(pct(respDurs, 0.95), "resp_p95_ms")
 	b.ReportMetric(pct(respDurs, 0.99), "resp_p99_ms")
+}
+
+// BenchmarkRLDecisionLatencyMatrix measures end-to-end Decide latency (including
+// EncodeActor) at concurrency 1 and 10 across ordinary draw, Sh1, J2+, CanHu,
+// and response frames to validate the live 10-table P99 <= 4.5 ms gate.
+func BenchmarkRLDecisionLatencyMatrix(b *testing.B) {
+	onnxPath, _ := testModelPaths(b)
+	if _, err := os.Stat(onnxPath); err != nil {
+		b.Skipf("test onnx not present (%v)", err)
+	}
+	eng, err := NewEngine(onnxPath, Options{IntraOpThreads: 1, InterOpThreads: 1})
+	if err != nil {
+		b.Fatalf("NewEngine failed: %v", err)
+	}
+	defer eng.Close()
+
+	sim := mathai.NewSimulator(mathai.DefaultRuleConfig())
+	v8 := mathai.NewMathSolver()
+	var views []mathai.GameView
+	cap := &frameCap{inner: v8, out: &views}
+	for i := range 20 {
+		sim.PlayMatch([4]mathai.Player{cap, cap, cap, cap}, uint64(500001+17*i))
+	}
+	for i := range min(40, len(views)) {
+		_, _ = eng.Decide(&views[i])
+	}
+
+	cats := make([]string, len(views))
+	var mask [rlfeat.NumActions]uint8
+	for i := range views {
+		v := &views[i]
+		if v.Phase != "draw" {
+			cats[i] = "resp"
+			continue
+		}
+		rlfeat.EncodeLegalMask(v, mask[:])
+		if mask[rlfeat.ActIDHu] == 1 {
+			cats[i] = "canhu"
+		} else if v.Hand[mathai.TileBai] >= 2 {
+			cats[i] = "j2"
+		} else {
+			bestSh := 99
+			openMelds := len(v.Melds[v.Seat])
+			ctx := mathai.NewHandSuitCtx(&v.Hand)
+			for t := range rlfeat.NumTiles {
+				if v.Hand[t] > 0 {
+					if ev := ctx.EvalAfterDiscard(&v.Hand, mathai.Tile(t), openMelds); ev.MinShanten < bestSh {
+						bestSh = ev.MinShanten
+					}
+				}
+			}
+			if bestSh == 1 {
+				cats[i] = "sh1"
+			} else {
+				cats[i] = "ord"
+			}
+		}
+	}
+
+	pct := func(xs []time.Duration, q float64) float64 {
+		if len(xs) == 0 {
+			return 0
+		}
+		cp := append([]time.Duration(nil), xs...)
+		sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+		idx := int(math.Ceil(q*float64(len(cp)))) - 1
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(cp) {
+			idx = len(cp) - 1
+		}
+		return float64(cp[idx].Microseconds()) / 1000.0
+	}
+
+	for _, conc := range []int{1, 10} {
+		b.Run(fmt.Sprintf("conc=%d", conc), func(b *testing.B) {
+			n := min(len(views), 1600)
+			byCat := map[string][]time.Duration{}
+			var allDraw, allResp []time.Duration
+			b.ResetTimer()
+			for range b.N {
+				perW := make([][]time.Duration, conc)
+				var wg sync.WaitGroup
+				wg.Add(conc)
+				for w := range conc {
+					go func(wid int) {
+						defer wg.Done()
+						local := make([]time.Duration, 0, n/conc+2)
+						for i := wid; i < n; i += conc {
+							t0 := time.Now()
+							if _, err := eng.Decide(&views[i]); err != nil {
+								b.Errorf("Decide failed: %v", err)
+								return
+							}
+							local = append(local, time.Since(t0))
+						}
+						perW[wid] = local
+					}(w)
+				}
+				wg.Wait()
+				for w := range conc {
+					k := 0
+					for i := w; i < n; i += conc {
+						d := perW[w][k]
+						k++
+						c := cats[i]
+						byCat[c] = append(byCat[c], d)
+						if c == "resp" {
+							allResp = append(allResp, d)
+						} else {
+							allDraw = append(allDraw, d)
+						}
+					}
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(pct(allDraw, 0.50), "draw_p50_ms")
+			b.ReportMetric(pct(allDraw, 0.99), "draw_p99_ms")
+			b.ReportMetric(pct(allResp, 0.50), "resp_p50_ms")
+			b.ReportMetric(pct(allResp, 0.99), "resp_p99_ms")
+			b.Logf("conc=%d frames=%d | draw(n=%d) p50=%.2f p95=%.2f p99=%.2f | resp(n=%d) p50=%.2f p95=%.2f p99=%.2f | ord p99=%.2f | sh1(n=%d) p99=%.2f | j2(n=%d) p99=%.2f | canhu(n=%d) p99=%.2f",
+				conc, n,
+				len(allDraw), pct(allDraw, 0.5), pct(allDraw, 0.95), pct(allDraw, 0.99),
+				len(allResp), pct(allResp, 0.5), pct(allResp, 0.95), pct(allResp, 0.99),
+				pct(byCat["ord"], 0.99),
+				len(byCat["sh1"]), pct(byCat["sh1"], 0.99),
+				len(byCat["j2"]), pct(byCat["j2"], 0.99),
+				len(byCat["canhu"]), pct(byCat["canhu"], 0.99),
+			)
+		})
+	}
 }
 
 type frameCap struct {

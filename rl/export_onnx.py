@@ -47,17 +47,22 @@ def export_actor_onnx(
     parity_samples: int = 32,
 ) -> float:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    # Deep-copy onto CPU and algebraically fold v3 residual adapters into stem/ctx_mlp
+    # Deep-copy onto CPU and algebraically fold v3/v4 residual adapters into stem/ctx_mlp
     # so exported ONNX has zero extra projection overhead while remaining bit-equivalent.
     actor_orig_cpu = copy.deepcopy(actor).eval().cpu()
     actor_cpu = copy.deepcopy(actor_orig_cpu).eval().cpu()
-    if hasattr(actor_cpu, "fold_v3_adapters_"):
+    if hasattr(actor_cpu, "fold_adapters_"):
+        actor_cpu.fold_adapters_()
+    elif hasattr(actor_cpu, "fold_v3_adapters_"):
         actor_cpu.fold_v3_adapters_()
+    schema_ver = int(getattr(actor_cpu, "schema_version", FEATURE_SCHEMA_VERSION))
+    tc = int(getattr(actor_cpu, "tile_channels", TILE_CHANNELS))
+    gd = int(getattr(actor_cpu, "global_dim", GLOBAL_DIM))
     wrapper = ActorONNXWrapper(actor_cpu).eval().cpu()
 
-    dummy_tile = torch.zeros(2, TILE_CHANNELS, NUM_TILES, dtype=torch.float32)
+    dummy_tile = torch.zeros(2, tc, NUM_TILES, dtype=torch.float32)
     dummy_seq = torch.full((2, SEQ_SEATS, SEQ_LEN), SEQ_PAD_TOKEN, dtype=torch.int32)
-    dummy_glob = torch.zeros(2, GLOBAL_DIM, dtype=torch.float32)
+    dummy_glob = torch.zeros(2, gd, dtype=torch.float32)
     dummy_mask = torch.ones(2, NUM_ACTIONS, dtype=torch.float32)
 
     # Use legacy TorchScript ONNX exporter (dynamo=False) to guarantee single-file
@@ -84,13 +89,13 @@ def export_actor_onnx(
     # Embed strict schema & provenance metadata into the ONNX protobuf.
     model_proto = onnx.load(str(out_path))
     meta = {
-        "schema_version": str(FEATURE_SCHEMA_VERSION),
+        "schema_version": str(schema_ver),
         "model_id": model_id,
         "num_actions": str(NUM_ACTIONS),
-        "tile_channels": str(TILE_CHANNELS),
+        "tile_channels": str(tc),
         "seq_seats": str(SEQ_SEATS),
         "seq_len": str(SEQ_LEN),
-        "global_dim": str(GLOBAL_DIM),
+        "global_dim": str(gd),
         "git_commit": git_short_rev(),
     }
     for k, v in meta.items():
@@ -103,9 +108,9 @@ def export_actor_onnx(
     # Numerical verification against Python ONNX Runtime (CPU EP).
     rng = np.random.default_rng(20261210)
     b = max(parity_samples, 8)
-    t_np = rng.uniform(0.0, 1.0, size=(b, TILE_CHANNELS, NUM_TILES)).astype(np.float32)
+    t_np = rng.uniform(0.0, 1.0, size=(b, tc, NUM_TILES)).astype(np.float32)
     s_np = rng.integers(0, SEQ_PAD_TOKEN + 1, size=(b, SEQ_SEATS, SEQ_LEN), dtype=np.int32)
-    g_np = rng.uniform(-1.0, 1.0, size=(b, GLOBAL_DIM)).astype(np.float32)
+    g_np = rng.uniform(-1.0, 1.0, size=(b, gd)).astype(np.float32)
     m_np = np.zeros((b, NUM_ACTIONS), dtype=np.float32)
     for i in range(b):
         legal = rng.choice(NUM_ACTIONS, size=int(rng.integers(2, 15)), replace=False)
@@ -140,7 +145,7 @@ def export_actor_onnx(
         with open(parity_out, "wb") as f:
             # Header: magic(8B) + count(u32) + schema(u32)
             f.write(b"HMPR0001")
-            f.write(struct.pack("<II", b, FEATURE_SCHEMA_VERSION))
+            f.write(struct.pack("<II", b, schema_ver))
             f.write(t_np.tobytes())
             f.write(s_np.tobytes())
             f.write(g_np.tobytes())
@@ -168,6 +173,7 @@ def main():
             dim=int(cfg.get("dim", 192)),
             num_conv_blocks=int(cfg.get("conv_blocks", 6)),
             num_attn_blocks=int(cfg.get("attn_blocks", 2)),
+            schema_version=int(cfg.get("schema_version", FEATURE_SCHEMA_VERSION)),
         )
         sd = ckpt["actor_ema"] if (args.use_ema and "actor_ema" in ckpt) else ckpt["actor"]
         load_actor_compat(actor, sd)

@@ -31,7 +31,7 @@ type ReplayExportOptions struct {
 	ValRatio             float64              // fraction of rooms routed to val_ shards (strict room-level split)
 	ShardFrames          int                  // max frames per shard file (default 250000)
 	GammaRound           float64              // inter-round discount for MatchFutureReturn (default 0.95)
-	SplitProfile         string               // "" (legacy FNV) | "v5-strict" (SHA256 era-stratified + UID quarantine)
+	SplitProfile         string               // "" (legacy FNV) | "v5-strict" | "v6-strict" (239/35/15/8 + target-label holdouts)
 	EmitSpecialistShards bool                 // when SplitProfile=="v5-strict", also emit 5 specialist subdirs
 }
 
@@ -42,10 +42,14 @@ type ReplayExportStats struct {
 	RoomsQuarantined int            `json:"rooms_quarantined"`
 	RoomsTrain       int            `json:"rooms_train"`
 	RoomsVal         int            `json:"rooms_val"`
+	RoomsFuture      int            `json:"rooms_future,omitempty"`
+	RoomsUIDHoldout  int            `json:"rooms_uid_holdout,omitempty"`
 	Rounds           int            `json:"rounds"`
 	SkippedMalformed int            `json:"skipped_malformed"`
 	TrainFrames      int            `json:"train_frames"`
 	ValFrames        int            `json:"val_frames"`
+	FutureFrames     int            `json:"future_frames,omitempty"`
+	UIDHoldoutFrames int            `json:"uid_holdout_frames,omitempty"`
 	DrawFrames       int            `json:"draw_frames"`
 	PengFrames       int            `json:"peng_frames"`
 	ChiFrames        int            `json:"chi_frames"`
@@ -77,6 +81,7 @@ type replayEv struct {
 	Type string          `json:"type"`
 	Seat int             `json:"seat"`
 	Tile string          `json:"tile"`
+	TS   *float64        `json:"ts,omitempty"`
 	Data json.RawMessage `json:"data"`
 }
 
@@ -241,9 +246,48 @@ func ExportReplaysToShards(opts ReplayExportOptions) (ReplayExportStats, error) 
 	}
 
 	isV5Strict := opts.SplitProfile == "v5-strict"
+	isV6Strict := opts.SplitProfile == "v6-strict"
+	const v6GadaUID = "u_d5730c3118a3"
+	v6TargetHoldout := map[string]string{
+		"hello": "hello",
+		"唐完了":   "tang",
+	}
+	v6NameToSpecID := map[string]uint8{
+		"大咪吃大米":       1,
+		"我不是阿进":       2,
+		"AAA":         3,
+		"Nomad":       4,
+		"山顶洞猫":        5,
+		"时夜":          6,
+		"YoumiyaHina": 7,
+		"清":           8,
+		"萌太奇":         9,
+		"恶魔星严肃的桔梗":    10,
+		"evilbunking": 11,
+		"璎珑":          12,
+		"startears":   13,
+		"最近有点忙-菜菜子":   14,
+		"尼克":          15,
+		"大肥鱼终结者":      16,
+		"滨江小龙虾":       17,
+		"hello":       20,
+		"唐完了":         21,
+		"嘎嗒嘎达":        22,
+	}
+	v6SpecIDToKey := map[uint8]string{
+		0: "pooled", 1: "dami", 2: "ajin", 3: "aaa", 4: "nomad", 5: "cat",
+		6: "shiye", 7: "youmiya", 8: "qing", 9: "meng", 10: "jiegeng",
+		11: "evil", 12: "yinglong", 13: "startears", 14: "caicaizi",
+		15: "nick", 16: "dafeiyu", 17: "lobster",
+		20: "hello", 21: "tang", 22: "gada",
+	}
+
 	shouldInclude := func(name string) bool {
 		if opts.ExcludeNames[name] {
 			return false
+		}
+		if isV6Strict {
+			return name != "hachimitsu"
 		}
 		if isV5Strict && len(opts.IncludeNames) == 0 {
 			_, ok := v5PlayerToSpec[name]
@@ -255,12 +299,15 @@ func ExportReplaysToShards(opts ReplayExportOptions) (ReplayExportStats, error) 
 		return true
 	}
 
-	// Pre-scan ALL replay files for fail-closed room + UID quarantine and v5-strict deterministic split.
+	// Pre-scan ALL replay files for fail-closed room + UID quarantine and v5/v6-strict deterministic split.
 	quarantinedRooms := make(map[string]bool)
 	quarantinedUIDs := make(map[string]bool)
-	allRooms := make(map[string]int)           // room_id -> era dirIdx
+	allRooms := make(map[string]int) // room_id -> era dirIdx
 	roomPlayers := make(map[string]map[string]bool)
 	roomUIDs := make(map[string]map[string]bool)
+	roomFirstTS := make(map[string]float64)
+	roomHasTS := make(map[string]bool)
+	nameToUIDs := make(map[string]map[string]bool)
 	for _, tf := range files {
 		raw, err := os.ReadFile(tf.path)
 		if err != nil {
@@ -274,16 +321,31 @@ func ExportReplaysToShards(opts ReplayExportOptions) (ReplayExportStats, error) 
 			allRooms[rf.RoomID] = tf.dirIdx
 			roomPlayers[rf.RoomID] = make(map[string]bool)
 			roomUIDs[rf.RoomID] = make(map[string]bool)
+			roomFirstTS[rf.RoomID] = math.Inf(1)
 		}
 		for _, s := range rf.Seats {
 			roomPlayers[rf.RoomID][s.Name] = true
 			if s.UserID != "" {
 				roomUIDs[rf.RoomID][s.UserID] = true
+				if nameToUIDs[s.Name] == nil {
+					nameToUIDs[s.Name] = make(map[string]bool)
+				}
+				nameToUIDs[s.Name][s.UserID] = true
 			}
-			if opts.QuarantineNames[s.Name] {
+			if !isV6Strict && opts.QuarantineNames[s.Name] {
 				quarantinedRooms[rf.RoomID] = true
 				if s.UserID != "" {
 					quarantinedUIDs[s.UserID] = true
+				}
+			}
+		}
+		if isV6Strict {
+			for _, b := range rf.Blocks {
+				for _, ev := range b.Events {
+					if ev.TS != nil && *ev.TS < roomFirstTS[rf.RoomID] {
+						roomFirstTS[rf.RoomID] = *ev.TS
+						roomHasTS[rf.RoomID] = true
+					}
 				}
 			}
 		}
@@ -422,6 +484,147 @@ func ExportReplaysToShards(opts ReplayExportOptions) (ReplayExportStats, error) 
 		}
 	}
 
+	v6RoomPart := make(map[string]string) // room_id -> "train"|"dev"|"future"|"uid_holdout"
+	v6EraBase := [5]float64{0.25, 0.40, 0.65, 1.10, 2.20}
+	v6SharedPlayerEraW := make(map[string][5]float64)
+	v6GadaRoomIdx := make(map[string]int)
+	var v6FutureW, v6UIDCoW *simpleShardWriter
+	v6HoldW := make(map[string]*simpleShardWriter)
+	v6FutureRooms := make(map[string]bool)
+	v6UIDRooms := make(map[string]bool)
+	v6PartFrames := make(map[string]int)
+	if isV6Strict {
+		byEra := make([][]string, 5)
+		var gadaRooms []string
+		for rid, eraIdx := range allRooms {
+			if eraIdx < 0 || eraIdx >= 5 {
+				return stats, fmt.Errorf("v6-strict requires 5 era dirs (0..4), got dirIdx=%d for room %s", eraIdx, rid)
+			}
+			hasGada := roomUIDs[rid][v6GadaUID] || roomPlayers[rid]["嘎嗒嘎达"]
+			if hasGada {
+				if eraIdx != 4 {
+					return stats, fmt.Errorf("v6-strict integrity violation: 嘎嗒嘎达 appeared in pre-v5.1 era %d room %s", eraIdx, rid)
+				}
+				gadaRooms = append(gadaRooms, rid)
+				v6RoomPart[rid] = "uid_holdout"
+				v6UIDRooms[rid] = true
+				continue
+			}
+			byEra[eraIdx] = append(byEra[eraIdx], rid)
+		}
+		sort.Strings(gadaRooms)
+		for i, rid := range gadaRooms {
+			v6GadaRoomIdx[rid] = i
+		}
+		shaKeyV6 := func(rid string) string {
+			sum := sha256.Sum256([]byte("v6-4:" + rid))
+			return hex.EncodeToString(sum[:])
+		}
+		devQuotas := [4]int{4, 6, 5, 5}
+		for e := range 4 {
+			sort.Slice(byEra[e], func(i, j int) bool { return shaKeyV6(byEra[e][i]) < shaKeyV6(byEra[e][j]) })
+			q := min(devQuotas[e], len(byEra[e]))
+			for i, rid := range byEra[e] {
+				if i < q {
+					v6RoomPart[rid] = "dev"
+				} else {
+					v6RoomPart[rid] = "train"
+				}
+			}
+		}
+		for _, rid := range byEra[4] {
+			if !roomHasTS[rid] {
+				return stats, fmt.Errorf("v6-strict integrity violation: v5.1 room %s missing event ts", rid)
+			}
+		}
+		sort.Slice(byEra[4], func(i, j int) bool {
+			ti, tj := roomFirstTS[byEra[4][i]], roomFirstTS[byEra[4][j]]
+			if ti != tj {
+				return ti < tj
+			}
+			return byEra[4][i] < byEra[4][j]
+		})
+		nFut := min(15, len(byEra[4]))
+		futStart := len(byEra[4]) - nFut
+		for _, rid := range byEra[4][futStart:] {
+			v6RoomPart[rid] = "future"
+			v6FutureRooms[rid] = true
+		}
+		pool4 := append([]string(nil), byEra[4][:futStart]...)
+		sort.Slice(pool4, func(i, j int) bool { return shaKeyV6(pool4[i]) < shaKeyV6(pool4[j]) })
+		q4 := min(15, len(pool4))
+		for i, rid := range pool4 {
+			if i < q4 {
+				v6RoomPart[rid] = "dev"
+			} else {
+				v6RoomPart[rid] = "train"
+			}
+		}
+
+		playerEraRooms := make(map[string][5]int)
+		for rid, part := range v6RoomPart {
+			if part != "train" {
+				continue
+			}
+			e := allRooms[rid]
+			for pn := range roomPlayers[rid] {
+				if pn == "hachimitsu" || pn == "嘎嗒嘎达" || v6TargetHoldout[pn] != "" {
+					continue
+				}
+				c := playerEraRooms[pn]
+				c[e]++
+				playerEraRooms[pn] = c
+			}
+		}
+		rawM := make(map[string]float64)
+		totM := 0.0
+		for pn, cnts := range playerEraRooms {
+			m := 0.0
+			for e := range 5 {
+				m += float64(cnts[e]) * v6EraBase[e]
+			}
+			rawM[pn] = m
+			totM += m
+		}
+		maxTarget := 0.12 * totM
+		for pn := range playerEraRooms {
+			capMul := 1.0
+			if rawM[pn] > maxTarget && maxTarget > 0 {
+				capMul = maxTarget / rawM[pn]
+			}
+			var arr [5]float64
+			for e := range 5 {
+				arr[e] = v6EraBase[e] * capMul
+			}
+			v6SharedPlayerEraW[pn] = arr
+		}
+
+		v6FutureW = newSimpleShardWriter(opts.OutDir, "future_", opts.ShardFrames)
+		v6UIDCoW = newSimpleShardWriter(opts.OutDir, "uid_holdout_", opts.ShardFrames)
+		holdDir := filepath.Join(opts.OutDir, "holdout")
+		if err := os.MkdirAll(holdDir, 0o755); err != nil {
+			return stats, err
+		}
+		for _, hk := range []string{"hello_train", "hello_val", "hello_future", "tang_train", "tang_val", "tang_future", "gada_uid"} {
+			v6HoldW[hk] = newSimpleShardWriter(holdDir, hk+"_", opts.ShardFrames)
+		}
+		for i := range gadaRooms {
+			rk := fmt.Sprintf("gada_r%02d", i)
+			v6HoldW[rk] = newSimpleShardWriter(holdDir, rk+"_", opts.ShardFrames)
+		}
+		defer func() {
+			if v6FutureW != nil {
+				_ = v6FutureW.Close()
+			}
+			if v6UIDCoW != nil {
+				_ = v6UIDCoW.Close()
+			}
+			for _, hw := range v6HoldW {
+				_ = hw.Close()
+			}
+		}()
+	}
+
 	cfg := mathai.DefaultRuleConfig()
 	normDiv := float32(24 * max(cfg.BaseScore, 1))
 
@@ -443,10 +646,26 @@ func ExportReplaysToShards(opts ReplayExportOptions) (ReplayExportStats, error) 
 		stats.Files++
 		dirIdx := tf.dirIdx
 		isVal := roomIsVal(rf.RoomID, opts.ValRatio)
-		if isV5Strict {
+		v6Part := ""
+		if isV6Strict {
+			v6Part = v6RoomPart[rf.RoomID]
+			if v6Part == "" {
+				continue
+			}
+			isVal = v6Part == "dev"
+			if v6Part == "train" {
+				trainRooms[rf.RoomID] = true
+			} else if v6Part == "dev" {
+				valRooms[rf.RoomID] = true
+			}
+		} else if isV5Strict {
 			isVal = v5ValRoomSet[rf.RoomID]
-		}
-		if isVal {
+			if isVal {
+				valRooms[rf.RoomID] = true
+			} else {
+				trainRooms[rf.RoomID] = true
+			}
+		} else if isVal {
 			valRooms[rf.RoomID] = true
 		} else {
 			trainRooms[rf.RoomID] = true
@@ -637,7 +856,30 @@ func ExportReplaysToShards(opts ReplayExportOptions) (ReplayExportStats, error) 
 					stats.SkippedInvalid++
 					return
 				}
-				if isV5Strict {
+				if isV6Strict {
+					fr.Pad0[0] = v6NameToSpecID[names[seat]]
+					if rf.Seats[seat].UserID == v6GadaUID {
+						fr.Pad0[0] = 22
+					}
+					if dirIdx >= 0 && dirIdx < 255 {
+						fr.Pad0[1] = uint8(dirIdx)
+					}
+					wVal := 1.0
+					if v6Part == "train" && dirIdx >= 0 && dirIdx < 5 {
+						if arr, ok := v6SharedPlayerEraW[names[seat]]; ok && arr[dirIdx] > 0 {
+							wVal = arr[dirIdx]
+						} else if v6TargetHoldout[names[seat]] != "" {
+							wVal = v6EraBase[dirIdx]
+						}
+					}
+					pw := int(math.Round(50.0 * wVal))
+					if pw < 1 {
+						pw = 1
+					} else if pw > 250 {
+						pw = 250
+					}
+					fr.PhaseWeight = uint8(pw)
+				} else if isV5Strict {
 					// Store pure era x player balance weight (50 = 1.0x) without exporter phase boosts!
 					// Held-out validation frames always carry uniform weight (50 = 1.0x).
 					wVal := 1.0
@@ -1089,7 +1331,73 @@ func ExportReplaysToShards(opts ReplayExportOptions) (ReplayExportStats, error) 
 			fr.MatchFinalRank = ranks[fr.Seat]
 			outBatch[i] = fr
 		}
-		if isVal {
+		if isV6Strict {
+			var bTrain, bVal, bFut, bUIDCo []RawFrame
+			bHold := make(map[string][]RawFrame)
+			for i, gf := range gameFrames {
+				fr := outBatch[i]
+				uid := rf.Seats[fr.Seat].UserID
+				isGada := uid == v6GadaUID || gf.player == "嘎嗒嘎达"
+				if isGada {
+					if v6Part != "uid_holdout" {
+						return stats, fmt.Errorf("v6-strict leak: 嘎嗒嘎达 frame in partition %s room %s", v6Part, rf.RoomID)
+					}
+					bHold["gada_uid"] = append(bHold["gada_uid"], fr)
+					rk := fmt.Sprintf("gada_r%02d", v6GadaRoomIdx[rf.RoomID])
+					bHold[rk] = append(bHold[rk], fr)
+					continue
+				}
+				if hk, isHold := v6TargetHoldout[gf.player]; isHold {
+					switch v6Part {
+					case "train":
+						bHold[hk+"_train"] = append(bHold[hk+"_train"], fr)
+					case "dev":
+						bHold[hk+"_val"] = append(bHold[hk+"_val"], fr)
+					case "future":
+						bHold[hk+"_future"] = append(bHold[hk+"_future"], fr)
+					}
+					continue
+				}
+				switch v6Part {
+				case "train":
+					bTrain = append(bTrain, fr)
+				case "dev":
+					bVal = append(bVal, fr)
+				case "future":
+					bFut = append(bFut, fr)
+				case "uid_holdout":
+					bUIDCo = append(bUIDCo, fr)
+				}
+			}
+			if len(bTrain) > 0 {
+				if err := trainW.WriteBatch(bTrain); err != nil {
+					return stats, err
+				}
+			}
+			if len(bVal) > 0 {
+				if err := valW.WriteBatch(bVal); err != nil {
+					return stats, err
+				}
+			}
+			if len(bFut) > 0 {
+				if err := v6FutureW.WriteBatch(bFut); err != nil {
+					return stats, err
+				}
+			}
+			if len(bUIDCo) > 0 {
+				if err := v6UIDCoW.WriteBatch(bUIDCo); err != nil {
+					return stats, err
+				}
+			}
+			for hk, hb := range bHold {
+				if hw := v6HoldW[hk]; hw != nil && len(hb) > 0 {
+					if err := hw.WriteBatch(hb); err != nil {
+						return stats, err
+					}
+					v6PartFrames["holdout/"+hk] += len(hb)
+				}
+			}
+		} else if isVal {
 			if err := valW.WriteBatch(outBatch); err != nil {
 				return stats, err
 			}
@@ -1151,6 +1459,83 @@ func ExportReplaysToShards(opts ReplayExportOptions) (ReplayExportStats, error) 
 			if err := sw.val.Close(); err != nil {
 				return stats, err
 			}
+		}
+	}
+	if isV6Strict {
+		if err := v6FutureW.Close(); err != nil {
+			return stats, err
+		}
+		if err := v6UIDCoW.Close(); err != nil {
+			return stats, err
+		}
+		for _, hw := range v6HoldW {
+			if err := hw.Close(); err != nil {
+				return stats, err
+			}
+		}
+		for rid := range trainRooms {
+			if valRooms[rid] || v6FutureRooms[rid] || v6UIDRooms[rid] {
+				return stats, fmt.Errorf("v6-strict overlap on train room %s", rid)
+			}
+		}
+		for rid := range valRooms {
+			if v6FutureRooms[rid] || v6UIDRooms[rid] {
+				return stats, fmt.Errorf("v6-strict overlap on val room %s", rid)
+			}
+		}
+		for rid := range v6FutureRooms {
+			if v6UIDRooms[rid] {
+				return stats, fmt.Errorf("v6-strict overlap on future room %s", rid)
+			}
+		}
+		sortedKeys := func(m map[string]bool) []string {
+			out := make([]string, 0, len(m))
+			for k := range m {
+				out = append(out, k)
+			}
+			sort.Strings(out)
+			return out
+		}
+		uidMap := make(map[string][]string, len(nameToUIDs))
+		for nm, us := range nameToUIDs {
+			uidMap[nm] = sortedKeys(us)
+		}
+		specMap := make(map[string]any)
+		for nm, sid := range v6NameToSpecID {
+			specMap[fmt.Sprintf("%d", sid)] = map[string]any{
+				"key":  v6SpecIDToKey[sid],
+				"name": nm,
+				"uids": uidMap[nm],
+			}
+		}
+		v6PartFrames["train"] = trainW.total
+		v6PartFrames["val"] = valW.total
+		v6PartFrames["future"] = v6FutureW.total
+		v6PartFrames["uid_holdout_coplayers"] = v6UIDCoW.total
+		stats.RoomsFuture = len(v6FutureRooms)
+		stats.RoomsUIDHoldout = len(v6UIDRooms)
+		stats.FutureFrames = v6FutureW.total
+		stats.UIDHoldoutFrames = v6UIDCoW.total
+		manifest := map[string]any{
+			"split_profile":     "v6-strict",
+			"unique_rooms":      stats.UniqueRooms,
+			"rooms_train":       len(trainRooms),
+			"rooms_dev":         len(valRooms),
+			"rooms_future":      len(v6FutureRooms),
+			"rooms_uid_holdout": len(v6UIDRooms),
+			"era_weights":       v6EraBase,
+			"target_holdouts":   v6TargetHoldout,
+			"uid_holdout_uid":   v6GadaUID,
+			"provenance_note":   "hello appeared inside LiveV5 field during RL v5.1 training (target-label holdout for LiveV6/v6-PPO only, not strictly unseen by inherited v5.1 init). 唐完了 was absent from LiveV5. Only 嘎嗒嘎达 (u_d5730c3118a3) is strictly new across v1-v4.",
+			"specialists":       specMap,
+			"frames":            v6PartFrames,
+			"train_rooms":       sortedKeys(trainRooms),
+			"dev_rooms":         sortedKeys(valRooms),
+			"future_rooms":      sortedKeys(v6FutureRooms),
+			"uid_holdout_rooms": sortedKeys(v6UIDRooms),
+		}
+		if mb, err := json.MarshalIndent(manifest, "", "  "); err == nil {
+			_ = os.WriteFile(filepath.Join(opts.OutDir, "split_manifest_v6.json"), mb, 0o644)
 		}
 	}
 	if isV5Strict {

@@ -31,7 +31,7 @@ import (
 )
 
 func main() {
-	mode := flag.String("mode", "generate", "operation mode: generate | serve-shards | analyze-replays | export-replays")
+	mode := flag.String("mode", "generate", "operation mode: generate | serve-shards | analyze-replays | export-replays | slice-audit")
 
 	// generate flags
 	outDir := flag.String("out", "./data/v8_distill", "output shard directory")
@@ -49,6 +49,7 @@ func main() {
 	batchSize := flag.Int("batch", 512, "mini-batch size for serve-shards")
 	shmName := flag.String("shm-name", "", "optional Windows shared memory tag")
 	shuffleSeed := flag.Uint64("shuffle-seed", 42, "RNG seed for shard shuffling")
+	actorSchema := flag.Int("schema", 0, "actor feature schema for serve-shards (0 = latest, currently v3)")
 
 	// analyze-replays / export-replays / slice-audit flags
 	replayDir := flag.String("replay-dir", "", "directory of official aihangma.com replay JSON files")
@@ -56,7 +57,7 @@ func main() {
 	excludePlayers := flag.String("exclude-players", "hachimitsu", "comma-separated player names to exclude in export-replays")
 	quarantinePlayers := flag.String("quarantine-players", "", "comma-separated player names whose entire rooms are excluded in export-replays")
 	eraWeights := flag.String("era-weights", "", "semicolon-separated per-player per-dir weights: name=w0:w1:w2;name2=w0:w1:w2")
-	splitProfile := flag.String("split-profile", "", "optional replay split profile: v5-strict (deterministic SHA256 era-stratified + UID quarantine)")
+	splitProfile := flag.String("split-profile", "", "optional replay split profile: v5-strict | v6 (deterministic SHA256 era-stratified + UID quarantine)")
 	emitSpec := flag.Bool("emit-specialist-shards", false, "with -split-profile v5-strict, emit 5 specialist shard subdirs (ajin,fan,control,youmiya,field)")
 	modelPath := flag.String("model", "", "optional ONNX model path for slice-audit counterfactual evaluation")
 	apexPlayers := flag.String("apex-players", "山顶洞猫,璎珑,时夜,清,大肥鱼终结者", "comma-separated apex player names for slice-audit")
@@ -74,7 +75,7 @@ func main() {
 			os.Exit(1)
 		}
 	case "serve-shards":
-		if err := runServeShards(*shardDir, *prefix, *batchSize, *workers, *shmName, *shuffleSeed); err != nil {
+		if err := runServeShards(*shardDir, *prefix, *batchSize, *workers, *shmName, *shuffleSeed, *actorSchema); err != nil {
 			fmt.Fprintf(os.Stderr, "rldata serve-shards failed: %v\n", err)
 			os.Exit(1)
 		}
@@ -449,7 +450,7 @@ func simulateAndCollectMatch(
 
 	for !env.MatchDone {
 		s := env.ActiveSeat()
-		v := env.CurrentView()
+		v := env.PublicView()
 		mode := seatMode[s]
 
 		if mode == 1 {
@@ -616,6 +617,8 @@ type batchOffsets struct {
 	RoundDelta int `json:"round_delta"`
 	MatchRet   int `json:"match_ret"`
 	MatchRank  int `json:"match_rank"`
+	SpecID     int `json:"spec_id"`
+	EraID      int `json:"era_id"`
 	SlotBytes  int `json:"slot_bytes"`
 }
 
@@ -641,6 +644,8 @@ func computeBatchOffsets(B int) batchOffsets {
 		RoundDelta: alloc(B * 4),
 		MatchRet:   alloc(B * 4),
 		MatchRank:  alloc(B * 4),
+		SpecID:     alloc(B * 4),
+		EraID:      alloc(B * 4),
 	}
 	o.SlotBytes = off
 	return o
@@ -710,7 +715,13 @@ func loadAllShards(dir, prefix string) ([]rldata.RawFrame, error) {
 	return all, nil
 }
 
-func runServeShards(dir, prefix string, batchSize, workers int, shmName string, shuffleSeed uint64) error {
+func runServeShards(dir, prefix string, batchSize, workers int, shmName string, shuffleSeed uint64, actorSchema int) error {
+	if actorSchema <= 0 {
+		actorSchema = rlfeat.FeatureSchemaVersion
+	}
+	if actorSchema != rlfeat.FeatureSchemaVersion {
+		return fmt.Errorf("serve-shards: unsupported -schema=%d (supported: %d)", actorSchema, rlfeat.FeatureSchemaVersion)
+	}
 	frames, err := loadAllShards(dir, prefix)
 	if err != nil {
 		return err
@@ -792,6 +803,8 @@ func runServeShards(dir, prefix string, batchSize, workers int, shmName string, 
 		rdAll := reg.Float32(base+offs.RoundDelta, batchSize)
 		mrAll := reg.Float32(base+offs.MatchRet, batchSize)
 		rkAll := reg.Float32(base+offs.MatchRank, batchSize)
+		specAll := reg.Int32(base+offs.SpecID, batchSize)
+		eraAll := reg.Int32(base+offs.EraID, batchSize)
 
 		nw := min(workers, max(1, count))
 		var wg sync.WaitGroup
@@ -823,6 +836,8 @@ func runServeShards(dir, prefix string, batchSize, workers int, shmName string, 
 					rdAll[i] = rf.RoundDelta
 					mrAll[i] = rf.MatchFutureReturn
 					rkAll[i] = rf.MatchFinalRank
+					specAll[i] = int32(rf.Pad0[0])
+					eraAll[i] = int32(rf.Pad0[1])
 				}
 			}(lo, hi)
 		}

@@ -66,7 +66,7 @@ class ShardServerClient:
         base = slot * self.slot_bytes
         b = self.batch_size
         o = self.offsets
-        return {
+        d = {
             "tile": np.frombuffer(self.mm, dtype=np.float32, count=b * TILE_CHANNELS * NUM_TILES, offset=base + o["tile"]).reshape(b, TILE_CHANNELS, NUM_TILES),
             "seq": np.frombuffer(self.mm, dtype=np.int32, count=b * SEQ_SEATS * SEQ_LEN, offset=base + o["seq"]).reshape(b, SEQ_SEATS, SEQ_LEN),
             "glob": np.frombuffer(self.mm, dtype=np.float32, count=b * GLOBAL_DIM, offset=base + o["glob"]).reshape(b, GLOBAL_DIM),
@@ -80,6 +80,11 @@ class ShardServerClient:
             "match_ret": np.frombuffer(self.mm, dtype=np.float32, count=b, offset=base + o["match_ret"]),
             "match_rank": np.frombuffer(self.mm, dtype=np.float32, count=b, offset=base + o["match_rank"]),
         }
+        if "spec_id" in o:
+            d["spec_id"] = np.frombuffer(self.mm, dtype=np.int32, count=b, offset=base + o["spec_id"])
+        if "era_id" in o:
+            d["era_id"] = np.frombuffer(self.mm, dtype=np.int32, count=b, offset=base + o["era_id"])
+        return d
 
     def reset(self) -> int:
         self.sock.sendall(b"RESET\n")

@@ -92,7 +92,7 @@ func main() {
 	ycbk := flag.Bool("ycbk", false, "enable YouCaiBiKao rule")
 	shmName := flag.String("shm-name", "", "optional Windows shared memory name")
 	pureSelfPlay := flag.Bool("pure-selfplay", false, "if true, all envs use 4-seat self-play (fast smoke/debug)")
-	league := flag.String("league", "v1", "league preset: v1 | v2 | v3 | v4 | v5 (v5 = 75% 1v3 w/ 3 cycling live BC slots, zero AAA)")
+	league := flag.String("league", "v1", "league preset: v1 | v2 | v3 | v4 | v5 | v6 | v6-live (v6-live = 100% 1v3 LiveV6)")
 	completeMatch := flag.Bool("complete-match", false, "if true, envs pause at MatchDone until RESET (complete-match rollouts, zero trajectory truncation)")
 	flag.Parse()
 
@@ -152,6 +152,10 @@ func main() {
 				Category: 0,
 			}
 		}
+	} else if *league == "v6-live" {
+		tables = rlenv.DefaultLeagueConfigV6Live(N)
+	} else if *league == "v6" {
+		tables = rlenv.DefaultLeagueConfigV6(N)
 	} else if *league == "v5" {
 		tables = rlenv.DefaultLeagueConfigV5(N)
 	} else if *league == "v4" {

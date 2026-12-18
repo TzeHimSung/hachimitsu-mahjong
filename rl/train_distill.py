@@ -222,18 +222,19 @@ def run_v5_analytic_init(args) -> None:
     dim = int(cfg.get("dim", 192))
     conv_blocks = int(cfg.get("conv_blocks", 6))
     attn_blocks = int(cfg.get("attn_blocks", 2))
+    schema_ver = int(cfg.get("schema_version", FEATURE_SCHEMA_VERSION))
     model_cfg = {
-        "schema_version": FEATURE_SCHEMA_VERSION,
+        "schema_version": schema_ver,
         "dim": dim,
         "conv_blocks": conv_blocks,
         "attn_blocks": attn_blocks,
     }
     base_sd = ckpt["actor_ema"] if (args.init_use_ema and "actor_ema" in ckpt) else (ckpt.get("actor_ema") or ckpt["actor"])
 
-    actor_v4 = HangzhouActor(dim=dim, num_conv_blocks=conv_blocks, num_attn_blocks=attn_blocks).eval()
+    actor_v4 = HangzhouActor(dim=dim, num_conv_blocks=conv_blocks, num_attn_blocks=attn_blocks, schema_version=schema_ver).eval()
     load_actor_compat(actor_v4, base_sd)
 
-    actor_v5 = HangzhouActor(dim=dim, num_conv_blocks=conv_blocks, num_attn_blocks=attn_blocks).eval()
+    actor_v5 = HangzhouActor(dim=dim, num_conv_blocks=conv_blocks, num_attn_blocks=attn_blocks, schema_version=schema_ver).eval()
     load_actor_compat(actor_v5, base_sd)
     with torch.no_grad():
         actor_v5.eff_beta_sh2.fill_(float(args.beta_sh2))
@@ -354,7 +355,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     writer = SummaryWriter(log_dir=args.log_dir)
 
-    actor = HangzhouActor(dim=args.dim, num_conv_blocks=args.conv_blocks, num_attn_blocks=args.attn_blocks).to(device)
+    actor = HangzhouActor(dim=args.dim, num_conv_blocks=args.conv_blocks, num_attn_blocks=args.attn_blocks, schema_version=FEATURE_SCHEMA_VERSION).to(device)
     critic = OracleCritic(dim=args.critic_dim).to(device)
 
     print(

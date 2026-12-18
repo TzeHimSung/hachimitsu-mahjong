@@ -54,6 +54,7 @@ def _make_actor(cfg: dict, device: torch.device) -> HangzhouActor:
         dim=int(cfg.get("dim", 192)),
         num_conv_blocks=int(cfg.get("conv_blocks", 6)),
         num_attn_blocks=int(cfg.get("attn_blocks", 2)),
+        schema_version=int(cfg.get("schema_version", FEATURE_SCHEMA_VERSION)),
     ).to(device)
 
 

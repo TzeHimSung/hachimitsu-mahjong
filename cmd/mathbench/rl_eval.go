@@ -14,6 +14,87 @@ import (
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/rlinfer"
 )
 
+// publicViewPlayer masks opponent concealed-gang (MeldAnGang) tile identities
+// to Len=0 before delegating to inner, matching internal/rlenv.MatchEnv.PublicView
+// and live aihangma.com server visibility without modifying internal/mathai.
+type publicViewPlayer struct {
+	inner mathai.Player
+}
+
+func wrapPublicView(p mathai.Player) mathai.Player {
+	if p == nil {
+		return nil
+	}
+	if _, ok := p.(*publicViewPlayer); ok {
+		return p
+	}
+	return &publicViewPlayer{inner: p}
+}
+
+func (p *publicViewPlayer) Name() string { return p.inner.Name() }
+
+func (p *publicViewPlayer) Decide(v *mathai.GameView) mathai.Action {
+	cp := maskOpponentAnGangs(v)
+	return p.inner.Decide(&cp)
+}
+
+func maskOpponentAnGangs(v *mathai.GameView) mathai.GameView {
+	cp := *v
+	s := cp.Seat
+	for seat := range 4 {
+		if seat == s {
+			continue
+		}
+		hasExposedAn := false
+		for _, m := range cp.Melds[seat] {
+			if m.Kind == mathai.MeldAnGang && m.Len > 0 {
+				hasExposedAn = true
+				break
+			}
+		}
+		if !hasExposedAn {
+			continue
+		}
+		masked := make([]mathai.Meld, len(cp.Melds[seat]))
+		copy(masked, cp.Melds[seat])
+		for i := range masked {
+			if masked[i].Kind == mathai.MeldAnGang {
+				masked[i].Tiles = [4]mathai.Tile{}
+				masked[i].Len = 0
+			}
+		}
+		cp.Melds[seat] = masked
+	}
+	return cp
+}
+
+var oppPerms6 = [6][3]int{
+	{1, 2, 3}, {1, 3, 2}, {2, 1, 3}, {2, 3, 1}, {3, 1, 2}, {3, 2, 1},
+}
+
+// tableSeatSchedule returns the mapping seatOf[playerID] -> absolute seat (0..3)
+// for a given (baseSeed, seedIdx, lane). It depends strictly on (baseSeed, seedIdx, lane)
+// so compared candidate policies share identical seatings and wall seeds. Across
+// lanes 0..3 every player visits all four absolute seats once (exact 4-seat duplicate).
+func tableSeatSchedule(baseSeed uint64, sIdx, lane int, shuffleSeats bool) (seatOf [4]int) {
+	oppOrd := [3]int{1, 2, 3}
+	candShift := 0
+	if shuffleSeats {
+		x := baseSeed ^ (uint64(sIdx) * 0x9e3779b97f4a7c15) ^ 0xbf58476d1ce4e5b9
+		x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+		x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+		x = x ^ (x >> 31)
+		oppOrd = oppPerms6[x%6]
+		candShift = int((x >> 8) & 3)
+	}
+	candSeat := (lane + candShift) & 3
+	seatOf[0] = candSeat
+	for k := range 3 {
+		seatOf[oppOrd[k]] = (candSeat + k + 1) & 3
+	}
+	return seatOf
+}
+
 func loadONNXPlayer(path string) (mathai.Player, func(), error) {
 	eng, err := rlinfer.NewEngine(path, rlinfer.Options{IntraOpThreads: 1, InterOpThreads: 1})
 	if err != nil {
@@ -25,8 +106,9 @@ func loadONNXPlayer(path string) (mathai.Player, func(), error) {
 
 type match1v3CPUSummary struct {
 	gpubench.RoomStats
-	title     string
-	seedCount int
+	title        string
+	shuffleSeats bool
+	seedCount    int
 	matches   int
 	rounds    int
 	ryukyoku  int
@@ -41,12 +123,19 @@ type match1v3CPUSummary struct {
 }
 
 // run1v3RotationalCPU runs seedCount 4-seat rotated blocks (4*seedCount matches)
-// with players[0] as candidate and players[1..3] as 3 diverse opponents, matching
-// the exact lane rotation and ten-table room accumulation of GPU 1v3 mode.
-func run1v3RotationalCPU(title string, players [4]mathai.Player, cfg mathai.RuleConfig, seedCount int, baseSeed uint64, workers int) match1v3CPUSummary {
+// with players[0] as candidate and players[1..3] as 3 diverse opponents. All
+// controllers are wrapped with maskOpponentAnGangs so CPU evaluation matches live
+// visibility. When shuffleSeats is true, each table deterministically shuffles
+// relative opponent order and candidate starting seat across the 10-table room
+// while accumulating room totals strictly by player identity.
+func run1v3RotationalCPU(title string, players [4]mathai.Player, cfg mathai.RuleConfig, seedCount int, baseSeed uint64, workers int, shuffleSeats bool) match1v3CPUSummary {
 	start := time.Now()
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
+	}
+	var maskedPlayers [4]mathai.Player
+	for i := range 4 {
+		maskedPlayers[i] = wrapPublicView(players[i])
 	}
 	var dummy mathai.Counts
 	_ = mathai.EvaluateHand13(&dummy, 0)
@@ -75,20 +164,24 @@ func run1v3RotationalCPU(title string, players [4]mathai.Player, cfg mathai.Rule
 				seed := baseSeed + uint64(sIdx)*1000003 + 97
 				out := seedOut{seedIndex: sIdx}
 				for lane := range 4 {
+					seatOf := tableSeatSchedule(baseSeed, sIdx, lane, shuffleSeats)
 					var seated [4]mathai.Player
-					for offset := range 4 {
-						seat := (lane + offset) & 3
-						seated[seat] = players[offset]
+					for pid := range 4 {
+						seated[seatOf[pid]] = maskedPlayers[pid]
 					}
 					ms := sim.PlayMatch(seated, seed)
-					out.scores[lane] = ms.Scores
+					// Map scores back to canonical identity slots expected by RoomAccumulator:
+					// candidate (pid=0) at lane, opponent pid at (lane+pid)&3 across all 10 tables.
+					for pid := range 4 {
+						out.scores[lane][(lane+pid)&3] = ms.Scores[seatOf[pid]]
+					}
 
-					candSeat := lane
+					candSeat := seatOf[0]
 					candScore := float64(ms.Scores[candSeat])
 					var oppSum float64
-					for offset := range 4 {
-						seat := (lane + offset) & 3
-						tm := &out.teams[offset]
+					for pid := range 4 {
+						seat := seatOf[pid]
+						tm := &out.teams[pid]
 						tm.matches++
 						tm.sumScore += float64(ms.Scores[seat])
 						tm.sumRank += ms.Ranks[seat]
@@ -96,7 +189,7 @@ func run1v3RotationalCPU(title string, players [4]mathai.Player, cfg mathai.Rule
 						if ms.Ranks[seat] == 1.0 {
 							tm.firsts++
 						}
-						if offset > 0 {
+						if pid > 0 {
 							oppSum += float64(ms.Scores[seat])
 						}
 					}
@@ -109,9 +202,9 @@ func run1v3RotationalCPU(title string, players [4]mathai.Player, cfg mathai.Rule
 						if rd.Winner < 0 {
 							out.ryukyoku++
 						}
-						for offset := range 4 {
-							seat := (lane + offset) & 3
-							tm := &out.teams[offset]
+						for pid := range 4 {
+							seat := seatOf[pid]
+							tm := &out.teams[pid]
 							tm.rounds++
 							if rd.Winner == seat {
 								tm.wins++
@@ -142,6 +235,7 @@ func run1v3RotationalCPU(title string, players [4]mathai.Player, cfg mathai.Rule
 
 	var sum match1v3CPUSummary
 	sum.title = title
+	sum.shuffleSeats = shuffleSeats
 	sum.seedCount = seedCount
 	sum.matches = seedCount * 4
 	for i := range 4 {
@@ -205,8 +299,8 @@ func run1v3RotationalCPU(title string, players [4]mathai.Player, cfg mathai.Rule
 func print1v3CPUSummary(s match1v3CPUSummary) {
 	fmt.Printf("\n================================================================================\n")
 	fmt.Printf(" [CPU 1v3 Mixed Table] %s\n", s.title)
-	fmt.Printf(" Rotated seeds=%d (%d matches, %d rounds, ryukyoku=%.2f%%) in %.2fs (%.0f rounds/s)\n",
-		s.seedCount, s.matches, s.rounds, 100.0*float64(s.ryukyoku)/float64(max(1, s.rounds)),
+	fmt.Printf(" Rotated seeds=%d (%d matches, %d rounds, ryukyoku=%.2f%%, masked_angang=true, shuffle_seats=%v) in %.2fs (%.0f rounds/s)\n",
+		s.seedCount, s.matches, s.rounds, 100.0*float64(s.ryukyoku)/float64(max(1, s.rounds)), s.shuffleSeats,
 		s.elapsed.Seconds(), float64(s.rounds)/math.Max(s.elapsed.Seconds(), 1e-6))
 	fmt.Printf("--------------------------------------------------------------------------------\n")
 	for i := range 4 {

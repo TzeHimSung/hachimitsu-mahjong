@@ -248,7 +248,7 @@ type inferScratch struct {
 }
 
 // NewEngine loads modelPath into a thread-safe ONNX Runtime CPU session and
-// validates that its embedded schema_version matches rlfeat.FeatureSchemaVersion.
+// validates that its embedded schema_version matches a supported schema (v1..v3).
 func NewEngine(modelPath string, opts Options) (*Engine, error) {
 	api, err := loadORT()
 	if err != nil {
@@ -403,7 +403,7 @@ func (e *Engine) readAndVerifyMetadata(skipCheck bool) error {
 		e.schemaVer = v
 	}
 	// Explicit multi-schema registry supporting v1 (72,96), v2 (80,96), and v3 (96,152)
-	// so RL v1/v2/v3/v4 ONNX models can all coexist in mathbench and slice audits.
+	// so RL v1..v5.1 and LiveV6 ONNX models can all coexist in mathbench and slice audits.
 	schemaDims := func(ver int) (tc int, gd int, ok bool) {
 		switch ver {
 		case rlfeat.FeatureSchemaV1:
@@ -420,7 +420,7 @@ func (e *Engine) readAndVerifyMetadata(skipCheck bool) error {
 	if !skipCheck {
 		tc, gd, ok := schemaDims(e.schemaVer)
 		if !ok {
-			return fmt.Errorf("rlinfer: model %s schema_version=%d unsupported (supported: v1, v2, v%d)",
+			return fmt.Errorf("rlinfer: model %s schema_version=%d unsupported (supported: v1..v%d)",
 				e.modelPath, e.schemaVer, rlfeat.FeatureSchemaVersion)
 		}
 		e.tileChannels = tc
