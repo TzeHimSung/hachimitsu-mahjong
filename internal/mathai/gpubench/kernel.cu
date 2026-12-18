@@ -2129,6 +2129,7 @@ __device__ __forceinline__ void undoResponseClaim(GpuView& v, const ClaimUndo& u
 // WARP-COOPERATIVE V8 SOLVER (1 Warp = 32 Threads = 1 Match / 1 Decision)
 // =========================================================================
 
+#ifndef HACHIMITSU_SYCL
 __device__ __forceinline__ float warpSum(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -2136,6 +2137,7 @@ __device__ __forceinline__ float warpSum(float v) {
     }
     return __shfl_sync(0xFFFFFFFFu, v, 0);
 }
+#endif
 
 struct WarpSolverShared {
     GpuView gv;
@@ -3677,14 +3679,14 @@ __device__ void addWinPayoffs(int winner, int dealer, int fan, int base, int32_t
 }
 
 // -------------------- Kernel 1: Batch View Evaluation (1 Warp = 1 View) --------------------
-extern "C" __global__ void eval_views_kernel(const uint64_t* __restrict__ suitTbl,
-                                             const uint64_t* __restrict__ honorTbl,
-                                             const GpuView* __restrict__ views,
-                                             int32_t count,
-                                             GpuAction* __restrict__ outActs) {
-    int vid = (int)blockIdx.x;
+__device__ __forceinline__ void eval_views_body(const uint64_t* __restrict__ suitTbl,
+                                                const uint64_t* __restrict__ honorTbl,
+                                                const GpuView* __restrict__ views,
+                                                int32_t count,
+                                                GpuAction* __restrict__ outActs,
+                                                WarpSolverShared& ws,
+                                                int vid) {
     if (vid >= count) return;
-    __shared__ WarpSolverShared ws;
     if (threadIdx.x == 0) {
         ws.gv = views[vid];
     }
@@ -3694,6 +3696,19 @@ extern "C" __global__ void eval_views_kernel(const uint64_t* __restrict__ suitTb
         outActs[vid] = ws.outAct;
     }
 }
+
+#ifndef HACHIMITSU_SYCL
+extern "C" __global__ void eval_views_kernel(const uint64_t* __restrict__ suitTbl,
+                                             const uint64_t* __restrict__ honorTbl,
+                                             const GpuView* __restrict__ views,
+                                             int32_t count,
+                                             GpuAction* __restrict__ outActs) {
+    int vid = (int)blockIdx.x;
+    if (vid >= count) return;
+    __shared__ WarpSolverShared ws;
+    eval_views_body(suitTbl, honorTbl, views, count, outActs, ws, vid);
+}
+#endif
 
 // -------------------- Kernel 2: Warp-Cooperative Match Simulator (1 Warp = 1 Match) --------------------
 // mode == 0: 4x V8 Self-Play (lanesPerSeed = 1)
@@ -3761,21 +3776,20 @@ __device__ __forceinline__ void fillSharedView(WarpMatchState& m, const GpuRuleC
     }
 }
 
-extern "C" __global__ void sim_matches_kernel(const uint64_t* __restrict__ suitTbl,
-                                              const uint64_t* __restrict__ honorTbl,
-                                              int32_t policyB,
-                                              GpuRuleConfig cfg,
-                                              uint64_t baseSeed,
-                                              uint64_t seedStride,
-                                              int32_t numSeeds,
-                                              int32_t mode,
-                                              GpuMatchOut* __restrict__ outMatches) {
+__device__ __forceinline__ void sim_matches_body(const uint64_t* __restrict__ suitTbl,
+                                                 const uint64_t* __restrict__ honorTbl,
+                                                 int32_t policyB,
+                                                 GpuRuleConfig cfg,
+                                                 uint64_t baseSeed,
+                                                 uint64_t seedStride,
+                                                 int32_t numSeeds,
+                                                 int32_t mode,
+                                                 GpuMatchOut* __restrict__ outMatches,
+                                                 WarpMatchState& m,
+                                                 int mid) {
     int lanesPerSeed = (mode == 1) ? 2 : 1;
-    int mid = (int)blockIdx.x;
     if (mid >= numSeeds * lanesPerSeed) return;
     const int lane = (int)threadIdx.x;
-
-    __shared__ WarpMatchState m;
 
     if (lane == 0) {
         int seedIdx = mid / lanesPerSeed;
@@ -4141,3 +4155,21 @@ extern "C" __global__ void sim_matches_kernel(const uint64_t* __restrict__ suitT
         outMatches[mid] = m.out;
     }
 }
+
+#ifndef HACHIMITSU_SYCL
+extern "C" __global__ void sim_matches_kernel(const uint64_t* __restrict__ suitTbl,
+                                              const uint64_t* __restrict__ honorTbl,
+                                              int32_t policyB,
+                                              GpuRuleConfig cfg,
+                                              uint64_t baseSeed,
+                                              uint64_t seedStride,
+                                              int32_t numSeeds,
+                                              int32_t mode,
+                                              GpuMatchOut* __restrict__ outMatches) {
+    int lanesPerSeed = (mode == 1) ? 2 : 1;
+    int mid = (int)blockIdx.x;
+    if (mid >= numSeeds * lanesPerSeed) return;
+    __shared__ WarpMatchState m;
+    sim_matches_body(suitTbl, honorTbl, policyB, cfg, baseSeed, seedStride, numSeeds, mode, outMatches, m, mid);
+}
+#endif

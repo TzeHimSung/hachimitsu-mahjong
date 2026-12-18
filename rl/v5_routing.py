@@ -10,6 +10,8 @@ from typing import Tuple
 import torch
 import torch.nn.functional as F
 
+from device_utils import autocast_ctx
+
 # Priority-ordered mutually exclusive decision classes (first matching row wins).
 CLS_HP = 1      # CanHu / true Piao -> v4
 CLS_NTBU = 2    # Non-tenpai BuGang -> v4
@@ -158,7 +160,7 @@ def compute_v5_dual_target_log_probs(
 
         z_eff = None
         z_v4 = None
-        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(use_bf16 and device.type == "cuda")):
+        with autocast_ctx(device, enabled=use_bf16):
             if need_v4.any():
                 z_v4_sub = v4_teacher.policy_logits(ct[need_v4], cs[need_v4], cg[need_v4], cm[need_v4]).float()
                 z_v4 = torch.zeros((end - start, cm.shape[1]), dtype=torch.float32, device=device)

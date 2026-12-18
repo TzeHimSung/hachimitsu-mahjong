@@ -31,6 +31,18 @@ import torch.nn.functional as F
 from torch.distributions import Categorical
 from torch.utils.tensorboard import SummaryWriter
 
+from device_utils import (
+    add_device_arg,
+    configure_device,
+    default_bin_path,
+    get_device_name,
+    get_device_rng_state,
+    is_gpu_device,
+    select_device,
+    set_device_rng_state,
+    supports_bf16,
+    supports_cuda_graph,
+)
 from export_onnx import export_actor_onnx
 from live_v6_model import ConditionedHangzhouActor, FastBatchedLiveV6
 from model import (
@@ -292,7 +304,7 @@ def main():
     parser.add_argument("--c7-beta-e-init", type=float, default=0.02, help="Initial KL beta on E for v6-c7-adaptive")
     parser.add_argument("--c7-beta-l-init", type=float, default=0.15, help="Initial KL beta on L for v6-c7-adaptive")
     parser.add_argument("--v6-free-warmup", type=int, default=40, help="Actor update iterations over which v6-selective ordinary KL decays 0.002 -> 0.0")
-    parser.add_argument("--use-cuda-graph", action="store_true", help="Enable bucketed CUDA-Graph rollout + single H2D/D2H + deferred B=4096 critic")
+    parser.add_argument("--use-cuda-graph", "--use-gpu-graph", dest="use_cuda_graph", action="store_true", help="Enable fast GPU rollout (bucketed CUDA Graphs on NVIDIA CUDA, single-H2D/D2H eager BF16 on Intel XPU) + deferred B=4096 critic")
     parser.add_argument("--no-deferred-critic", action="store_true", help="Disable deferred post-rollout critic evaluation (for parity checks)")
     parser.add_argument("--freeze-eff-beta", action="store_true", help="Keep eff_beta_sh2/sh3 frozen at 0 (pure learned Schema v3 weights)")
     parser.add_argument("--gang-live-kl-start", type=float, default=0.0, help="Decaying KL(pi||pi_ctrl_or_live) on exact self-gang frames (mask[:,41:]) decaying to 0 at --gang-live-kl-end-iter")
@@ -317,8 +329,9 @@ def main():
     parser.add_argument("--match-val-weight", type=float, default=0.0, help="Weight on noisy multi-round match_head loss (0.0 keeps OracleCritic trunk 100%% focused on high-SNR round EV)")
     parser.add_argument("--ema-decay", type=float, default=0.992, help="EMA decay for smoothed evaluation Actor weights (0 disables)")
     parser.add_argument("--actor-lr-end", type=float, default=1.0e-5, help="Final Actor LR for cosine annealing")
-    parser.add_argument("--rlenv-bin", type=str, default="./bin/rlenv.exe")
-    parser.add_argument("--mathbench-bin", type=str, default="./bin/mathbench.exe")
+    parser.add_argument("--rlenv-bin", type=str, default=default_bin_path("rlenv"))
+    parser.add_argument("--mathbench-bin", type=str, default=default_bin_path("mathbench"))
+    add_device_arg(parser)
     parser.add_argument("--out-dir", type=str, default="./checkpoints/ppo")
     parser.add_argument("--log-dir", type=str, default="./runs/ppo")
     parser.add_argument("--envs", type=int, default=512)
@@ -363,13 +376,11 @@ def main():
 
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
-    if torch.cuda.is_available():
-        torch.set_float32_matmul_precision("high")
-        device = torch.device("cuda")
-        use_bf16 = True
-    else:
-        device = torch.device("cpu")
-        use_bf16 = False
+    device = select_device(args.device)
+    configure_device(device)
+    use_bf16 = supports_bf16(device)
+    use_cuda_graph = bool(args.use_cuda_graph and supports_cuda_graph(device))
+    print(f"[ppo] device={device} ({get_device_name(device)}) bf16={use_bf16} cuda_graph={use_cuda_graph}", flush=True)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -761,8 +772,10 @@ def main():
             ema_dealer_rho = float(resume_ckpt["ema_dealer_rho"])
         if "torch_rng_state" in resume_ckpt:
             torch.set_rng_state(resume_ckpt["torch_rng_state"])
-        if device.type == "cuda" and "cuda_rng_state" in resume_ckpt:
-            torch.cuda.set_rng_state(resume_ckpt["cuda_rng_state"], device)
+        if device.type == "cuda" and "cuda_rng_state" in resume_ckpt and resume_ckpt["cuda_rng_state"] is not None:
+            set_device_rng_state(device, resume_ckpt["cuda_rng_state"])
+        elif device.type == "xpu" and "xpu_rng_state" in resume_ckpt and resume_ckpt["xpu_rng_state"] is not None:
+            set_device_rng_state(device, resume_ckpt["xpu_rng_state"])
         if "np_rng_state" in resume_ckpt:
             rng.bit_generator.state = resume_ckpt["np_rng_state"]
     ent_draw_end = args.ent_draw if args.ent_draw_end < 0 else args.ent_draw_end
@@ -777,21 +790,21 @@ def main():
             pot[k] = d_cl + gamma_c * r_cl * pot[k - 1]
         return pot
 
-    # Fast CUDA-Graph / single-H2D-D2H rollout runners (enabled with --use-cuda-graph or --live-v6-ckpt).
-    use_fast_rollout = bool((args.use_cuda_graph or use_v6_live) and device.type == "cuda")
+    # Fast GPU single-H2D/D2H rollout runners (bucketed CUDA Graphs on CUDA; eager BF16 on XPU).
+    use_fast_rollout = bool((args.use_cuda_graph or use_v6_live) and is_gpu_device(device))
     use_deferred_critic = bool(use_fast_rollout and (not args.no_deferred_critic) and args.complete_match)
     cg_runners: Dict[int, CUDAGraphPolicyRunner] = {}
     live_v6_runner: CUDAGraphPolicyRunner | None = None
     s_tile = s_seq = s_glob = s_mask = s_actions = None
     if use_fast_rollout:
-        cg_pool = torch.cuda.graph_pool_handle() if args.use_cuda_graph else None
+        cg_pool = torch.cuda.graph_pool_handle() if use_cuda_graph else None
         bks = (16, 32, 64, 128, 256, 384, 512, 768)
         def _mk_run(nm, net, has_spec=False):
             tc_n = getattr(net, "tile_channels", TILE_CHANNELS_V3 if has_spec else TILE_CHANNELS)
             gd_n = getattr(net, "global_dim", GLOBAL_DIM_V3 if has_spec else GLOBAL_DIM)
             return CUDAGraphPolicyRunner(
                 nm, net, tc_n, gd_n, device, pool=cg_pool, buckets=bks,
-                use_bf16=use_bf16, has_spec=has_spec, enabled=args.use_cuda_graph,
+                use_bf16=use_bf16, has_spec=has_spec, enabled=use_cuda_graph,
             )
         cg_runners[0] = _mk_run("actor", actor)
         cg_runners[1] = _mk_run("v8_stu", v8_student)
@@ -815,7 +828,7 @@ def main():
         s_glob = torch.empty((n_envs, GLOBAL_DIM), dtype=torch.float32, device=device)
         s_mask = torch.empty((n_envs, NUM_ACTIONS), dtype=torch.uint8, device=device)
         s_actions = torch.zeros((n_envs,), dtype=torch.int32, device=device)
-        print(f"[ppo] fast_rollout=ON cuda_graph={args.use_cuda_graph} deferred_critic={use_deferred_critic} slots={sorted(cg_runners.keys())} live_v6={live_v6_runner is not None}", flush=True)
+        print(f"[ppo] fast_rollout=ON cuda_graph={use_cuda_graph} deferred_critic={use_deferred_critic} slots={sorted(cg_runners.keys())} live_v6={live_v6_runner is not None}", flush=True)
 
     critic_epochs = args.critic_epochs if args.critic_epochs > 0 else args.ppo_epochs
     actor_epochs = args.actor_epochs if args.actor_epochs > 0 else args.ppo_epochs
@@ -1697,10 +1710,10 @@ def main():
                 if league_mode not in ("v6", "v6-live"):
                     cur_hist_b_idx = pool.sample_index(rng)
                     hist_b.load_state_dict(pool.states[cur_hist_b_idx])
-                if use_fast_rollout and args.use_cuda_graph and 2 in cg_runners:
+                if use_fast_rollout and use_cuda_graph and 2 in cg_runners:
                     cg_runners[2].check_param_ptrs()
 
-            if use_fast_rollout and args.use_cuda_graph and update_actor and not checked_cg_ptrs:
+            if use_fast_rollout and use_cuda_graph and update_actor and not checked_cg_ptrs:
                 cg_runners[0].check_param_ptrs()
                 cg_runners[4].check_param_ptrs()
                 checked_cg_ptrs = True
@@ -1787,7 +1800,8 @@ def main():
                     "c7_beta_e": c7_beta_e,
                     "c7_beta_l": c7_beta_l,
                     "torch_rng_state": torch.get_rng_state(),
-                    "cuda_rng_state": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+                    "cuda_rng_state": get_device_rng_state(device) if device.type == "cuda" else None,
+                    "xpu_rng_state": get_device_rng_state(device) if device.type == "xpu" else None,
                     "np_rng_state": rng.bit_generator.state,
                     "model_cfg": model_cfg,
                     "actor": actor.state_dict(),

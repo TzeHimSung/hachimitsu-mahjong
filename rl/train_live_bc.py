@@ -20,6 +20,15 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from device_utils import (
+    add_device_arg,
+    autocast_ctx,
+    configure_device,
+    default_bin_path,
+    get_device_name,
+    select_device,
+    supports_bf16,
+)
 from export_onnx import export_actor_onnx
 from model import (
     FEATURE_SCHEMA_VERSION,
@@ -94,7 +103,7 @@ def compute_bc_loss(
             glob_in = glob.clone()
             glob_in[drop_resp, 76:96] = 0.0
 
-    with torch.amp.autocast(device_type=tile.device.type, dtype=torch.bfloat16, enabled=use_bf16):
+    with autocast_ctx(tile.device, enabled=use_bf16):
         logits, aux = actor(tile_in, seq, glob_in, mask)
         with torch.no_grad():
             ref_logits = ref_actor.policy_logits(tile, seq, glob, mask)
@@ -252,7 +261,7 @@ def evaluate_v3_ablation(actor: HangzhouActor, client: ShardServerClient, device
         t0[:, 80:, :] = 0.0
         g0 = g.clone()
         g0[:, 96:] = 0.0
-        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+        with autocast_ctx(device, enabled=use_bf16):
             lo = actor.policy_logits(t, s, g, m).float()
             lz = actor.policy_logits(t0, s, g0, m).float()
         nll_orig += float(F.cross_entropy(lo, a, reduction="sum").item())
@@ -279,7 +288,8 @@ def main():
     parser.add_argument("--data-dir", type=str, default="./data/live_top_430")
     parser.add_argument("--init-ckpt", type=str, default="./checkpoints/stage1_15k/stage1_best.pt")
     parser.add_argument("--init-use-ema", action="store_true")
-    parser.add_argument("--rldata-bin", type=str, default="./bin/rldata.exe")
+    parser.add_argument("--rldata-bin", type=str, default=default_bin_path("rldata"))
+    add_device_arg(parser)
     parser.add_argument("--out-dir", type=str, default="./checkpoints/live_top_bc")
     parser.add_argument("--profile", type=str, default="legacy", choices=["legacy", "v5-shared", "v5-specialist"])
     parser.add_argument("--epochs", type=int, default=14)
@@ -298,10 +308,9 @@ def main():
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_bf16 = device.type == "cuda"
-    if use_bf16:
-        torch.set_float32_matmul_precision("high")
+    device = select_device(args.device)
+    configure_device(device)
+    use_bf16 = supports_bf16(device)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -339,7 +348,7 @@ def main():
     adapter_lr = args.adapter_lr if args.adapter_lr > 0 else args.lr
     shortcut_lr = args.shortcut_lr if args.shortcut_lr > 0 else args.lr
     print(
-        f"[live_bc] profile={args.profile} device={device} params={count_parameters(actor):,} "
+        f"[live_bc] profile={args.profile} device={device} ({get_device_name(device)}) bf16={use_bf16} params={count_parameters(actor):,} "
         f"init={args.init_ckpt} lr=({args.lr:.1e}/{adapter_lr:.1e}/{shortcut_lr:.1e}) "
         f"freeze_ep={args.freeze_legacy_epochs} kl={args.ref_kl_weight}",
         flush=True,

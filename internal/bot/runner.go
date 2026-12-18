@@ -60,10 +60,21 @@ func (r *Runner) SetStrategy(strategy string) error {
 // SetRLModel loads and validates an ONNX Actor model into a process-wide
 // thread-safe ONNX Runtime session shared across all concurrent room tables.
 func (r *Runner) SetRLModel(path string) error {
+	return r.SetRLModelWithOptions(path, rlinfer.Options{IntraOpThreads: 1, InterOpThreads: 1})
+}
+
+// SetRLModelWithOptions loads an ONNX Actor model with custom ORT options (e.g. Execution Provider).
+func (r *Runner) SetRLModelWithOptions(path string, opts rlinfer.Options) error {
 	if path == "" {
 		return errors.New("rl model path is empty")
 	}
-	eng, err := rlinfer.NewEngine(path, rlinfer.Options{IntraOpThreads: 1, InterOpThreads: 1})
+	if opts.IntraOpThreads <= 0 {
+		opts.IntraOpThreads = 1
+	}
+	if opts.InterOpThreads <= 0 {
+		opts.InterOpThreads = 1
+	}
+	eng, err := rlinfer.NewEngine(path, opts)
 	if err != nil {
 		return err
 	}

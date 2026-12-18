@@ -16,6 +16,7 @@ import argparse
 import gc
 import json
 import mmap
+import os
 import socket
 import struct
 import subprocess
@@ -27,6 +28,16 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 
+from device_utils import (
+    add_device_arg,
+    configure_device,
+    default_bin_path,
+    empty_device_cache,
+    get_device_name,
+    select_device,
+    supports_bf16,
+    supports_cuda_graph,
+)
 from live_v6_model import ConditionedHangzhouActor, FastBatchedLiveV6
 from model import (
     GLOBAL_DIM,
@@ -40,6 +51,7 @@ from model import (
     TILE_CHANNELS_V3,
     load_actor_compat,
 )
+from shm_bridge import open_shm_mmap
 from v6_rollout import CUDAGraphPolicyRunner
 
 
@@ -74,14 +86,15 @@ def run_arm(
     workers: int,
     use_bf16: bool,
     tag: str,
+    device: torch.device,
 ) -> Dict[str, float]:
-    device = torch.device("cuda")
-    pool = torch.cuda.graph_pool_handle()
+    use_cg = supports_cuda_graph(device)
+    pool = torch.cuda.graph_pool_handle() if use_cg else None
     bks = (16, 32, 64, 128, 256, 384, 512, 768, 1024, 1280, 1536, 1792, 2048)
 
-    r_early = CUDAGraphPolicyRunner("early", early_net, early_net.tile_channels, early_net.global_dim, device, pool=pool, buckets=bks, use_bf16=use_bf16, enabled=True)
-    r_late = None if (late_net is None or late_net is early_net) else CUDAGraphPolicyRunner("late", late_net, late_net.tile_channels, late_net.global_dim, device, pool=pool, buckets=bks, use_bf16=use_bf16, enabled=True)
-    r_lv6 = CUDAGraphPolicyRunner("lv6", lv6, TILE_CHANNELS_V3, GLOBAL_DIM_V3, device, pool=pool, buckets=bks, use_bf16=use_bf16, has_spec=True, enabled=True)
+    r_early = CUDAGraphPolicyRunner("early", early_net, early_net.tile_channels, early_net.global_dim, device, pool=pool, buckets=bks, use_bf16=use_bf16, enabled=use_cg)
+    r_late = None if (late_net is None or late_net is early_net) else CUDAGraphPolicyRunner("late", late_net, late_net.tile_channels, late_net.global_dim, device, pool=pool, buckets=bks, use_bf16=use_bf16, enabled=use_cg)
+    r_lv6 = CUDAGraphPolicyRunner("lv6", lv6, TILE_CHANNELS_V3, GLOBAL_DIM_V3, device, pool=pool, buckets=bks, use_bf16=use_bf16, has_spec=True, enabled=use_cg)
 
     cmd = [
         str(Path(bin_path).resolve()),
@@ -101,7 +114,7 @@ def run_arm(
     tc = int(info["tc"])
     gd = int(info["gd"])
     o = info["offsets"]
-    mm = mmap.mmap(-1, int(info["bytes"]), tagname=str(info["shm"]), access=mmap.ACCESS_WRITE)
+    mm, shm_fd = open_shm_mmap(str(info["shm"]), int(info["bytes"]), write=True)
     sock = socket.create_connection(("127.0.0.1", int(info["port"])), timeout=600.0)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     rfile = sock.makefile("r", encoding="utf-8", newline="\n")
@@ -206,9 +219,14 @@ def run_arm(
             mm.close()
         except BufferError:
             pass
+        if shm_fd is not None:
+            try:
+                os.close(shm_fd)
+            except Exception:
+                pass
         proc.wait(timeout=60)
         del r_early, r_late, r_lv6, g_tile, g_seq, g_glob, g_mask, g_act
-        torch.cuda.empty_cache()
+        empty_device_cache(device)
 
     el = time.perf_counter() - t0
     return {
@@ -269,7 +287,8 @@ def summarize_paired(name: str, a: Tuple[np.ndarray, ...], b: Tuple[np.ndarray, 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default="./bin/gpueval.exe")
+    ap.add_argument("--bin", default=default_bin_path("gpueval"))
+    add_device_arg(ap)
     ap.add_argument("--live-v6-ckpt", default="./checkpoints/live_v6/live_v6_shared.pt")
     ap.add_argument("--mode", choices=["factorial", "compare", "ab"], required=True)
     ap.add_argument("--base-ckpt", required=True, help="Reference v5.1 checkpoint (J00 / J0)")
@@ -289,9 +308,10 @@ def main():
     ap.add_argument("--out-dir", required=True)
     args = ap.parse_args()
 
-    device = torch.device("cuda")
-    torch.set_float32_matmul_precision("high")
-    use_bf16 = not args.fp32
+    device = select_device(args.device)
+    configure_device(device)
+    use_bf16 = (not args.fp32) and supports_bf16(device)
+    print(f"[gpueval] device={device} ({get_device_name(device)}) bf16={use_bf16} cuda_graph={supports_cuda_graph(device)}", flush=True)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -336,7 +356,7 @@ def main():
         ob = out_dir / f"{tag}_s{args.seed}_G{args.room_blocks}.bin"
         st_p = out_dir / f"{tag}_s{args.seed}_G{args.room_blocks}.stats.json"
         if not ob.is_file():
-            st = run_arm(args.bin, ne, nl, lv6, args.room_blocks, args.seed, args.schema, args.lineup, ob, args.envs, args.workers, use_bf16, tag)
+            st = run_arm(args.bin, ne, nl, lv6, args.room_blocks, args.seed, args.schema, args.lineup, ob, args.envs, args.workers, use_bf16, tag, device)
             st_p.write_text(json.dumps(st, indent=2), encoding="utf-8")
             arm_stats[tag] = st
         else:

@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !linux && !darwin
 
 package rlshm
 
@@ -7,7 +7,7 @@ import "errors"
 type Region struct{}
 
 func Create(name string, size int) (*Region, error) {
-	return nil, errors.New("rlshm: shared memory bridge is only implemented on windows")
+	return nil, errors.New("rlshm: shared memory bridge is only implemented on windows, linux, and darwin")
 }
 
 func (r *Region) Name() string               { return "" }

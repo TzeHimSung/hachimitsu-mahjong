@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,14 +59,23 @@ const (
 	idxSessionGetModelMetadata     = 111
 	idxLookupCustomMetadataMap     = 116
 	idxReleaseModelMetadata        = 118
-	ortTableMinEntries             = 128
+	idxGetAvailableProviders       = 125
+	idxReleaseAvailableProviders   = 126
+	idxAppendEPCUDA2               = 204
+	idxCreateCUDAOpts              = 205
+	idxUpdateCUDAOpts              = 206
+	idxReleaseCUDAOpts             = 208
+	idxAppendEPGeneric             = 216
+	idxAppendEPOpenVINO2           = 275
+	ortTableMinEntries             = 276
 )
 
 type ortAPI struct {
-	dll      *syscall.LazyDLL
-	dllPath  string
-	version  string
-	fnTable  []uintptr
+	dll       *syscall.LazyDLL
+	dllPath   string
+	version   string
+	fnTable   []uintptr
+	providers []string
 }
 
 var (
@@ -80,15 +90,21 @@ var (
 
 func findORTDLL() (string, error) {
 	candidates := []string{}
-	if p := strings.TrimSpace(os.Getenv("HACHIMITSU_ORT_DLL")); p != "" {
-		candidates = append(candidates, p)
+	for _, envKey := range []string{"HACHIMITSU_ORT_LIB", "HACHIMITSU_ORT_DLL"} {
+		if p := strings.TrimSpace(os.Getenv(envKey)); p != "" {
+			candidates = append(candidates, p)
+		}
 	}
 	if exe, err := os.Executable(); err == nil {
 		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "onnxruntime.dll"))
 	}
 	candidates = append(candidates,
 		filepath.Join("bin", "onnxruntime.dll"),
+		filepath.Join(".conda", "Lib", "site-packages", "onnxruntime", "capi", "onnxruntime.dll"),
 	)
+	if condaPrefix := strings.TrimSpace(os.Getenv("CONDA_PREFIX")); condaPrefix != "" {
+		candidates = append(candidates, filepath.Join(condaPrefix, "Lib", "site-packages", "onnxruntime", "capi", "onnxruntime.dll"))
+	}
 	if home, err := os.UserHomeDir(); err == nil {
 		for _, base := range []string{"miniconda3", "anaconda3"} {
 			glob := filepath.Join(home, base, "envs", "*", "Lib", "site-packages", "onnxruntime", "capi", "onnxruntime.dll")
@@ -151,12 +167,32 @@ func loadORT() (*ortAPI, error) {
 			return
 		}
 		fnTable := unsafe.Slice((*uintptr)(cptr(apiPtr)), ortTableMinEntries)
-		sharedORT = &ortAPI{
+		api := &ortAPI{
 			dll:     dll,
 			dllPath: dllPath,
 			version: verStr,
 			fnTable: fnTable,
 		}
+		var provsPtr uintptr
+		var provLen int32
+		st, _, _ := syscall.SyscallN(
+			fnTable[idxGetAvailableProviders],
+			uintptr(unsafe.Pointer(&provsPtr)),
+			uintptr(unsafe.Pointer(&provLen)),
+		)
+		if st == 0 && provsPtr != 0 && provLen > 0 {
+			ptrs := unsafe.Slice((*uintptr)(cptr(provsPtr)), int(provLen))
+			for _, p := range ptrs {
+				if s := readCString(p); s != "" {
+					api.providers = append(api.providers, s)
+				}
+			}
+			stRel, _, _ := syscall.SyscallN(fnTable[idxReleaseAvailableProviders], provsPtr, uintptr(provLen))
+			_ = api.checkStatus(stRel, "ReleaseAvailableProviders")
+		} else if st != 0 {
+			_ = api.checkStatus(st, "GetAvailableProviders")
+		}
+		sharedORT = api
 	})
 	return sharedORT, sharedErr
 }
@@ -204,22 +240,147 @@ func ensureSharedEnv(api *ortAPI) (uintptr, uintptr, error) {
 	return sharedEnv, sharedMem, sharedEnvE
 }
 
-// Options configures an ONNX Runtime inference Engine.
-type Options struct {
-	IntraOpThreads int // default 1 (ideal for 10 concurrent tables on multi-core CPU)
-	InterOpThreads int // default 1
-	SkipSchemaCheck bool
+func (a *ortAPI) hasProvider(name string) bool {
+	return slices.Contains(a.providers, name)
+}
+
+func makeCStringArrays(kv [][2]string) ([][]byte, []uintptr, [][]byte, []uintptr) {
+	kBufs := make([][]byte, len(kv))
+	kPtrs := make([]uintptr, len(kv))
+	vBufs := make([][]byte, len(kv))
+	vPtrs := make([]uintptr, len(kv))
+	for i, pair := range kv {
+		kBufs[i] = cstr(pair[0])
+		kPtrs[i] = uintptr(unsafe.Pointer(&kBufs[i][0]))
+		vBufs[i] = cstr(pair[1])
+		vPtrs[i] = uintptr(unsafe.Pointer(&vBufs[i][0]))
+	}
+	return kBufs, kPtrs, vBufs, vPtrs
+}
+
+func configureExecutionProvider(api *ortAPI, sessOpts uintptr, opts Options, intra int) (string, error) {
+	req := resolveProvider(opts)
+	if err := ValidateProvider(req); err != nil {
+		return "", err
+	}
+
+	tryOpenVINO := func(devType string) (string, error) {
+		if !api.hasProvider("OpenVINOExecutionProvider") {
+			return "", fmt.Errorf("rlinfer: OpenVINOExecutionProvider not available (available: %v)", api.providers)
+		}
+		kv := [][2]string{
+			{"device_type", devType},
+			{"precision", "FP32"},
+			{"cache_dir", defaultOpenVINOCacheDir(opts.CacheDir)},
+			{"num_of_threads", strconv.Itoa(intra)},
+			{"enable_opencl_throttling", "false"},
+		}
+		kBufs, kPtrs, vBufs, vPtrs := makeCStringArrays(kv)
+		var st uintptr
+		if api.fnTable[idxAppendEPOpenVINO2] != 0 {
+			st, _, _ = syscall.SyscallN(
+				api.fnTable[idxAppendEPOpenVINO2],
+				sessOpts,
+				uintptr(unsafe.Pointer(&kPtrs[0])),
+				uintptr(unsafe.Pointer(&vPtrs[0])),
+				uintptr(len(kv)),
+			)
+		} else {
+			epName := cstr("OpenVINO")
+			st, _, _ = syscall.SyscallN(
+				api.fnTable[idxAppendEPGeneric],
+				sessOpts,
+				uintptr(unsafe.Pointer(&epName[0])),
+				uintptr(unsafe.Pointer(&kPtrs[0])),
+				uintptr(unsafe.Pointer(&vPtrs[0])),
+				uintptr(len(kv)),
+			)
+			runtime.KeepAlive(epName)
+		}
+		runtime.KeepAlive(kBufs)
+		runtime.KeepAlive(vBufs)
+		runtime.KeepAlive(kPtrs)
+		runtime.KeepAlive(vPtrs)
+		if err := api.checkStatus(st, "AppendExecutionProvider_OpenVINO_V2("+devType+")"); err != nil {
+			return "", err
+		}
+		return "OpenVINO:" + devType, nil
+	}
+
+	tryCUDA := func() (string, error) {
+		if !api.hasProvider("CUDAExecutionProvider") {
+			return "", fmt.Errorf("rlinfer: CUDAExecutionProvider not available (available: %v)", api.providers)
+		}
+		var cuOpts uintptr
+		st, _, _ := syscall.SyscallN(api.fnTable[idxCreateCUDAOpts], uintptr(unsafe.Pointer(&cuOpts)))
+		if err := api.checkStatus(st, "CreateCUDAProviderOptions"); err != nil {
+			return "", err
+		}
+		defer syscall.SyscallN(api.fnTable[idxReleaseCUDAOpts], cuOpts)
+		kv := [][2]string{{"device_id", strconv.Itoa(max(0, opts.DeviceID))}}
+		kBufs, kPtrs, vBufs, vPtrs := makeCStringArrays(kv)
+		st, _, _ = syscall.SyscallN(
+			api.fnTable[idxUpdateCUDAOpts],
+			cuOpts,
+			uintptr(unsafe.Pointer(&kPtrs[0])),
+			uintptr(unsafe.Pointer(&vPtrs[0])),
+			uintptr(len(kv)),
+		)
+		runtime.KeepAlive(kBufs)
+		runtime.KeepAlive(vBufs)
+		runtime.KeepAlive(kPtrs)
+		runtime.KeepAlive(vPtrs)
+		if err := api.checkStatus(st, "UpdateCUDAProviderOptions"); err != nil {
+			return "", err
+		}
+		st, _, _ = syscall.SyscallN(api.fnTable[idxAppendEPCUDA2], sessOpts, cuOpts)
+		if err := api.checkStatus(st, "AppendExecutionProvider_CUDA_V2"); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("CUDA:%d", max(0, opts.DeviceID)), nil
+	}
+
+	ovGPUDev := "GPU"
+	if opts.DeviceID > 0 {
+		ovGPUDev = fmt.Sprintf("GPU.%d", opts.DeviceID)
+	}
+
+	switch req {
+	case "cpu":
+		return "CPU", nil
+	case "openvino", "openvino-gpu":
+		return tryOpenVINO(ovGPUDev)
+	case "openvino-cpu":
+		return tryOpenVINO("CPU")
+	case "cuda":
+		return tryCUDA()
+	case "auto":
+		if api.hasProvider("OpenVINOExecutionProvider") {
+			if p, err := tryOpenVINO(ovGPUDev); err == nil {
+				return p, nil
+			}
+		}
+		if api.hasProvider("CUDAExecutionProvider") {
+			if p, err := tryCUDA(); err == nil {
+				return p, nil
+			}
+		}
+		return "CPU", nil
+	default:
+		return "CPU", nil
+	}
 }
 
 // Engine holds a thread-safe ONNX Runtime OrtSession for HangzhouActor.
 // Multiple goroutines (e.g. 10 parallel tables in a live room) may call
 // Decide / EvalRaw concurrently with zero external locking.
 type Engine struct {
-	api       *ortAPI
-	session   uintptr
-	memInfo   uintptr
+	api          *ortAPI
+	session      uintptr
+	memInfo      uintptr
 	modelPath    string
 	modelID      string
+	provider     string
 	schemaVer    int
 	tileChannels int
 	globalDim    int
@@ -294,6 +455,11 @@ func NewEngine(modelPath string, opts Options) (*Engine, error) {
 		return nil, err
 	}
 
+	providerName, err := configureExecutionProvider(api, sessOpts, opts, intra)
+	if err != nil {
+		return nil, err
+	}
+
 	pathUTF16, err := syscall.UTF16PtrFromString(absPath)
 	if err != nil {
 		return nil, err
@@ -308,7 +474,28 @@ func NewEngine(modelPath string, opts Options) (*Engine, error) {
 	)
 	runtime.KeepAlive(pathUTF16)
 	if err := api.checkStatus(st, "CreateSession"); err != nil {
-		return nil, err
+		if resolveProvider(opts) == "auto" && providerName != "CPU" {
+			var cpuOpts uintptr
+			if st2, _, _ := syscall.SyscallN(api.fnTable[idxCreateSessionOptions], uintptr(unsafe.Pointer(&cpuOpts))); st2 == 0 {
+				defer syscall.SyscallN(api.fnTable[idxReleaseSessionOptions], cpuOpts)
+				_, _, _ = syscall.SyscallN(api.fnTable[idxSetIntraOpNumThreads], cpuOpts, uintptr(intra))
+				_, _, _ = syscall.SyscallN(api.fnTable[idxSetInterOpNumThreads], cpuOpts, uintptr(inter))
+				_, _, _ = syscall.SyscallN(api.fnTable[idxSetGraphOptLevel], cpuOpts, uintptr(ortEnableAll))
+				st3, _, _ := syscall.SyscallN(api.fnTable[idxCreateSession], env, uintptr(unsafe.Pointer(pathUTF16)), cpuOpts, uintptr(unsafe.Pointer(&session)))
+				runtime.KeepAlive(pathUTF16)
+				if st3 == 0 {
+					providerName = "CPU"
+				} else {
+					_ = api.checkStatus(st3, "CreateSession(CPU fallback)")
+					return nil, err
+				}
+			} else {
+				_ = api.checkStatus(st2, "CreateSessionOptions(CPU fallback)")
+				return nil, err
+			}
+		} else {
+			return nil, err
+		}
 	}
 
 	eng := &Engine{
@@ -316,6 +503,7 @@ func NewEngine(modelPath string, opts Options) (*Engine, error) {
 		session:    session,
 		memInfo:    memInfo,
 		modelPath:  absPath,
+		provider:   providerName,
 		inNameTile: cstr("tile"),
 		inNameSeq:  cstr("seq"),
 		inNameGlob: cstr("glob"),
@@ -402,20 +590,6 @@ func (e *Engine) readAndVerifyMetadata(skipCheck bool) error {
 		}
 		e.schemaVer = v
 	}
-	// Explicit multi-schema registry supporting v1 (72,96), v2 (80,96), and v3 (96,152)
-	// so RL v1..v5.1 and LiveV6 ONNX models can all coexist in mathbench and slice audits.
-	schemaDims := func(ver int) (tc int, gd int, ok bool) {
-		switch ver {
-		case rlfeat.FeatureSchemaV1:
-			return rlfeat.TileChannelsV1, rlfeat.GlobalDimV1, true
-		case rlfeat.FeatureSchemaV2:
-			return rlfeat.TileChannelsV2, rlfeat.GlobalDimV2, true
-		case rlfeat.FeatureSchemaVersion:
-			return rlfeat.TileChannels, rlfeat.GlobalDim, true
-		default:
-			return 0, 0, false
-		}
-	}
 
 	if !skipCheck {
 		tc, gd, ok := schemaDims(e.schemaVer)
@@ -463,6 +637,9 @@ func (e *Engine) readAndVerifyMetadata(skipCheck bool) error {
 // SchemaVersion returns the loaded ONNX model's feature schema version (1, 2, or 3).
 func (e *Engine) SchemaVersion() int { return e.schemaVer }
 
+// Provider returns the active ONNX Runtime execution provider (e.g. "CPU", "OpenVINO:GPU", "CUDA:0").
+func (e *Engine) Provider() string { return e.provider }
+
 // TileChannels returns the expected input tile channels (72 for v1, 80 for v2, 96 for v3).
 func (e *Engine) TileChannels() int {
 	if e.tileChannels > 0 {
@@ -481,8 +658,8 @@ func (e *Engine) GlobalDim() int {
 
 // Summary returns a concise description of the loaded ONNX model and ORT runtime.
 func (e *Engine) Summary() string {
-	return fmt.Sprintf("ORT %s | model=%s (id=%s schema=v%d %dch/%dg)",
-		e.api.version, filepath.Base(e.modelPath), e.modelID, e.schemaVer, e.TileChannels(), e.GlobalDim())
+	return fmt.Sprintf("ORT %s [%s] | model=%s (id=%s schema=v%d %dch/%dg)",
+		e.api.version, e.provider, filepath.Base(e.modelPath), e.modelID, e.schemaVer, e.TileChannels(), e.GlobalDim())
 }
 
 // Close releases the ONNX Runtime session. Safe to call multiple times.

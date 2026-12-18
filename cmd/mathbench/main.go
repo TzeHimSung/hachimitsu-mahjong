@@ -488,9 +488,10 @@ func main() {
 	seed := flag.Uint64("seed", 2026120501, "base deterministic seed")
 	workers := flag.Int("workers", runtime.GOMAXPROCS(0), "CPU worker goroutines")
 	ycbk := flag.Bool("youcaibikao", false, "enable 有财必考 rule variant")
-	useGPU := flag.Bool("gpu", false, "run on CUDA GPU via internal/mathai/gpubench")
-	gpuDevice := flag.Int("gpu-device", 0, "CUDA device ordinal")
+	useGPU := flag.Bool("gpu", false, "run on GPU (NVIDIA CUDA or Intel SYCL/Level-Zero) via internal/mathai/gpubench")
+	gpuDevice := flag.Int("gpu-device", 0, "GPU device ordinal")
 	gpuBatch := flag.Int("gpu-batch", 0, "seeds per GPU kernel chunk (0 = auto)")
+	ortProvider := flag.String("ort-provider", "", "ONNX Runtime execution provider for -candidate-onnx/-baseline-onnx (cpu, auto, openvino, openvino-gpu, openvino-cpu, cuda)")
 	shuffleSeats := flag.Bool("shuffle-seats", true, "deterministically reshuffle relative opponent order and candidate seat per table inside 10-table 1v3 rooms")
 	flag.Parse()
 
@@ -581,7 +582,7 @@ func main() {
 		var newA func() mathai.Player
 		var labelA string
 		if pth := strings.TrimSpace(*candONNX); pth != "" {
-			pl, cleanup, err := loadONNXPlayer(pth)
+			pl, cleanup, err := loadONNXPlayer(pth, *ortProvider)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "load -candidate-onnx failed: %v\n", err)
 				os.Exit(2)
@@ -597,7 +598,7 @@ func main() {
 		var newB func() mathai.Player
 		var labelB string
 		if pth := strings.TrimSpace(*baseONNX); pth != "" {
-			pl, cleanup, err := loadONNXPlayer(pth)
+			pl, cleanup, err := loadONNXPlayer(pth, *ortProvider)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "load -baseline-onnx failed: %v\n", err)
 				os.Exit(2)
@@ -628,7 +629,7 @@ func main() {
 	case "1v3":
 		var candPlayer mathai.Player
 		if pth := strings.TrimSpace(*candONNX); pth != "" {
-			pl, cleanup, err := loadONNXPlayer(pth)
+			pl, cleanup, err := loadONNXPlayer(pth, *ortProvider)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "load -candidate-onnx failed: %v\n", err)
 				os.Exit(2)
@@ -654,7 +655,7 @@ func main() {
 		for i, raw := range parts {
 			name := strings.TrimSpace(raw)
 			if strings.HasSuffix(strings.ToLower(name), ".onnx") {
-				pl, cl, err := loadONNXPlayer(name)
+				pl, cl, err := loadONNXPlayer(name, *ortProvider)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "load 1v3 onnx opponent %q failed: %v\n", name, err)
 					os.Exit(2)

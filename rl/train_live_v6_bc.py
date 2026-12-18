@@ -19,6 +19,15 @@ import onnxruntime as ort
 import torch
 import torch.nn.functional as F
 
+from device_utils import (
+    add_device_arg,
+    autocast_ctx,
+    configure_device,
+    default_bin_path,
+    get_device_name,
+    select_device,
+    supports_bf16,
+)
 from export_onnx import export_actor_onnx
 from live_v6_model import (
     ConditionedHangzhouActor,
@@ -235,7 +244,7 @@ def eval_model_on_data(
             cb = cb + eo[0].unsqueeze(0)
             rb = rb + eo[1].unsqueeze(0)
             tb = tb + eo[2].unsqueeze(0)
-        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+        with autocast_ctx(device, enabled=supports_bf16(device)):
             logits = cond.actor.policy_logits(b["tile"], b["seq"], b["glob"], b["mask"], ctx_bias=cb, resp_bias=rb, tile_bias=tb)
         lf = logits.float()
         update_cal(tot, lf, b["tile"], b["glob"], b["mask"], b["action"])
@@ -289,7 +298,7 @@ def fit_foldable_adapter(
             for pg in opt.param_groups:
                 pg["lr"] = lr * (0.05 + 0.95 * 0.5 * (1.0 + np.cos(np.pi * frac)))
             opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            with autocast_ctx(device, enabled=supports_bf16(device)):
                 logits = cond.actor.policy_logits(b["tile"], b["seq"], b["glob"], b["mask"], ctx_bias=cb, resp_bias=rb, tile_bias=tb)
             ce_per = F.cross_entropy(logits.float(), b["action"], reduction="none")
             if use_weights:
@@ -346,7 +355,8 @@ def main():
     ap = argparse.ArgumentParser(description="Train LiveV6 shared UID/era-conditioned BC suite")
     ap.add_argument("--data-dir", default="./data/live_v6")
     ap.add_argument("--init-ckpt", default="./checkpoints/champion/rl_champion_v51.pt")
-    ap.add_argument("--rldata-bin", default="./bin/rldata.exe")
+    ap.add_argument("--rldata-bin", default=default_bin_path("rldata"))
+    add_device_arg(ap)
     ap.add_argument("--out-dir", default="./checkpoints/live_v6")
     ap.add_argument("--epochs", type=int, default=8)
     ap.add_argument("--batch-size", type=int, default=1024)
@@ -363,9 +373,10 @@ def main():
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if device.type == "cuda":
-        torch.set_float32_matmul_precision("high")
+    device = select_device(args.device)
+    configure_device(device)
+    use_bf16 = supports_bf16(device)
+    print(f"[live_v6] device={device} ({get_device_name(device)}) bf16={use_bf16}", flush=True)
 
     out_dir = Path(args.out_dir)
     onnx_dir = out_dir / "onnx"
@@ -466,7 +477,7 @@ def main():
             wn = w / w.mean().clamp_min(1e-6)
 
             opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            with autocast_ctx(device, enabled=use_bf16):
                 logits, aux = cond(b["tile"], b["seq"], b["glob"], b["mask"], b["spec_id"], b["era_id"])
                 with torch.no_grad():
                     ref_l = ref_actor.policy_logits(b["tile"], b["seq"], b["glob"], b["mask"])

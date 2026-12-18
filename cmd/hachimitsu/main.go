@@ -14,13 +14,14 @@ import (
 
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/bot"
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/platform"
+	"github.com/TzeHimSung/hachimitsu-mahjong/internal/rlinfer"
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/routecheck"
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/timing"
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/timingreport"
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/version"
 )
 
-const usage = "Usage: hachimitsu check [--route env|direct | --compare-routes] [--trace-dir DIR]\n       hachimitsu test-room [--strategy math|rl|tsumogiri] [--model FILE] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu match-once [--strategy math|rl|tsumogiri] [--model FILE] [--rooms N] [--target-elo N] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu timing-report --trace-dir DIR [--replay FILE | --replay-dir DIR] [--budget-config FILE] [--budget-csv FILE]\n       hachimitsu version | --version\nDefaults: strategy=" + bot.DefaultStrategy + ", rooms=1, target-elo=0 (off), route=env. Set MAJIANG_TOKEN for player commands only. Only match-once enters public matchmaking. For either room command, Ctrl+C finishes the admitted room and archives configured replays; press twice to cancel."
+const usage = "Usage: hachimitsu check [--route env|direct | --compare-routes] [--trace-dir DIR]\n       hachimitsu test-room [--strategy math|rl|tsumogiri] [--model FILE] [--ort-provider cpu|auto|openvino|openvino-gpu|openvino-cpu|cuda] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu match-once [--strategy math|rl|tsumogiri] [--model FILE] [--ort-provider cpu|auto|openvino|openvino-gpu|openvino-cpu|cuda] [--rooms N] [--target-elo N] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu timing-report --trace-dir DIR [--replay FILE | --replay-dir DIR] [--budget-config FILE] [--budget-csv FILE]\n       hachimitsu version | --version\nDefaults: strategy=" + bot.DefaultStrategy + ", rooms=1, target-elo=0 (off), route=env, ort-provider=cpu (or HACHIMITSU_ORT_PROVIDER). Set MAJIANG_TOKEN for player commands only. Only match-once enters public matchmaking. For either room command, Ctrl+C finishes the admitted room and archives configured replays; press twice to cancel."
 
 const origin = "https://www.aihangma.com"
 
@@ -55,6 +56,7 @@ func runWithSignals(ctx context.Context, endpoint string, args []string, token s
 	route := "env"
 	strategy := bot.DefaultStrategy
 	modelPath := ""
+	ortProvider := ""
 	replayDir := ""
 	rooms := 1
 	targetELO := 0
@@ -71,6 +73,7 @@ func runWithSignals(ctx context.Context, endpoint string, args []string, token s
 		} else {
 			fs.StringVar(&strategy, "strategy", bot.DefaultStrategy, "decision strategy (math, rl, or tsumogiri)")
 			fs.StringVar(&modelPath, "model", "", "path to Actor ONNX model (required when --strategy rl)")
+			fs.StringVar(&ortProvider, "ort-provider", "", "ONNX Runtime execution provider (cpu, auto, openvino, openvino-gpu, openvino-cpu, cuda)")
 			fs.StringVar(&replayDir, "replay-dir", "", "save post-room replay event logs into directory")
 			if args[0] == "match-once" {
 				fs.IntVar(&rooms, "rooms", 1, "number of sequential public match rooms to play")
@@ -92,6 +95,7 @@ func runWithSignals(ctx context.Context, endpoint string, args []string, token s
 		(strategy != bot.StrategyMath && strategy != bot.StrategyRL && strategy != bot.StrategyTsumogiri) ||
 		(roomCommand(args[0]) && strategy == bot.StrategyRL && strings.TrimSpace(modelPath) == "") ||
 		(roomCommand(args[0]) && strategy != bot.StrategyRL && strings.TrimSpace(modelPath) != "") ||
+		rlinfer.ValidateProvider(ortProvider) != nil ||
 		rooms < 1 || targetELO < 0 || compare && routeSet {
 		fmt.Fprintln(out, usage)
 		return 2
@@ -145,7 +149,11 @@ func runWithSignals(ctx context.Context, endpoint string, args []string, token s
 	if args[0] == "test-room" || args[0] == "match-once" {
 		err = runner.SetStrategy(strategy)
 		if err == nil && strategy == bot.StrategyRL {
-			err = runner.SetRLModel(strings.TrimSpace(modelPath))
+			err = runner.SetRLModelWithOptions(strings.TrimSpace(modelPath), rlinfer.Options{
+				IntraOpThreads: 1,
+				InterOpThreads: 1,
+				Provider:       strings.TrimSpace(ortProvider),
+			})
 		}
 		runner.SetReplayDir(replayDir)
 	}

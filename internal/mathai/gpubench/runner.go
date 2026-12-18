@@ -181,7 +181,7 @@ func (s SummarySelfPlay) RoundsPerSec() float64 {
 func (s SummarySelfPlay) FormatReport() string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "\n================================================================================\n")
-	fmt.Fprintf(&sb, " [CUDA GPU Self-Play] %s\n", s.Title)
+	fmt.Fprintf(&sb, " [GPU Self-Play] %s\n", s.Title)
 	fmt.Fprintf(&sb, " Seeds=%d (%d matches, %d rounds, ryukyoku=%.2f%%) in %.2fs (%.0f rounds/s)\n",
 		s.SeedCount, s.Matches, s.Rounds, 100.0*float64(s.Ryukyoku)/float64(max(1, s.Rounds)),
 		s.Elapsed.Seconds(), s.RoundsPerSec())
@@ -268,7 +268,7 @@ func (s Summary2v2) RoundsPerSec() float64 {
 func (s Summary2v2) FormatReport() string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "\n================================================================================\n")
-	fmt.Fprintf(&sb, " [CUDA GPU 2v2] %s\n", s.Title)
+	fmt.Fprintf(&sb, " [GPU 2v2] %s\n", s.Title)
 	fmt.Fprintf(&sb, " Duplicate seeds=%d (%d matches, %d rounds, ryukyoku=%.2f%%) in %.2fs (%.0f rounds/s)\n",
 		s.SeedCount, s.Matches, s.Rounds, 100.0*float64(s.Ryukyoku)/float64(max(1, s.Rounds)),
 		s.Elapsed.Seconds(), s.RoundsPerSec())

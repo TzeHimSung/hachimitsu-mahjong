@@ -4,12 +4,11 @@
 
 - **Go 工具链**：Go `1.24+`（零外部 Go 依赖，支持离线编译）。
 - **ONNX Runtime（仅 `--strategy rl` 与 ONNX 离线评测需要）**：
-  - `internal/rlinfer` 按以下顺序自动查找 `onnxruntime.dll`：
-    1. 环境变量 `HACHIMITSU_ORT_DLL`
-    2. 当前可执行文件同目录或 `bin\onnxruntime.dll`
-    3. 本机 Conda 环境（`miniconda3` / `anaconda3`）下的 `Lib\site-packages\onnxruntime\capi\onnxruntime.dll`
-    4. 系统 `PATH`
-- **Python / PyTorch（仅离线 RL 训练与导出需要）**：推荐使用带 CUDA PyTorch 与 `onnxruntime` 的 Python 环境，并通过环境变量 `$env:PYTHON_EXE` 或脚本参数 `-PythonExe` 指定解释器路径。
+  - `internal/rlinfer` 自动查找 Windows `onnxruntime.dll` 或 Linux `libonnxruntime.so*`（按 `HACHIMITSU_ORT_LIB`/`HACHIMITSU_ORT_DLL` → 可执行文件同目录/`bin/` → `$CONDA_PREFIX` / 项目 `.conda/` / `miniconda3` → 系统库路径顺序）。
+  - 可通过 `--ort-provider`（或 `HACHIMITSU_ORT_PROVIDER`）切换执行提供程序：`cpu`（默认）、`openvino` / `openvino-gpu`（Intel GPU FP32 精确模式 + 编译缓存）、`openvino-cpu`、`cuda` 或 `auto`。
+- **Python / PyTorch（仅离线 RL 训练与导出需要）**：
+  - 支持 **Windows + NVIDIA CUDA** 与 **Linux + Intel XPU（如 Intel Arc Pro B50）** 双架构；全部 `rl/*.py` 均提供 `--device auto|cuda|xpu|cpu`（默认 `auto` 自动探测 `cuda → xpu → cpu` 并开启原生 BF16）。
+  - Linux Intel GPU 环境推荐在项目根目录下创建独立 Conda 虚拟环境 `.conda`（`PyTorch +xpu`、`onnxruntime-openvino`、`openvino`、`dpcpp_linux-64`）。
 - **平台令牌（`MAJIANG_TOKEN`）**：
   - 仅在运行在线命令（`check`、`test-room`、`match-once`）时通过进程环境变量提供；切勿写入命令行、仓库文件或日志。
   - `timing-report`、`--version`、`--help` 及全部离线工具（`mathbench`、`rldata`、`rlenv`、`gpueval`）不读取令牌。
@@ -146,6 +145,7 @@ Remove-Item Env:HACHIMITSU_TEST_ONNX
 ### 4.3 10 桌赛室统计与 CUDA 排障
 - **10 桌赛室统计（`RoomStats`）**：每 10 个连续独立种子聚合成一个赛室块，输出 `RoomDiff`、`RoomSE`、95% Student-$t$ 置信区间、`RoomPairW`、`RoomRankPairW`、`Room1st`、`Room4th`。
 - **Windows CUDA 缓存**：位于 `%LOCALAPPDATA%\hachimitsu-gpu-cache\`；若提示 `nvrtc64_*.dll not found`，设置 `HACHIMITSU_NVRTC_DIR` 指向包含 `nvrtc64_*.dll` 与 `nvrtc-builtins64_*.dll` 的目录（如 CUDA Toolkit `bin` 或 PyTorch `torch\lib`）。
+- **Linux Intel GPU SYCL 缓存**：位于 `~/.cache/hachimitsu-gpu-cache/`；首次运行 `./bin/mathbench -gpu` 时若未找到预编译的 `bin/libhachimitsu_sycl.so`，会自动调用项目 `.conda` 或 `PATH` 中的 `icpx -fsycl` 编译并缓存，亦可提前执行 `./scripts/train-rl.sh sycl` 预构建。
 
 ## 5. 离线 RL 数据、训练与导出工具链
 

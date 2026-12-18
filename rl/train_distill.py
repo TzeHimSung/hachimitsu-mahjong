@@ -21,6 +21,15 @@ import torch
 import torch.nn.functional as F
 from torch.utils.tensorboard import SummaryWriter
 
+from device_utils import (
+    add_device_arg,
+    autocast_ctx,
+    configure_device,
+    default_bin_path,
+    get_device_name,
+    select_device,
+    supports_bf16,
+)
 from export_onnx import export_actor_onnx
 from model import (
     FEATURE_SCHEMA_VERSION,
@@ -72,7 +81,7 @@ def compute_distill_losses(
     round_delta = batch["round_delta"]
     match_ret = batch["match_ret"]
 
-    with torch.amp.autocast(device_type=tile.device.type, dtype=torch.bfloat16, enabled=use_bf16):
+    with autocast_ctx(tile.device, enabled=use_bf16):
         logits, aux = actor(tile, seq, glob, mask)
         r_logits, m_logits = critic(tile, seq, glob, o_tile, o_glob)
 
@@ -314,7 +323,8 @@ def main():
     parser.add_argument("--beta-sh2", type=float, default=1.35)
     parser.add_argument("--beta-sh3", type=float, default=2.50)
     parser.add_argument("--data-dir", type=str, default="./data/v8_distill")
-    parser.add_argument("--rldata-bin", type=str, default="./bin/rldata.exe")
+    parser.add_argument("--rldata-bin", type=str, default=default_bin_path("rldata"))
+    add_device_arg(parser)
     parser.add_argument("--out-dir", type=str, default="./checkpoints/stage1")
     parser.add_argument("--log-dir", type=str, default="./runs/stage1")
     parser.add_argument("--epochs", type=int, default=12)
@@ -343,13 +353,9 @@ def main():
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
-    if torch.cuda.is_available():
-        torch.set_float32_matmul_precision("high")
-        device = torch.device("cuda")
-        use_bf16 = True
-    else:
-        device = torch.device("cpu")
-        use_bf16 = False
+    device = select_device(args.device)
+    configure_device(device)
+    use_bf16 = supports_bf16(device)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -359,7 +365,7 @@ def main():
     critic = OracleCritic(dim=args.critic_dim).to(device)
 
     print(
-        f"[stage1] device={device} bf16={use_bf16} "
+        f"[stage1] device={device} ({get_device_name(device)}) bf16={use_bf16} "
         f"actor_params={count_parameters(actor):,} critic_params={count_parameters(critic):,}",
         flush=True,
     )

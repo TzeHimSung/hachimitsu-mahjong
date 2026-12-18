@@ -1,0 +1,307 @@
+// Intel GPU SYCL/Level-Zero bridge for the single-source pure-mathematical V8
+// Hangzhou Mahjong GPU kernel (kernel.cu).
+// Compiled into a shared library via Intel oneAPI DPC++:
+//   icpx -O3 -fsycl -std=c++20 -shared -fPIC sycl_bridge.cpp -o libhachimitsu_sycl.so
+
+#define HACHIMITSU_SYCL 1
+
+#include <sycl/sycl.hpp>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <string>
+#include <vector>
+
+#define __device__
+#define __forceinline__ inline
+#define __noinline__ __attribute__((noinline))
+#define __restrict__ __restrict
+
+static inline uint64_t hm_umul64hi(uint64_t a, uint64_t b) {
+    return sycl::mul_hi(a, b);
+}
+static inline int hm_ffsll(long long x) {
+    uint64_t u = static_cast<uint64_t>(x);
+    return (u == 0ULL) ? 0 : (static_cast<int>(sycl::ctz(u)) + 1);
+}
+template <typename T>
+static inline T hm_ldg(const T* p) {
+    return *p;
+}
+
+#define __umul64hi(a, b) hm_umul64hi(static_cast<uint64_t>(a), static_cast<uint64_t>(b))
+#define __ffsll(x) hm_ffsll(static_cast<long long>(x))
+#define __ldg(p) hm_ldg(p)
+
+#define expf(x) sycl::exp(static_cast<float>(x))
+#define powf(a, b) sycl::pow(static_cast<float>(a), static_cast<float>(b))
+#define fabsf(x) sycl::fabs(static_cast<float>(x))
+#define fmaxf(a, b) sycl::fmax(static_cast<float>(a), static_cast<float>(b))
+#define fminf(a, b) sycl::fmin(static_cast<float>(a), static_cast<float>(b))
+
+struct HmThreadIdxProxy {
+    struct XProxy {
+        inline operator int() const {
+            return static_cast<int>(sycl::ext::oneapi::this_work_item::get_nd_item<1>().get_local_id(0));
+        }
+    } x;
+};
+static constexpr HmThreadIdxProxy threadIdx{};
+
+static inline void __syncwarp() {
+    auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
+    sycl::group_barrier(item.get_sub_group());
+}
+
+static inline float warpSum(float v) {
+    auto item = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
+    return sycl::reduce_over_group(item.get_sub_group(), v, sycl::plus<float>());
+}
+
+#include "kernel.cu"
+
+namespace {
+
+struct SyclEngineState {
+    sycl::queue q;
+    uint64_t* d_suit = nullptr;
+    uint64_t* d_honor = nullptr;
+    std::string device_summary;
+    std::string kernel_stats;
+};
+
+void write_err(char* buf, size_t cap, const std::string& msg) {
+    if (!buf || cap == 0) return;
+    std::snprintf(buf, cap, "%s", msg.c_str());
+}
+
+std::vector<sycl::device> enumerate_gpu_devices() {
+    std::vector<sycl::device> lz_gpus;
+    std::vector<sycl::device> ocl_gpus;
+    std::vector<sycl::device> other_gpus;
+    for (const auto& p : sycl::platform::get_platforms()) {
+        for (const auto& d : p.get_devices()) {
+            if (!d.is_gpu()) continue;
+            auto be = d.get_backend();
+            if (be == sycl::backend::ext_oneapi_level_zero) {
+                lz_gpus.push_back(d);
+            } else if (be == sycl::backend::opencl) {
+                ocl_gpus.push_back(d);
+            } else {
+                other_gpus.push_back(d);
+            }
+        }
+    }
+    // Prefer Level-Zero backend on Intel Arc GPUs (avoid duplicate device listing across L0 + OpenCL).
+    if (!lz_gpus.empty()) return lz_gpus;
+    if (!ocl_gpus.empty()) return ocl_gpus;
+    return other_gpus;
+}
+
+} // namespace
+
+extern "C" {
+
+void* hm_sycl_create(
+    int device_ordinal,
+    const uint64_t* suit,
+    size_t suit_len,
+    const uint64_t* honor,
+    size_t honor_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    try {
+        auto gpus = enumerate_gpu_devices();
+        if (gpus.empty()) {
+            write_err(err_buf, err_cap, "no SYCL GPU device found (check Intel Level-Zero / OpenCL runtime)");
+            return nullptr;
+        }
+        if (device_ordinal < 0 || static_cast<size_t>(device_ordinal) >= gpus.size()) {
+            write_err(err_buf, err_cap,
+                      "invalid GPU device " + std::to_string(device_ordinal) +
+                          " (available: " + std::to_string(gpus.size()) + ")");
+            return nullptr;
+        }
+        const sycl::device& dev = gpus[static_cast<size_t>(device_ordinal)];
+        sycl::queue q(dev, sycl::property::queue::in_order{});
+
+        auto* st = new SyclEngineState{q, nullptr, nullptr, "", ""};
+        st->d_suit = sycl::malloc_device<uint64_t>(suit_len, q);
+        st->d_honor = sycl::malloc_device<uint64_t>(honor_len, q);
+        if (!st->d_suit || !st->d_honor) {
+            if (st->d_honor) sycl::free(st->d_honor, q);
+            if (st->d_suit) sycl::free(st->d_suit, q);
+            delete st;
+            write_err(err_buf, err_cap, "sycl::malloc_device failed for DP lookup tables");
+            return nullptr;
+        }
+        q.memcpy(st->d_suit, suit, suit_len * sizeof(uint64_t));
+        q.memcpy(st->d_honor, honor, honor_len * sizeof(uint64_t));
+        q.wait_and_throw();
+
+        std::string dev_name = dev.get_info<sycl::info::device::name>();
+        auto cu = dev.get_info<sycl::info::device::max_compute_units>();
+        auto cache_sz = dev.get_info<sycl::info::device::global_mem_cache_size>();
+        auto local_sz = dev.get_info<sycl::info::device::local_mem_size>();
+        std::string be_name = (dev.get_backend() == sycl::backend::ext_oneapi_level_zero) ? "Level-Zero" : "OpenCL";
+
+        char sbuf[256];
+        std::snprintf(sbuf, sizeof(sbuf), "%s (SYCL/%s, %u EUs, %.0f MB L2, %.0f KB SLM)",
+                      dev_name.c_str(), be_name.c_str(),
+                      static_cast<unsigned>(cu),
+                      static_cast<double>(cache_sz) / (1024.0 * 1024.0),
+                      static_cast<double>(local_sz) / 1024.0);
+        st->device_summary = sbuf;
+
+        char kbuf[256];
+        std::snprintf(kbuf, sizeof(kbuf), "sim(sg=32 shmem=%zuB) eval(sg=32 shmem=%zuB)",
+                      sizeof(WarpMatchState), sizeof(WarpSolverShared));
+        st->kernel_stats = kbuf;
+        return st;
+    } catch (const std::exception& ex) {
+        write_err(err_buf, err_cap, std::string("SYCL init exception: ") + ex.what());
+        return nullptr;
+    }
+}
+
+void hm_sycl_device_summary(void* h, char* buf, size_t cap) {
+    if (!h || !buf || cap == 0) return;
+    auto* st = static_cast<SyclEngineState*>(h);
+    std::snprintf(buf, cap, "%s", st->device_summary.c_str());
+}
+
+void hm_sycl_kernel_stats(void* h, char* buf, size_t cap) {
+    if (!h || !buf || cap == 0) return;
+    auto* st = static_cast<SyclEngineState*>(h);
+    std::snprintf(buf, cap, "%s", st->kernel_stats.c_str());
+}
+
+int hm_sycl_eval_views(
+    void* h,
+    const GpuView* views,
+    int32_t count,
+    GpuAction* out_acts,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!h) {
+        write_err(err_buf, err_cap, "null SYCL engine handle");
+        return -1;
+    }
+    if (count <= 0) return 0;
+    auto* st = static_cast<SyclEngineState*>(h);
+    GpuView* d_views = nullptr;
+    GpuAction* d_acts = nullptr;
+    try {
+        d_views = sycl::malloc_device<GpuView>(static_cast<size_t>(count), st->q);
+        d_acts = sycl::malloc_device<GpuAction>(static_cast<size_t>(count), st->q);
+        if (!d_views || !d_acts) {
+            throw std::runtime_error("sycl::malloc_device failed in eval_views");
+        }
+        st->q.memcpy(d_views, views, static_cast<size_t>(count) * sizeof(GpuView));
+
+        const uint64_t* d_suit = st->d_suit;
+        const uint64_t* d_honor = st->d_honor;
+        size_t global_sz = static_cast<size_t>(count) * 32;
+        st->q.submit([&](sycl::handler& cgh) {
+            cgh.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(global_sz), sycl::range<1>(32)),
+                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+                    auto ws_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<WarpSolverShared>(item.get_group());
+                    int vid = static_cast<int>(item.get_group_linear_id());
+                    eval_views_body(d_suit, d_honor, d_views, count, d_acts, *ws_ptr, vid);
+                });
+        });
+        st->q.memcpy(out_acts, d_acts, static_cast<size_t>(count) * sizeof(GpuAction));
+        st->q.wait_and_throw();
+
+        sycl::free(d_acts, st->q);
+        sycl::free(d_views, st->q);
+        return 0;
+    } catch (const std::exception& ex) {
+        if (d_acts) sycl::free(d_acts, st->q);
+        if (d_views) sycl::free(d_views, st->q);
+        write_err(err_buf, err_cap, std::string("SYCL eval_views exception: ") + ex.what());
+        return -1;
+    }
+}
+
+int hm_sycl_run_matches(
+    void* h,
+    uint64_t base_seed,
+    uint64_t seed_stride,
+    int32_t num_seeds,
+    int32_t mode,
+    int32_t policy_b,
+    GpuRuleConfig cfg,
+    int32_t batch_seeds,
+    GpuMatchOut* out_matches,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!h) {
+        write_err(err_buf, err_cap, "null SYCL engine handle");
+        return -1;
+    }
+    if (num_seeds <= 0) return 0;
+    auto* st = static_cast<SyclEngineState*>(h);
+    const int32_t lanes_per_seed = (mode == 1) ? 2 : 1;
+    if (seed_stride == 0) seed_stride = 1;
+    if (batch_seeds <= 0) {
+        batch_seeds = 8192 / lanes_per_seed;
+    }
+    const int32_t max_chunk = (num_seeds < batch_seeds ? num_seeds : batch_seeds) * lanes_per_seed;
+    GpuMatchOut* d_out = nullptr;
+    try {
+        d_out = sycl::malloc_device<GpuMatchOut>(static_cast<size_t>(max_chunk), st->q);
+        if (!d_out) {
+            throw std::runtime_error("sycl::malloc_device failed for match outputs");
+        }
+        const uint64_t* d_suit = st->d_suit;
+        const uint64_t* d_honor = st->d_honor;
+
+        for (int32_t done = 0; done < num_seeds; done += batch_seeds) {
+            int32_t cnt = num_seeds - done;
+            if (cnt > batch_seeds) cnt = batch_seeds;
+            int32_t chunk_threads = cnt * lanes_per_seed;
+            uint64_t chunk_seed = base_seed + static_cast<uint64_t>(done) * seed_stride;
+            size_t global_sz = static_cast<size_t>(chunk_threads) * 32;
+
+            st->q.submit([&](sycl::handler& cgh) {
+                cgh.parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(global_sz), sycl::range<1>(32)),
+                    [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+                        auto m_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<WarpMatchState>(item.get_group());
+                        int mid = static_cast<int>(item.get_group_linear_id());
+                        sim_matches_body(d_suit, d_honor, policy_b, cfg, chunk_seed, seed_stride, cnt, mode, d_out, *m_ptr, mid);
+                    });
+            });
+            st->q.memcpy(out_matches + static_cast<size_t>(done * lanes_per_seed),
+                         d_out,
+                         static_cast<size_t>(chunk_threads) * sizeof(GpuMatchOut));
+            st->q.wait_and_throw();
+        }
+        sycl::free(d_out, st->q);
+        return 0;
+    } catch (const std::exception& ex) {
+        if (d_out) sycl::free(d_out, st->q);
+        write_err(err_buf, err_cap, std::string("SYCL run_matches exception: ") + ex.what());
+        return -1;
+    }
+}
+
+void hm_sycl_destroy(void* h) {
+    if (!h) return;
+    auto* st = static_cast<SyclEngineState*>(h);
+    try {
+        st->q.wait();
+        if (st->d_honor) sycl::free(st->d_honor, st->q);
+        if (st->d_suit) sycl::free(st->d_suit, st->q);
+    } catch (...) {
+    }
+    delete st;
+}
+
+} // extern "C"

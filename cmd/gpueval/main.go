@@ -275,7 +275,7 @@ func main() {
 
 	info := map[string]any{
 		"port":          ln.Addr().(*net.TCPAddr).Port,
-		"shm":           shmName,
+		"shm":           reg.Name(),
 		"bytes":         offs.TotalBytes,
 		"offsets":       offs,
 		"envs":          N,

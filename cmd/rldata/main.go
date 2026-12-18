@@ -758,7 +758,7 @@ func runServeShards(dir, prefix string, batchSize, workers int, shmName string, 
 	readyMsg, _ := json.Marshal(map[string]any{
 		"ready":        true,
 		"port":         port,
-		"shm":          shmName,
+		"shm":          reg.Name(),
 		"bytes":        totalBytes,
 		"slots":        numSlots,
 		"total_frames": nFrames,

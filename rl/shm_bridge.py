@@ -1,17 +1,34 @@
-"""Zero-copy Windows named shared-memory client bridging Go shard/env servers
+"""Zero-copy cross-platform shared-memory client bridging Go shard/env servers
 and PyTorch training loops over localhost TCP_NODELAY sync tokens.
+Supports Windows named pagefile shared memory and Linux/POSIX /dev/shm mmap.
 """
 
 from __future__ import annotations
 
 import json
 import mmap
+import os
 import socket
 import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+
+
+def open_shm_mmap(shm_name: str, total_bytes: int, write: bool = False) -> Tuple[mmap.mmap, Optional[int]]:
+    """Opens a shared memory region created by Go internal/rlshm on Windows or POSIX."""
+    access = mmap.ACCESS_WRITE if write else mmap.ACCESS_READ
+    if sys.platform == "win32":
+        return mmap.mmap(-1, total_bytes, tagname=shm_name, access=access), None
+    flags = os.O_RDWR if write else os.O_RDONLY
+    fd = os.open(shm_name, flags)
+    try:
+        mm = mmap.mmap(fd, total_bytes, access=access)
+    except Exception:
+        os.close(fd)
+        raise
+    return mm, fd
 
 from model import (
     GLOBAL_DIM,
@@ -55,7 +72,7 @@ class ShardServerClient:
         self.offsets: Dict[str, int] = info["offsets"]
         self.slot_bytes: int = int(self.offsets["slot_bytes"])
 
-        self.mm = mmap.mmap(-1, self.total_bytes, tagname=self.shm_name, access=mmap.ACCESS_READ)
+        self.mm, self._shm_fd = open_shm_mmap(self.shm_name, self.total_bytes, write=False)
         self.sock = socket.create_connection(("127.0.0.1", self.port), timeout=60.0)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.rfile = self.sock.makefile("r", encoding="utf-8", newline="\n")
@@ -124,6 +141,12 @@ class ShardServerClient:
             self.mm.close()
         except Exception:
             pass
+        if self._shm_fd is not None:
+            try:
+                os.close(self._shm_fd)
+            except Exception:
+                pass
+            self._shm_fd = None
         try:
             self.proc.wait(timeout=5.0)
         except Exception:
@@ -157,7 +180,7 @@ class VecEnvClient:
         self.num_envs: int = int(info["envs"])
         self.offsets: Dict[str, int] = info["offsets"]
 
-        self.mm = mmap.mmap(-1, self.total_bytes, tagname=self.shm_name, access=mmap.ACCESS_WRITE)
+        self.mm, self._shm_fd = open_shm_mmap(self.shm_name, self.total_bytes, write=True)
         self.sock = socket.create_connection(("127.0.0.1", self.port), timeout=120.0)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.rfile = self.sock.makefile("r", encoding="utf-8", newline="\n")
@@ -227,6 +250,12 @@ class VecEnvClient:
             self.mm.close()
         except Exception:
             pass
+        if self._shm_fd is not None:
+            try:
+                os.close(self._shm_fd)
+            except Exception:
+                pass
+            self._shm_fd = None
         try:
             self.proc.wait(timeout=5.0)
         except Exception:

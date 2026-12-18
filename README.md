@@ -2,19 +2,19 @@
 
 `hachimitsu-mahjong` 是面向杭州麻将对战平台（`https://www.aihangma.com`）的零第三方 Go 依赖对战机器人、离线强化学习训练栈与高精度仿真评测平台。
 
-项目采用**双引擎架构**：
-- **线上主力策略 — 离线强化学习模型（`--strategy rl`）**：基于 **Schema v3** 特征编码（`96×34` 牌面张量 + `4×24` 四家牌河序列 + `152` 全局标量 → `74` 离散动作）、V8 蒸馏热启动、实盘对手行为克隆（Live BC）与多风格联盟非对称 Oracle PPO 迭代训练；通过**零 CGO Windows ONNX Runtime（`internal/rlinfer`）**直连 `onnxruntime.dll` 推理，当前线上冠军模型为 **`RL v5.1`**（`models/rl_champion.onnx`）。
-- **冻结参考核心 — 纯数学 V8 求解器（`--strategy math`）**：位于 `internal/mathai/` 的零权重贝尔曼动态规划（Bellman DP）与最优停时求解器，作为离线 RL Stage-1 软 EV 蒸馏教师、行为基准与 CPU/CUDA 高吞吐仿真底座。
+项目采用**双引擎架构**，同时适配 **Windows + NVIDIA GPU（CUDA / NVRTC / CUDA Graph）** 与 **Linux + Intel GPU（PyTorch XPU / OpenVINO EP / oneAPI SYCL）**：
+- **线上主力策略 — 离线强化学习模型（`--strategy rl`）**：基于 **Schema v3** 特征编码（`96×34` 牌面张量 + `4×24` 四家牌河序列 + `152` 全局标量 → `74` 离散动作）、V8 蒸馏热启动、实盘对手行为克隆（Live BC）与多风格联盟非对称 Oracle PPO 迭代训练；通过**跨平台动态加载 ONNX Runtime（`internal/rlinfer`）**直连 Windows `onnxruntime.dll`（零 CGO）或 Linux `libonnxruntime.so`（支持 CPU / Intel OpenVINO GPU / CUDA 执行提供程序），当前线上冠军模型为 **`RL v5.1`**（`models/rl_champion.onnx`）。
+- **冻结参考核心 — 纯数学 V8 求解器（`--strategy math`）**：位于 `internal/mathai/` 的零权重贝尔曼动态规划（Bellman DP）与最优停时求解器，作为离线 RL Stage-1 软 EV 蒸馏教师、行为基准与 CPU/CUDA/SYCL 高吞吐仿真底座。
 
 ## 核心特性
 
-- **零第三方 Go 依赖**：全部 Go 代码仅依赖标准库（Go `1.24+`）；Windows 下分别通过 `syscall.NewLazyDLL` 动态加载 `onnxruntime.dll`（RL 推理）和 `nvcuda.dll` / `nvrtc64_*.dll`（V8 CUDA Warp 仿真），无需 CGO 或 MSVC 链接环境。
-- **端到端离线 RL 训练与评测栈**：
+- **零第三方 Go 依赖**：全部 Go 代码仅依赖标准库（Go `1.24+`）；Windows 下通过 `syscall.NewLazyDLL` 动态加载 `onnxruntime.dll` 与 `nvcuda.dll` / `nvrtc64_*.dll`（零 CGO），Linux 下通过 `dlopen` 动态加载 `libonnxruntime.so`（支持 OpenVINO / CUDA / CPU EP）与 oneAPI SYCL 内核库 `libhachimitsu_sycl.so`（零编译期三方链接依赖）。
+- **端到端离线 RL 训练与评测栈（NVIDIA CUDA & Intel XPU 双架构）**：
   - **特征与环境一致**：线上推理（`internal/rlinfer`）、离线数据集服务（`cmd/rldata`）、向量化 PPO 环境（`cmd/rlenv`）与 GPU 复式评测器（`cmd/gpueval`）共用同一份 Go 特征编码器 `internal/rlfeat`（Schema `v3`，并向后兼容 `v1`/`v2` ONNX 模型）。
-  - **零拷贝高速训练**：Go 与 PyTorch 之间通过 Windows 命名共享内存（`internal/rlshm` + `rl/shm_bridge.py`）和分桶 CUDA Graph（`rl/v6_rollout.py`）实现高吞吐批量采样与 8 圈完整局联结回报训练。
-  - **严格统计门禁**：提供 CPU 2v2 / 1v3 复式评测（`cmd/mathbench`，内置对手暗杠遮蔽与 10 桌随机席位轮换 `-shuffle-seats`）及 GPU 10 桌复式评测（`cmd/gpueval` + `rl/eval_v6_gpu.py`）。
+  - **跨平台零拷贝高速训练**：Go 与 PyTorch 之间通过跨平台命名共享内存（`internal/rlshm`：Windows `CreateFileMappingW` / Linux `/dev/shm` `mmap` + `rl/shm_bridge.py`）、统一设备抽象（`rl/device_utils.py`，自动选择 `cuda` / `xpu` / `cpu` 与 BF16 混合精度）与高速批推理执行器（`rl/v6_rollout.py`，NVIDIA CUDA Graph / Intel XPU BF16）实现高吞吐采样与 8 圈完整局联结回报训练。
+  - **严格统计门禁**：提供 CPU/ORT 2v2 / 1v3 复式评测（`cmd/mathbench`，内置对手暗杠遮蔽与 10 桌随机席位轮换 `-shuffle-seats`）及 GPU 10 桌复式评测（`cmd/gpueval` + `rl/eval_v6_gpu.py`）。
 - **高并发在线对局运行时**：基于 SSE 水位通知、HTTP/2 连接池、ETag 条件快照（`If-None-Match` / `304`）、四级优先级 14.3 req/s 共享限速读闸（`readGate`）、窗口边界探测（`phase_probe` / `chi_recheck`）、两阶段 `Ctrl+C` 优雅排空、目标 ELO 停机与自动复盘归档。
-- **纯数学 V8 引擎与 CUDA Warp 后端**：精确 $O(1)$ 查表向听 DP + 贝叶斯牌墙后验 + 有序竞争风险 + 深度 2 贝尔曼回溯，以及 1 Warp = 1 桌的零分化 CUDA 内核（`internal/mathai/gpubench`）。
+- **纯数学 V8 引擎与单源码双 GPU 后端**：精确 $O(1)$ 查表向听 DP + 贝叶斯牌墙后验 + 有序竞争风险 + 深度 2 贝尔曼回溯，以及 1 Warp/Sub-group (32 线程) = 1 桌的同源 GPU 内核（`internal/mathai/gpubench`：NVIDIA CUDA/NVRTC + Intel SYCL/Level-Zero）。
 
 ## 快速开始
 
@@ -31,7 +31,13 @@ go build -trimpath -o bin/gpueval.exe    ./cmd/gpueval
 或直接运行辅助脚本一键编译全部二进制：
 
 ```powershell
+# Windows + NVIDIA GPU
 .\scripts\train-rl.ps1 -Phase build
+```
+
+```bash
+# Linux + Intel GPU (编译全部 Go 二进制及 SYCL GPU 内核库)
+./scripts/train-rl.sh build-all
 ```
 
 查看版本与帮助：
@@ -45,11 +51,13 @@ go build -trimpath -o bin/gpueval.exe    ./cmd/gpueval
 
 ### 2. 准备 ONNX Runtime（仅 `--strategy rl` / ONNX 评测需要）
 
-`internal/rlinfer` 按以下优先级自动定位 `onnxruntime.dll`：
-1. 环境变量 `HACHIMITSU_ORT_DLL` 指定的绝对路径；
-2. 当前可执行文件同目录或 `bin\onnxruntime.dll`；
-3. 本机 Conda 环境（`miniconda3` / `anaconda3`）中的 `onnxruntime\capi\onnxruntime.dll`；
-4. 系统 `PATH`。
+`internal/rlinfer` 按以下优先级自动定位动态库（Windows 为 `onnxruntime.dll`，Linux 为 `libonnxruntime.so*`）：
+1. 环境变量 `HACHIMITSU_ORT_LIB` / `HACHIMITSU_ORT_DLL` 指定的绝对路径；
+2. 当前可执行文件同目录或 `bin/`；
+3. 当前激活 Conda 环境（`$CONDA_PREFIX`）、项目内虚拟环境（`.conda/`）或本机 `miniconda3` / `anaconda3` 中的 `onnxruntime/capi/`；
+4. 系统库搜索路径（`PATH` / `LD_LIBRARY_PATH`）。
+
+可通过 `--ort-provider` 或环境变量 `HACHIMITSU_ORT_PROVIDER` 选择执行提供程序：`cpu`（默认，10 桌高并发低延迟稳态）、`openvino` / `openvino-gpu`（Intel Arc GPU FP32 加速）、`openvino-cpu`、`cuda`（NVIDIA GPU）或 `auto`。
 
 ### 3. 在线对局（`hachimitsu`）
 
@@ -127,8 +135,9 @@ internal/
   timing/                低开销结构化 JSONL 耗时记录器与分位数统计
   timingreport/          离线时延报告、跨席位响应分析与窗口预算 CSV 生成器
 rl/
+  device_utils.py        统一设备抽象（自动选择 NVIDIA CUDA / Intel XPU / CPU、BF16 与跨平台路径）
   model.py               HangzhouActor（Schema v3）与非对称 OracleCritic（HL-Gauss）
-  shm_bridge.py          PyTorch ↔ Go 零拷贝共享内存客户端（ShardServer / VecEnv）
+  shm_bridge.py          PyTorch ↔ Go 零拷贝跨平台共享内存客户端（Windows / Linux `/dev/shm`）
   train_distill.py       Stage-1 V8 软 EV 蒸馏与 OracleCritic 预训练
   train_live_bc.py       LiveV5 实盘对手行为克隆训练脚本
   live_v6_model.py       单次批推理 UID/时代条件化 LiveV6 对手网络（可折叠至标准 ONNX）
@@ -141,7 +150,8 @@ rl/
   export_onnx.py         Actor 适配器折叠、ONNX 导出及 PyTorch-vs-ORT 夹具生成
   eval_v6_gpu.py         基于 cmd/gpueval 的高吞吐 10 桌 GPU 复式评测（compare / ab / factorial）
 scripts/
-  train-rl.ps1           Windows 端到端编译、数据生成、训练与评测流水线脚本
+  train-rl.ps1           Windows + NVIDIA GPU 端到端编译、数据生成、训练与评测流水线脚本
+  train-rl.sh            Linux + Intel GPU（XPU / OpenVINO / SYCL）端到端编译与训练脚本
 docs/
   architecture.md        系统与离线 RL 架构、包依赖图、在线运行时与 SHM 协议设计
   algorithm.md           纯数学 V8 求解器规格与离线 RL（v1 → v5.1）算法设计

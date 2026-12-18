@@ -186,7 +186,7 @@ func main() {
 	ready, _ := json.Marshal(map[string]any{
 		"ready":            true,
 		"port":             port,
-		"shm":              *shmName,
+		"shm":              reg.Name(),
 		"bytes":            offs.TotalBytes,
 		"envs":             N,
 		"max_round_events": rlenv.MaxRoundEventsPerStep,

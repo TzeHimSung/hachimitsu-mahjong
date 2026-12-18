@@ -95,8 +95,12 @@ func tableSeatSchedule(baseSeed uint64, sIdx, lane int, shuffleSeats bool) (seat
 	return seatOf
 }
 
-func loadONNXPlayer(path string) (mathai.Player, func(), error) {
-	eng, err := rlinfer.NewEngine(path, rlinfer.Options{IntraOpThreads: 1, InterOpThreads: 1})
+func loadONNXPlayer(path string, provider string) (mathai.Player, func(), error) {
+	eng, err := rlinfer.NewEngine(path, rlinfer.Options{
+		IntraOpThreads: 1,
+		InterOpThreads: 1,
+		Provider:       strings.TrimSpace(provider),
+	})
 	if err != nil {
 		return nil, nil, err
 	}

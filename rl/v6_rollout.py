@@ -17,6 +17,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
+from device_utils import autocast_ctx, is_gpu_device
 from live_v6_model import NUM_SHARED_SPECS
 from model import NUM_ACTIONS, NUM_TILES, SEQ_LEN, SEQ_SEATS
 
@@ -56,7 +57,7 @@ class CUDAGraphPolicyRunner:
         self.device = device
         self.pool = pool
         self.buckets = tuple(sorted(set(int(b) for b in buckets)))
-        self.use_bf16 = bool(use_bf16 and device.type == "cuda")
+        self.use_bf16 = bool(use_bf16 and is_gpu_device(device))
         self.has_spec = bool(has_spec)
         self.enabled = bool(enabled and device.type == "cuda")
         self._captured: Dict[int, _GraphBucket] = {}
@@ -81,7 +82,7 @@ class CUDAGraphPolicyRunner:
         in_spec = torch.zeros((b,), dtype=torch.long, device=dev) if self.has_spec else None
 
         def _fwd() -> torch.Tensor:
-            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_bf16):
+            with autocast_ctx(dev, enabled=self.use_bf16):
                 if self.has_spec:
                     z = self.net.policy_logits(in_tile, in_seq, in_glob, in_mask, in_spec)
                 else:
@@ -146,7 +147,7 @@ class CUDAGraphPolicyRunner:
             s = all_seq.index_select(0, idx_gpu)
             g = all_glob.index_select(0, idx_gpu)[:, :self.gd]
             m = all_mask.index_select(0, idx_gpu)
-            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_bf16):
+            with autocast_ctx(self.device, enabled=self.use_bf16):
                 if self.has_spec:
                     assert spec_gpu is not None
                     return self.net.policy_logits(t, s, g, m, spec_gpu).float()

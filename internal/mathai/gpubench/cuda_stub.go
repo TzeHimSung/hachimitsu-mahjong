@@ -1,14 +1,14 @@
-//go:build !windows
+//go:build !windows && !(linux && cgo)
 
 package gpubench
 
 import "fmt"
 
-// Engine is a stub on non-Windows hosts where nvcuda.dll is unavailable.
+// Engine is a stub on platforms without Windows CUDA or Linux SYCL support.
 type Engine struct{}
 
 func NewEngine(deviceOrdinal int) (*Engine, error) {
-	return nil, fmt.Errorf("gpubench: CUDA DLL backend currently supports Windows only")
+	return nil, fmt.Errorf("gpubench: GPU backend requires Windows (CUDA) or Linux with CGO (Intel SYCL)")
 }
 
 func (e *Engine) DeviceSummary() string { return "unavailable" }

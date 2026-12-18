@@ -23,6 +23,15 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from device_utils import (
+    add_device_arg,
+    autocast_ctx,
+    configure_device,
+    default_bin_path,
+    get_device_name,
+    select_device,
+    supports_bf16,
+)
 from model import FEATURE_SCHEMA_VERSION, HangzhouActor, count_parameters, load_actor_compat
 from shm_bridge import ShardServerClient
 from v5_routing import (
@@ -118,7 +127,7 @@ def _load_val_cache(
 
             ct0 = ct.clone(); ct0[:, 80:, :] = 0.0
             cg0 = cg.clone(); cg0[:, 96:] = 0.0
-            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(use_bf16 and device.type == "cuda")):
+            with autocast_ctx(device, enabled=use_bf16):
                 z4 = v4.policy_logits(ct, cs, cg, cm)
                 z13 = r13.policy_logits(ct, cs, cg, cm)
                 z13z = r13.policy_logits(ct0, cs, cg0, cm)
@@ -186,7 +195,7 @@ def evaluate_val_gates(
         cm = mask[start:end].to(device, non_blocking=True)
         ct0 = ct.clone(); ct0[:, 80:, :] = 0.0
         cg0 = cg.clone(); cg0[:, 96:] = 0.0
-        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(use_bf16 and device.type == "cuda")):
+        with autocast_ctx(device, enabled=use_bf16):
             zs = student.policy_logits(ct, cs, cg, cm)
             zsz = student.policy_logits(ct0, cs, cg0, cm)
         lps = masked_log_softmax(zs, cm)
@@ -397,7 +406,8 @@ def main() -> int:
     ap.add_argument("--critic-ckpt", type=str, default="", help="Optional checkpoint whose critic is transplanted (e.g. Run 13 ppo_last.pt)")
     ap.add_argument("--live-dir", type=str, default="data/live_v5")
     ap.add_argument("--v8-dir", type=str, default="data/v8_distill_15k")
-    ap.add_argument("--rldata-bin", type=str, default="./bin/rldata.exe")
+    ap.add_argument("--rldata-bin", type=str, default=default_bin_path("rldata"))
+    add_device_arg(ap)
     ap.add_argument("--v8-frames", type=int, default=433017)
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--batch-size", type=int, default=1024)
@@ -414,10 +424,9 @@ def main() -> int:
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_bf16 = device.type == "cuda"
-    if use_bf16:
-        torch.set_float32_matmul_precision("high")
+    device = select_device(args.device)
+    configure_device(device)
+    use_bf16 = supports_bf16(device)
 
     eff_path = args.eff_teacher if args.eff_teacher else args.student
     r13_sd, cfg = _load_actor_weights(eff_path, prefer_ema=True)
@@ -436,7 +445,7 @@ def main() -> int:
         for p in net.parameters():
             p.requires_grad_(False)
 
-    print(f"[v51-init] device={device} bf16={use_bf16} eff_teacher={eff_path} v4={args.v4}", flush=True)
+    print(f"[v51-init] device={device} ({get_device_name(device)}) bf16={use_bf16} eff_teacher={eff_path} v4={args.v4}", flush=True)
     t_val = time.perf_counter()
     cache = _load_val_cache(args.rldata_bin, args.live_dir, r13, v4, device, use_bf16)
     print(f"[v51-init] cached {cache['glob'].shape[0]:,} val frames in {time.perf_counter() - t_val:.1f}s", flush=True)
@@ -597,7 +606,7 @@ def main() -> int:
 
                 student.train()
                 opt.zero_grad(set_to_none=True)
-                with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                with autocast_ctx(device, enabled=use_bf16):
                     zs = student.policy_logits(bt, bs_, bg, bm)
                 pi_lp = masked_log_softmax(zs, bm)
                 kl_f = masked_kl(tgt_lp, pi_lp, bm)  # Forward KL D_KL(q || pi)
