@@ -129,7 +129,7 @@ func resolveOrBuildSyclLib() (string, error) {
 		}
 	}
 
-	h := sha256.Sum256([]byte(kernelSource + "\n---\n" + syclBridgeSource + "|v8-sycl-1"))
+	h := sha256.Sum256([]byte(kernelSource + "\n---\n" + syclBridgeSource + "|v8-sycl-2-precise-zopt0"))
 	hashHex := hex.EncodeToString(h[:8])
 	cacheDir := gpuCacheDir()
 	cachedSO := filepath.Join(cacheDir, fmt.Sprintf("libhachimitsu_sycl_%s.so", hashHex))
@@ -171,7 +171,11 @@ func resolveOrBuildSyclLib() (string, error) {
 	icpxDir := filepath.Dir(icpx)
 	condaRoot := filepath.Dir(icpxDir)
 	rpathArg := fmt.Sprintf("-Wl,-rpath,%s/lib:%s/compiler/lib", condaRoot, condaRoot)
-	cmd := exec.Command(icpx, "-O3", "-fsycl", "-std=c++20", "-shared", "-fPIC", rpathArg, bridgePath, "-o", tmpSO)
+	cmd := exec.Command(icpx,
+		"-O3", "-ffp-model=precise", "-fno-fast-math", "-fsycl", "-std=c++20",
+		"-Xs", "-ze-opt-disable -ze-opt-large-register-file",
+		"-shared", "-fPIC", rpathArg, bridgePath, "-o", tmpSO,
+	)
 	cmd.Dir = srcDir
 	out, err := cmd.CombinedOutput()
 	if err != nil {

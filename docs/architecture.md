@@ -25,12 +25,12 @@ flowchart TD
     TR["internal/timingreport"]
 
     MATH["internal/mathai (冻结 V8 核心与模拟器)"]
-    GPU["internal/mathai/gpubench (CUDA Warp 引擎)"]
+    GPU["internal/mathai/gpubench (CUDA / Intel SYCL 引擎)"]
     FEAT["internal/rlfeat (Schema v3 特征编码)"]
-    INF["internal/rlinfer (零 CGO Windows ORT)"]
+    INF["internal/rlinfer (跨平台动态 ORT: CPU / OpenVINO GPU / CUDA)"]
     RDAT["internal/rldata (RawFrame / 牌谱分析与导出)"]
     RENV["internal/rlenv (MatchEnv / VecEnv League)"]
-    SHM["internal/rlshm (Windows 命名共享内存)"]
+    SHM["internal/rlshm (跨平台共享内存: Win32 / POSIX /dev/shm)"]
     BP["internal/benchpreset (V8 偏置风格对手)"]
 
     HCLI --> VER
@@ -134,13 +134,13 @@ flowchart TD
   - `o_tile`: `[B, 16, 34]`（三家对手精确手牌计数与剩余真实牌墙分布）。
   - `o_glob`: `[B, 24]`（三家对手向听、爆头、持财与听牌状态摘要）。
 
-### 3.2 零 CGO Windows ONNX Runtime 推理引擎（`internal/rlinfer`）
-- 通过 `syscall.NewLazyDLL("onnxruntime.dll")` 调用 C API 函数表（`OrtGetApiBase`），实现纯 Go 零 CGO 推理，无额外编译工具链依赖。
+### 3.2 跨平台动态 ONNX Runtime 推理引擎（`internal/rlinfer`）
+- Windows 下通过 `syscall.NewLazyDLL("onnxruntime.dll")`（零 CGO），Linux 下通过 `dlopen("libonnxruntime.so*")`（零编译期三方链接依赖、零外部 Go 模块）调用官方追加式 `OrtApi` 函数表，支持 `CPU`、Intel `OpenVINO`（`GPU` FP32 精确模式 + 编译缓存 / `CPU`）、NVIDIA `CUDA` 与 `auto` 执行提供程序。
 - **元数据强校验与多 Schema 共存**：加载模型时自动读取 ONNX Custom Metadata 中的 `schema_version`、`tile_channels`、`global_dim`、`num_actions`、`seq_seats`、`seq_len`，通过多 Schema 注册表同时支持 `v1`（`72ch/96g`）、`v2`（`80ch/96g`）与 `v3`（`96ch/152g`）模型在 `mathbench` 和牌谱审计中同场对照。
-- **零分配热路径并发**：内部使用 `sync.Pool` 复用每协程的 `inferScratch` 缓冲区，支持 10 桌并发共享单 Session（`IntraOpThreads=1`）毫秒级稳定推理。
+- **零分配热路径并发**：内部使用 `sync.Pool` 复用每协程的 `inferScratch` 缓冲区（Linux 下单次 CGO 跨越完成 4 张量构建 + `Run` + 拷贝 + 释放），支持 10 桌并发共享单 Session 稳定低延迟推理。
 
-### 3.3 零拷贝 Windows 共享内存桥（`internal/rlshm` + `rl/shm_bridge.py`）
-Go 侧使用 Win32 `CreateFileMappingW` / `MapViewOfFile` 创建 64 字节对齐的匿名/命名共享内存，并通过本地回环 TCP 发送简短同步指令（`START` / `STEP` / `NEXT` / `RESET` / `QUIT`），PyTorch 侧直接以 `mmap` + `np.frombuffer` 零拷贝映射为 NumPy/Tensor 视图：
+### 3.3 跨平台零拷贝共享内存桥（`internal/rlshm` + `rl/shm_bridge.py`）
+Go 侧在 Windows 下使用 Win32 `CreateFileMappingW` / `MapViewOfFile`、在 Linux 下使用 `/dev/shm` `mmap` 创建 64 字节对齐的共享内存，并通过本地回环 TCP 发送简短同步指令（`START` / `STEP` / `NEXT` / `RESET` / `QUIT`），PyTorch 侧通过 `rl/device_utils.py` 自动适配 NVIDIA CUDA（含分桶 CUDA Graph）与 Intel XPU（原生 BF16），直接以 `mmap` + `np.frombuffer` 零拷贝映射为 NumPy/Tensor 视图：
 - **`cmd/rldata -mode serve-shards` ↔ `ShardServerClient`**：双缓冲后台多线程并发解码 `RawFrame` 并预取下一批，供 `train_distill.py`、`train_live_bc.py`、`train_live_v6_bc.py`、`v51_dual_init.py` 消费。
 - **`cmd/rlenv` ↔ `VecEnvClient`**：Go 多核 LPT 动态窃取调度 `N` 场并行 8 圈对局（支持 `League v1..v6`、`-complete-match` 零截断完整局与逐小局事件缓冲），PyTorch 侧配合 `CUDAGraphPolicyRunner` 实现单次 H2D/D2H 与延迟大批量 Critic 评估。
 - **`cmd/gpueval` ↔ `rl/eval_v6_gpu.py`**：基于共享内存的 10 桌 × 4 席位复式 GPU 评测引擎，支持相同外生洗牌/对手阵容下的成对差分统计（`compare` / `ab` / `factorial`）。

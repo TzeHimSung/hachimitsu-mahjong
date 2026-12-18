@@ -54,7 +54,9 @@ build_sycl() {
     local conda_root
     conda_root="$(dirname "$(dirname "$icpx_bin")")"
     mkdir -p bin
-    "$icpx_bin" -O3 -fsycl -std=c++20 -shared -fPIC \
+    "$icpx_bin" -O3 -ffp-model=precise -fno-fast-math -fsycl -std=c++20 \
+        -Xs "-ze-opt-disable -ze-opt-large-register-file" \
+        -shared -fPIC \
         -Wl,-rpath,"${conda_root}/lib:${conda_root}/compiler/lib" \
         -I internal/mathai/gpubench \
         -x c++ internal/mathai/gpubench/sycl_bridge.sycl \
