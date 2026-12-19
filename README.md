@@ -3,8 +3,9 @@
 `hachimitsu-mahjong` 是面向杭州麻将对战平台（`https://www.aihangma.com`）的零第三方 Go 依赖对战机器人、离线强化学习训练栈与高精度仿真评测平台。
 
 项目采用**双引擎架构**，同时适配 **Windows + NVIDIA GPU（CUDA / NVRTC / CUDA Graph）** 与 **Linux + Intel GPU（PyTorch XPU / OpenVINO EP / oneAPI SYCL）**：
-- **线上主力策略 — 离线强化学习模型（`--strategy rl`）**：基于 **Schema v3** 特征编码（`96×34` 牌面张量 + `4×24` 四家牌河序列 + `152` 全局标量 → `74` 离散动作）、V8 蒸馏热启动、实盘对手行为克隆（Live BC）与多风格联盟非对称 Oracle PPO 迭代训练；通过**跨平台动态加载 ONNX Runtime（`internal/rlinfer`）**直连 Windows `onnxruntime.dll`（零 CGO）或 Linux `libonnxruntime.so`（支持 CPU / Intel OpenVINO GPU / CUDA 执行提供程序），当前线上冠军模型为 **`RL v5.1`**（`models/rl_champion.onnx`）。
+- **线上主力策略 — 离线强化学习模型（`--strategy rl`）**：基于 **Schema v3** 特征编码（`96×34` 牌面张量 + `4×24` 四家牌河序列 + `152` 全局标量 → `74` 离散动作）、V8 蒸馏热启动、实盘对手行为克隆（Live BC）与多风格联盟非对称 Oracle PPO 迭代训练；通过**跨平台动态加载 ONNX Runtime（`internal/rlinfer`）**直连 Windows `onnxruntime.dll`（零 CGO）或 Linux `libonnxruntime.so`（支持 CPU / Intel OpenVINO GPU / CUDA 执行提供程序），当前线上冠军模型为 **`RL v5.1`**（`models/rl_champion.onnx`，预训练权重已发布至 [Hugging Face: `tzehims/hachimitsu-mahjong-rl-v5.1`](https://huggingface.co/tzehims/hachimitsu-mahjong-rl-v5.1)）。
 - **冻结参考核心 — 纯数学 V8 求解器（`--strategy math`）**：位于 `internal/mathai/` 的零权重贝尔曼动态规划（Bellman DP）与最优停时求解器，作为离线 RL Stage-1 软 EV 蒸馏教师、行为基准与 CPU/CUDA/SYCL 高吞吐仿真底座。
+- **完整技术研究论文**：系统记录从零到 `v0.2.0+` 的架构演进、数学推导、离线 RL 训练、1,470 桌取证审计与 RL `v6` 证伪实验 — 见 [paper/main.pdf](paper/main.pdf)（LaTeX 源码：[paper/main.tex](paper/main.tex)）。
 
 ## 核心特性
 
@@ -161,6 +162,8 @@ docs/
 
 ## 文档索引
 
+- [paper/main.pdf](paper/main.pdf) — 全英文技术研究论文 PDF（LaTeX 源码：[paper/main.tex](paper/main.tex)）
+- [Hugging Face (`tzehims/hachimitsu-mahjong-rl-v5.1`)](https://huggingface.co/tzehims/hachimitsu-mahjong-rl-v5.1) — `RL v5.1` 冠军模型预训练权重（ONNX + PyTorch SWA Checkpoint + 校验夹具）
 - [CHANGELOG.md](CHANGELOG.md) — `0.1.0` 至 `0.2.0` 版本演进与变更记录
 - [docs/architecture.md](docs/architecture.md) — 系统总览、包依赖图、在线运行时与离线 RL/CUDA 架构
 - [docs/algorithm.md](docs/algorithm.md) — 纯数学 V8 规格与离线 RL 特征、网络、训练及演进说明

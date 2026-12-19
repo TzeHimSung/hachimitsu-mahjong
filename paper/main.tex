@@ -1,0 +1,1169 @@
+% !TEX program = pdflatex
+% !BIB program = bibtex
+\documentclass[10pt,a4paper]{article}
+
+% ==================== Encoding, Fonts & Typography ====================
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[utf8]{inputenc}
+  \usepackage[T1]{fontenc}
+\fi
+\usepackage{lmodern}
+\usepackage[top=2.3cm,bottom=2.3cm,left=2.2cm,right=2.2cm]{geometry}
+\usepackage{microtype}
+\usepackage{setspace}
+\setstretch{1.12}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{enumitem}
+\setlist{nosep,leftmargin=1.8em}
+
+% ==================== Math & Theorems ====================
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}[section]
+\theoremstyle{plain}
+\newtheorem{proposition}{Proposition}[section]
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}[section]
+
+% ==================== Tables & Figures ====================
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{tabularx}
+\usepackage{array}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,backgrounds,calc}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+
+% ==================== Algorithms ====================
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\renewcommand{\algorithmicrequire}{\textbf{Input:}}
+\renewcommand{\algorithmicensure}{\textbf{Output:}}
+
+% ==================== Citations & Links ====================
+\usepackage{cite}
+\usepackage[
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=teal!70!black,
+  urlcolor=blue!70!black,
+  bookmarksnumbered=true
+]{hyperref}
+
+% ==================== Custom Colors & Helpers ====================
+\definecolor{hmNavy}{HTML}{1B365D}
+\definecolor{hmBlue}{HTML}{2B6CB0}
+\definecolor{hmTeal}{HTML}{0D9488}
+\definecolor{hmAmber}{HTML}{D97706}
+\definecolor{hmRed}{HTML}{C53030}
+\definecolor{hmPurple}{HTML}{6B46C1}
+\definecolor{hmGray}{HTML}{4A5568}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\I}{\mathbb{I}}
+\newcommand{\DKL}{D_{\mathrm{KL}}}
+\newcommand{\symlog}{\operatorname{symlog}}
+\newcommand{\symexp}{\operatorname{symexp}}
+
+% ==================== Float & Line-Break Tuning ====================
+\setlength{\emergencystretch}{2em}
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\bottomfraction}{0.8}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.75}
+
+% ==================== Header & Footer ====================
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\color{hmGray} Hachimitsu Mahjong: From Scratch to a Production Dual-Engine Agent}
+\fancyhead[R]{\footnotesize\color{hmGray} Technical Research Paper (v0.2.0)}
+\fancyfoot[C]{\footnotesize\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+% ==================== Section Styling ====================
+\titleformat{\section}{\large\bfseries\color{hmNavy}}{\thesection}{0.8em}{}
+\titleformat{\subsection}{\normalsize\bfseries\color{hmNavy!90!black}}{\thesubsection}{0.6em}{}
+\titleformat{\subsubsection}{\normalsize\bfseries\color{hmGray!90!black}}{\thesubsubsection}{0.5em}{}
+\captionsetup{font=small,labelfont=bf}
+
+\begin{document}
+
+% ==================== Title Block ====================
+\begin{center}
+  {\LARGE\bfseries\color{hmNavy} From Scratch to a Production Dual-Engine Hangzhou Mahjong Agent:\\[0.25em]
+  System Architecture, Pure-Mathematical Solving, Offline Reinforcement Learning,\\[0.25em]
+  and Cross-Platform Heterogeneous Computing in Hachimitsu Mahjong}\\[1.1em]
+  {\normalsize TzeHim Sung}\\[0.3em]
+  {\small\color{hmGray} Hachimitsu Mahjong Open Research Project (\url{https://github.com/TzeHimSung/hachimitsu-mahjong})}\\[0.2em]
+  {\small\color{hmGray} December 2026}
+\end{center}
+
+\vspace{0.3em}
+\noindent\rule{\textwidth}{0.6pt}
+
+% ==================== Abstract ====================
+\begin{quote}
+\small
+\noindent\textbf{Abstract---}Regional variants of multiplayer imperfect-information Mahjong---particularly Hangzhou Mahjong featuring a fixed universal wildcard (\textit{White Dragon}, \code{TileBai}), self-draw-only winning (\textit{Zimo}), exponential \textit{Baotou/Piao/Gang} chain multipliers with opponent-freezing \textit{CatchPlay} rounds, and asymmetric dealer zero-sum payouts---pose severe challenges in hidden-state inference, heavy-tailed payoff variance, and millisecond-scale concurrent online execution. This paper presents a comprehensive end-to-end engineering and scientific record of \code{Hachimitsu Mahjong}, tracing its 23-day evolution (November~26 to December~19, 2026; 31 commits across 12 remote branches; $\sim$37.5k non-blank code LOC across Go, Python, CUDA, and SYCL) from an empty repository to a production-grade \code{v0.2.0+} dual-engine agent. Our contributions span four tightly integrated pillars:
+(1)~a zero-third-party-dependency Go concurrent online runtime combining HTTP/2 connection pooling, ETag conditional snapshots, a 4-tier priority-aging rate-limited read gate (\code{readGate}), and exact-river post-pass chi rechecking (\code{chi\_recheck}), reducing live cross-seat chi-window discovery P95 latency by 15.2\% (1{,}294.3\,ms to 1{,}097.7\,ms);
+(2)~a zero-weight pure-mathematical solver lineage (V1$\to$V8) built on 64-bit packed $O(1)$ wildcard shanten DP ($5^9$ suit and $5^6$ honor tables), Bayesian wall posteriors, ordered competing risks, and depth-2 Bellman optimal stopping, paired with a single-source 32-thread Warp/Sub-group GPU simulation kernel targeting both NVIDIA CUDA/NVRTC and Intel oneAPI SYCL---validated over 71.6M cumulative RTX~5080 sweep rounds and 18{,}529 CPU/GPU parity frames with zero non-tie divergence;
+(3)~an end-to-end offline reinforcement learning (RL) stack (RL \code{v1}$\to$\code{v5.1}) sharing a single Go Schema \code{v3} feature encoder (\code{96$\times$34} tiles, \code{4$\times$24} chronological rivers, 152 globals $\to$ 74 actions), a suit-aware FiLM-ResNet/Attention \code{HangzhouActor} (3.28M ONNX-folded parameters) with algebraically foldable zero-initialized adapters, an asymmetric privileged \code{OracleCritic} with HL-Gauss SymLog distributional value heads, zero-copy cross-platform shared-memory IPC, and dual-teacher 9-class priority-routed KL League PPO---reinforced by a 1{,}470-game forensic replay audit that eradicated P0 train/serve observation drift and PPO reward-attribution bugs, enabling \code{RL v5} to outperform frozen V8 by $+3.088\pm 0.433$ pts/match ($t=+7.13$, $p=9.7\times 10^{-13}$, 54.99\% ten-table room pairwise win rate) at 2.59--2.63\,ms P99 Go zero-CGO ONNX latency ($\sim$6--7$\times$ faster than V8 CPU) and establishing dual-teacher routed \code{RL v5.1} as the production champion; and
+(4)~rigorous RL \code{v6} negative-result falsification over 17.28M controlled outer rounds (12.48M candidate-only outer rounds plus 39.89M inner PIMC rollouts) via bucketed CUDA-Graph GPU duplicate evaluation (up to 1{,}492 rounds/s), empirically refuting and pruning Schema \code{v4-lite}, 1-step CRN call residuals, and online 32-world Belief-PIMC search ($\Delta\text{Score}=-0.316\pm 0.386$) while retaining high-leverage cross-platform NVIDIA CUDA and Linux Intel Arc (XPU/OpenVINO/SYCL) infrastructure. Across $>$337 rated online rooms on \code{aihangma.com} (including 297 continuously archived RL rooms spanning 23{,}760 live rounds, $+6{,}701$ net score, and a peak 1762 ELO / 3-Dan), the system demonstrates both strong real-world competitiveness and disciplined empirical engineering.
+
+\vspace{0.35em}
+\noindent\textbf{Keywords:} Hangzhou Mahjong; Imperfect-Information Games; Bellman Dynamic Programming; Offline Reinforcement Learning; Asymmetric Actor-Critic; Heterogeneous GPU Computing (CUDA/SYCL); Forensic Audit; Falsification Studies
+\end{quote}
+
+\noindent\rule{\textwidth}{0.6pt}
+\vspace{0.4em}
+
+% ==============================================================================
+% SECTION 1: INTRODUCTION
+% ==============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Multiplayer imperfect-information games serve as a central benchmark for sequential decision-making and reinforcement learning~\cite{sutton2018rl}. Compared with two-player perfect-information zero-sum games (such as Go or chess) and multiplayer poker (e.g., Pluribus~\cite{brown2019pluribus} and ReBeL~\cite{brown2020rebel}), four-player Mahjong combines massive hidden information sets (dozens of unseen opponent hand tiles and unknown wall ordering), highly combinatorial meld-completion topology (nonlinear transitions in \textit{shanten}, the minimum tiles away from a ready hand), non-transitive three-opponent claiming dynamics, and heavy-tailed exponential scoring distributions. In Japanese Riichi Mahjong, Suphx~\cite{li2020suphx} demonstrated that deep RL augmented with global reward prediction and oracle guiding can achieve 10-Dan strength on Tenhou, while Kurita and Hoki~\cite{kurita2021mahjong} formalized multiplayer Mahjong play via Markov decision process (MDP) abstractions.
+
+However, regional Chinese variants---most notably \textbf{Hangzhou Mahjong} as standardized on the competitive online platform \code{aihangma.com}---differ structurally from Riichi Mahjong in both game-theoretic dynamics and live operational constraints:
+\begin{enumerate}
+  \item \textbf{Fixed Universal Wildcard and Exponential \textit{Baotou/Piao/Gang} Chains:} All four copies of the \textit{White Dragon} (\code{TileBai}) act as universal wildcards (jokers). When a player holds at least one wildcard alongside $4-m$ complete melds before drawing---leaving a wildcard as a single-wait pair, termed \textbf{\textit{Baotou}}---any subsequent draw completes a self-drawn win at $2\times$ fan. Discarding a wildcard from \textit{Baotou} while remaining in \textit{Baotou} constitutes \textbf{\textit{Piao}} (wildcard-chain discard), incrementing a combined unbroken \textit{Piao}/\textit{Gang} chain counter $c$ (\code{ChainCount}) that scales fan exponentially by $2^c$. Moreover, any \code{TileBai} discard triggers a \textbf{\textit{CatchPlay}} freeze circle during which all three opponents are prohibited from claiming \textit{Peng} (pung), \textit{Chi} (chow), \textit{MingGang} (open kong), or \textit{BuGang} (supplemental kong) and are restricted to immediate draw-discard (\textit{tsumogiri})---except that opponents may still win via \textit{Zimo} or declare concealed kongs (\textit{AnGang}). Trading off guaranteed immediate winning against chained \textit{Piao} escalation forms a delicate finite-wall optimal stopping problem.
+  \item \textbf{Self-Draw-Only Winning with No Deal-In or Kong-Robbing:} Winning occurs exclusively via self-draw (\textit{Zimo}); neither discard-winning (\textit{Ron}) nor kong-robbing (\textit{Chankan}) exists. This fundamentally reshapes defense: instead of avoiding lethal discards, defense centers on denying opponent melds and compressing opponent draw turns, while concealed kongs (\textit{AnGang}) and supplemental kongs (\textit{BuGang}) carry zero kong-robbing risk.
+  \item \textbf{Asymmetric Zero-Sum Dealer Payouts and Winner-Takes-Dealer:} A dealer win pays $+24/-8/-8/-8$ (base score $\times$ fan), whereas a non-dealer win pays $+10/-8/-1/-1$ (with the dealer absorbing $-8$). Crucially, the winner becomes the next dealer (retaining dealer on a wall draw). Across an 8-round match, dealer seat ownership carries substantial multi-round Markov continuation value, while occasional 16--64 fan hands produce extreme payoff tails.
+  \item \textbf{Strict Ten-Table Concurrent Real-Time Platform Constraints:} Rated matchmaking aggregates cumulative scores across ten simultaneous 8-round tables per tournament room. Each table enforces $\sim$1\,s response windows for \textit{Peng}/\textit{Chi} claims under a global account-wide polling rate limit of $\sim$15--16\,req/s, demanding near-zero-latency inference and starvation-free concurrent I/O scheduling.
+\end{enumerate}
+
+This paper documents the complete 23-day genesis and evolution of \code{Hachimitsu Mahjong}, from its initial empty repository commit (\code{8fb089a}, November~26, 2026) to its \code{v0.2.0+} cross-platform dual-engine production release (\code{e57c9b1}, December~19, 2026). Across 31 core commits and 12 remote thematic branches (14 unique branches including local tracking branches), the codebase grew to $\sim$37.5k non-blank code LOC (37{,}488 exact: 78 Go files totaling 26{,}960 non-blank LOC with \textbf{zero third-party Go module dependencies}, 14 Python RL scripts totaling 6{,}072 non-blank LOC, the single-source GPU kernel \code{kernel.cu} at 3{,}927 non-blank / 4{,}175 total lines, the Intel SYCL bridge \code{sycl\_bridge.sycl} at 276 non-blank / 307 total lines, plus pipeline scripts) organized into four sequential phases (Fig.~\ref{fig:timeline}).
+
+% --- Figure 1: Four-Phase Evolution Timeline ---
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=0.28cm and 0.32cm,
+  phase/.style={
+    rectangle, rounded corners=4pt, draw=#1!80!black, fill=#1!8,
+    line width=0.9pt, text width=3.65cm, minimum height=3.25cm,
+    align=left, inner sep=5pt, font=\scriptsize
+  },
+  header/.style={
+    rectangle, rounded corners=3pt, fill=#1!85!black, text=white,
+    font=\scriptsize\bfseries, align=center, text width=3.55cm, inner sep=3pt
+  },
+  arrow/.style={-{Stealth[length=6pt,width=4pt]}, thick, color=hmGray}
+]
+  \node[header=hmNavy] (h1) {Phase I: Real-Time Runtime\\(Nov 26--Dec 4, PR \#1--\#3)};
+  \node[header=hmBlue, right=of h1] (h2) {Phase II: Pure-Math V1$\to$V8\\(Dec 5--Dec 10, PR \#4--\#11)};
+  \node[header=hmTeal, right=of h2] (h3) {Phase III: Offline RL v1$\to$v5.1\\(Dec 10--Dec 17, \code{v0.1}$\to$\code{v0.2})};
+  \node[header=hmPurple, right=of h3] (h4) {Phase IV: v6 Falsification \& Dual-GPU\\(Dec 17--Dec 19, \code{v0.2.0+})};
+
+  \node[phase=hmNavy, below=0.12cm of h1] (p1) {
+    $\bullet$ Zero-dep Go HTTP/2 + SSE + ETag client\\
+    $\bullet$ \textit{Tsumogiri} baseline \& $\mu$s trace diagnostics\\
+    $\bullet$ Adaptive window probing: chi P95 $-15.2\%$\\
+    $\bullet$ PR \#2/\#3 code-review hardening \& budgets
+  };
+  \node[phase=hmBlue, below=0.12cm of h2] (p2) {
+    $\bullet$ $5^9$/$5^6$ 64-bit $O(1)$ shanten DP \& Bayes belief\\
+    $\bullet$ Depth-2 Bellman DP \& optimal stopping\\
+    $\bullet$ RTX 5080 Warp CUDA (71.6M verified rds)\\
+    $\bullet$ 4-tier \code{readGate}, \code{chi\_recheck}, \code{v0.1.0} freeze
+  };
+  \node[phase=hmTeal, below=0.12cm of h3] (p3) {
+    $\bullet$ Unified Go encoder (Schema \code{v1}$\to$\code{v3})\\
+    $\bullet$ \code{HangzhouActor} + HL-Gauss \code{OracleCritic}\\
+    $\bullet$ 1{,}470-game forensic audit (P0 drift fixes)\\
+    $\bullet$ \code{v5} beats V8 $+3.09$; routed \code{v5.1} champ
+  };
+  \node[phase=hmPurple, below=0.12cm of h4] (p4) {
+    $\bullet$ CUDA Graph roll (6.4--6.9$\times$) \& \code{gpueval}\\
+    $\bullet$ \code{LiveV6} single-pass conditioned opponents\\
+    $\bullet$ 17.3M-rd falsification: v4-lite / CRN / PIMC\\
+    $\bullet$ Windows NVIDIA + Linux Intel Arc stack
+  };
+
+  \draw[arrow] (p1.east) -- (p2.west);
+  \draw[arrow] (p2.east) -- (p3.west);
+  \draw[arrow] (p3.east) -- (p4.west);
+\end{tikzpicture}%
+}
+\caption{Four-phase engineering and research evolution of \code{Hachimitsu Mahjong} from initial commit (Nov.~26, 2026) to the cross-platform dual-engine \code{v0.2.0+} production system (Dec.~19, 2026).}
+\label{fig:timeline}
+\end{figure}
+
+Our four primary contributions are summarized as follows:
+\begin{enumerate}
+  \item \textbf{Zero-Dependency High-Concurrency Online Runtime:} We design and empirically validate a pure-standard-library Go runtime integrating HTTP/2 multiplexing, ETag conditional snapshots, a 4-tier priority-aging shared rate-limited read gate (\code{readGate}), exact-river post-pass chi rechecking (\code{chi\_recheck}), two-stage graceful draining, ELO-gated unlimited matchmaking, and 100\% open-hand replay archival.
+  \item \textbf{First-Principles Pure-Mathematical V8 Engine and Single-Source Dual-GPU Kernel:} We formulate 64-bit packed $O(1)$ wildcard shanten DP with complement convolution, Bayesian wall posteriors, seat-ordered competing risks, and depth-2 Bellman optimal stopping, converging to frozen V8 over 71.6M RTX~5080 rounds. A single \code{kernel.cu} source targets both Windows NVIDIA CUDA/NVRTC and Linux Intel oneAPI SYCL with 99.75\% raw CPU/GPU action agreement (zero non-tie divergence across 18{,}529 frames).
+  \item \textbf{End-to-End Offline RL Pipeline and Forensic Audit Remediation:} We unify feature encoding in Go (Schema \code{v3}), introduce zero-initialized algebraically foldable adapters in \code{HangzhouActor} alongside an asymmetric privileged HL-Gauss SymLog \code{OracleCritic}, bridge Go and PyTorch via zero-copy shared memory, and develop 9-class dual-teacher priority-routed KL League PPO. We detail the 1{,}470-game forensic audit that eliminated P0 train/serve observation drift and PPO attribution bugs, enabling \code{RL v5} to surpass frozen V8 by $+3.088\pm 0.433$ pts/match ($t=+7.13$) at 2.59--2.63\,ms P99 Go zero-CGO ONNX latency while establishing dual-teacher routed \code{RL v5.1} as the production champion.
+  \item \textbf{Large-Scale Controlled Falsification and Heterogeneous Deployment:} Using bucketed CUDA Graphs and GPU 10-table duplicate evaluation (up to 1{,}492 rounds/s) across 17.28M controlled outer rounds, we empirically falsify and prune Schema \code{v4-lite}, 1-step CRN call residuals, and online 32-world Belief-PIMC search (confirming strategy-fusion degradation), while shipping a unified NVIDIA CUDA and Intel Arc (XPU/OpenVINO/SYCL) production stack.
+\end{enumerate}
+
+% ==============================================================================
+% SECTION 2: FORMAL GAME MODEL & EVALUATION PROTOCOL
+% ==============================================================================
+\section{Formal Game Formulation and Statistical Evaluation Protocol}
+\label{sec:formulation}
+
+\subsection{Partially Observable Extensive-Form Game Model}
+\label{subsec:pomdp}
+
+We model a four-player, 8-round Hangzhou Mahjong match as a finite-horizon, zero-sum, multiplayer partially observable stochastic game $\mathcal{G} = \langle \mathcal{N}, \mathcal{S}, \{\mathcal{A}_i\}, \mathcal{T}, \{R_i\}, \mathcal{O}, H \rangle$ with player set $\mathcal{N}=\{0,1,2,3\}$ and horizon $H=8$ rounds. The 136-tile deck comprises four copies each of 34 tile types $t \in \{0,\dots,33\}$: Characters (\code{1w..9w}, $0..8$), Dots (\code{1b..9b}, $9..17$), Bamboos (\code{1t..9t}, $18..26$), six non-wildcard Honors (East/South/West/North/Red/Green, $27..32$), and the universal wildcard \textit{White Dragon} (\code{TileBai}, $t=33$). The final 20 wall tiles form the dead wall (\code{DeadWallTiles = 20}), leaving live wall $W_{\mathrm{live}} = \max(0, W - 20)$; reaching $W_{\mathrm{live}}=0$ without a win yields a zero-point draw (\textit{Ryukyoku}).
+
+At decision step $\tau$, the ground-truth state $s_\tau \in \mathcal{S}$ includes all four private hands, open/concealed melds, chronological discard rivers, dealer index, \textit{CatchPlay} / \textit{Piao} chain state, cumulative scores, and unseen wall ordering. To prevent information leakage between training and serving, acting seat $i$ strictly observes the redacted public projection:
+\begin{equation}
+  o_{i,\tau} = \operatorname{PublicView}(s_\tau, i),
+  \label{eq:public_view}
+\end{equation}
+which exposes seat $i$'s private hand and all public table state while strictly redacting opponent hands, wall order, and \textbf{opponent concealed kong (\code{MeldAnGang}) tile identities}. All legal decisions map into a unified 74-dimensional discrete action space $\mathcal{A}=\{0,1,\dots,73\}$, summarized together with exact Hangzhou Mahjong rules in Table~\ref{tab:rules_actions}.
+
+\begin{table}[htbp]
+\centering
+\caption{Exact Hangzhou Mahjong rules, asymmetric zero-sum payoff matrix, and 74-action discrete encoding.}
+\label{tab:rules_actions}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.3cm}>{\raggedright\arraybackslash}p{3.4cm}Y@{}}
+\toprule
+\textbf{Category} & \textbf{Specification / IDs} & \textbf{Exact Rule Semantics} \\
+\midrule
+Deck \& Limits & $t \in [0,33]$, 136 tiles & Suits $0..26$, honors $27..32$, universal wildcard \code{TileBai} ($33$); 20-tile dead wall; maximum 2 \textit{Chi} melds per seat (\code{MaxChiMelds=2}) \\
+Winning \& Fan & \textit{Zimo} only; Std / \textit{Baotou} / \textit{Qidui} & No discard-win (\textit{Ron}) or kong-robbing; branch-specific \textit{Baotou} (pre-draw wildcard single-wait pair) multiplies fan by $2\times$; closed Seven Pairs (\textit{Qidui}) scores base $2^{1+q}$ ($q$ natural 4-of-a-kinds in closed hand, $+1$ if 4 \code{TileBai} with 0 odd tiles), plus $2\times$ if \textit{Qidui-Baotou} (max over legal branches) \\
+\textit{Piao} \& \textit{CatchPlay} & \code{ChainCount} $c\in[0,6]$, \code{ChainPiao} $c_p\in[0,3]$ & Unbroken \textit{Piao} and \textit{Gang} (\textit{AnGang}/\textit{BuGang}/\textit{MingGang}) chains increment $c \leftarrow c+1$ (fan $\times 2^c$); any \code{TileBai} discard triggers a \textit{CatchPlay} freeze (no rival \textit{Peng}/\textit{Chi}/\textit{MingGang}/\textit{BuGang}; forced \textit{tsumogiri} except rival \textit{Zimo} Hu or \textit{AnGang}) \\
+Special Clauses & Four-Whites / \code{YouCaiBiKao} & Holding + \textit{Piao}-chaining all 4 wildcards ($j_{14}+c_p=4$) adds $2\times$; under \code{YouCaiBiKao}, non-\textit{Qidui} wins holding a wildcard require \code{StdBaotou} or $c>0$ \\
+Asymmetric Payout & Base $b$, total fan $F$ & \textbf{Dealer win}: $+24bF$ (dealer), $-8bF$ each non-dealer; \textbf{Non-dealer win}: $+10bF$ (winner), $-8bF$ (dealer), $-1bF$ each remaining non-dealer; \textbf{winner takes dealer} \\
+\midrule
+Action Space & $a \in [0, 33]$ (34 actions) & Discard tile $t=a$ on draw or post-meld phase ($a=33$ from \textit{Baotou} triggers \textit{Piao}) \\
+(74 discrete IDs) & $a \in [34, 40]$ (7 actions) & $34$: \textit{Zimo} Hu; $35$: Pass; $36$: \textit{Peng}; $37/38/39$: \textit{Chi} Low/Mid/High; $40$: \textit{MingGang} \\
+& $a \in [41, 73]$ (33 actions) & Self-kong (\textit{AnGang} or \textit{BuGang}) on tile $t=a-41 \in [0,32]$ (\code{TileBai} cannot be konged) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Let $w \in \mathcal{N}$ denote the winning seat, $d \in \mathcal{N}$ the current dealer, and for each legal winning branch $b_{\mathrm{win}} \in \{\text{Std}, \text{Qidui}\}$ let $F_{\mathrm{base}}(b_{\mathrm{win}})$ be the base pattern fan ($1$ for Standard, $2^{1+q}$ for closed \textit{Qidui}) and $\text{BranchBT}(b_{\mathrm{win}})$ its branch-specific \textit{Baotou} indicator. Taking the maximum over legal branches, the total fan $F$ and per-round zero-sum score delta $\Delta_i$ are:
+\begin{equation}
+  F = \max_{b_{\mathrm{win}}}\!\left(F_{\mathrm{base}}(b_{\mathrm{win}}) \cdot 2^{\I[\text{BranchBT}(b_{\mathrm{win}})]}\right) \cdot 2^{\text{ChainCount}} \cdot 2^{\I[\text{FourBai}]},
+  \quad
+  \Delta_i =
+  \begin{cases}
+    +24\,bF, & w = d \land i = w, \\
+    -8\,bF,  & w = d \land i \neq w, \\
+    +10\,bF, & w \neq d \land i = w, \\
+    -8\,bF,  & w \neq d \land i = d, \\
+    -1\,bF,  & w \neq d \land i \notin \{w, d\}.
+  \end{cases}
+  \label{eq:payoff}
+\end{equation}
+On a dead-wall draw, $\Delta_i=0$ and dealer persists ($d'=d$); otherwise $d'=w$. Match total score is $S_i = \sum_{r=1}^{8} \Delta_{i,r}$ with $\sum_{i=0}^{3} S_i = 0$.
+
+\subsection{Duplicate Variance Reduction and Ten-Table Room-Block Statistical Gating}
+\label{subsec:eval_protocol}
+
+Because exponential \textit{Baotou/Piao} multipliers induce extreme single-round score variance ($\pm 96$ to $\pm 1{,}536$), naive independent Monte Carlo evaluation suffers from prohibitive standard errors and false positives. From pure-math V7 onward, \code{Hachimitsu Mahjong} enforces a strict \textbf{duplicate-match and 10-table room-block aggregation protocol} across \code{cmd/mathbench}, \code{internal/mathai/gpubench}, and \code{cmd/gpueval}:
+
+\begin{enumerate}
+  \item \textbf{Deterministic Duplicate Mirroring and Seat Rotation:} Using identical PCG64 DXSM~\cite{oneill2014pcg} wall-shuffle seeds $\omega$:
+    \begin{itemize}
+      \item \emph{2v2 Mirror Duplicate:} Each seed runs both diagonal seating assignments $(A,B,A,B)$ and $(B,A,B,A)$, canceling deal luck and initial dealer advantage via paired difference $D_\omega = \frac{1}{2}[(S_A^{(1)}-S_B^{(1)}) + (S_A^{(2)}-S_B^{(2)})]$.
+      \item \emph{1v3 Four-Seat Rotation with \code{-shuffle-seats}:} Against heterogeneous opponents $(O_1,O_2,O_3)$, candidate $A$ rotates through all four seats per seed while deterministically shuffling opponent relative seating per table inside each 10-table room block; by zero-sum conservation, candidate margin over field mean is $D_\omega = S_A - \frac{1}{3}\sum_{j=1}^3 S_{O_j} = \frac{4}{3}S_A$.
+    \end{itemize}
+  \item \textbf{Ten-Table Room-Block Aggregation:} Matching the official \code{aihangma.com} 10-table room ranking format, every ten consecutive independent seeds form one independent room-block observation $g \in \{1,\dots,G\}$ (incomplete tail blocks excluded). We report room score margin \code{RoomDiff}, block standard error \code{RoomSE} with Student-$t$ 95\% confidence intervals ($\mathrm{df}=G-1$), pairwise room win rate \code{RoomPairW} (requiring lower 95\% bound $>50\%$), all-rival rank win rate \code{RoomRankPairW}, room first-place rate \code{Room1st}, and fourth-place avoidance rate \code{Room4th}.
+  \item \textbf{Exact Common Random Numbers (CRN) and Multi-Arm FWER Control:} In GPU duplicate evaluation (\code{cmd/gpueval}), candidate policies share identical seeds, opponent lineups, and seat shuffles so block-level differences $d_g = Y_g(P_1) - Y_g(P_0)$ cancel exogenous variance; multi-arm factorial studies apply simultaneous Studentized $\max\text{-}t$ and Bonferroni critical thresholds.
+\end{enumerate}
+
+% ==============================================================================
+% SECTION 3: ZERO-DEPENDENCY HIGH-CONCURRENCY ONLINE RUNTIME
+% ==============================================================================
+\section{Zero-Dependency High-Concurrency Online Runtime}
+\label{sec:runtime}
+
+Rather than building offline algorithms in isolation, \code{Hachimitsu Mahjong} followed a \textbf{transport-first engineering methodology}: establish deterministic online communication, microsecond observability, and fault recovery before iterating decision strength. Following the initial commit on November~26, 2026 (\code{8fb089a}), PRs~\#1--\#3 (December~2--4) established a zero-third-party-dependency Go runtime that evolved through V3--V8 and \code{v0.2.0+} into a battle-tested 10-table concurrent tournament engine.
+
+\subsection{Transport Layer, Microsecond Telemetry, and Adaptive Window Probing}
+\label{subsec:transport}
+
+\code{internal/platform} maintains a per-account fixed-route HTTP/2 connection pool (\code{MaxConnsPerHost = 64}, explicit \code{gzip} decoding, unified \code{hachimitsu-go/0.2.0} client headers). To prevent silent HTTP/2 retry replay of non-idempotent game actions, every \code{POST /action} explicitly clears \code{req.GetBody}; \code{APIError} strips credentials, URLs, and raw response bodies so \code{MAJIANG\_TOKEN} never leaks to logs.
+
+On November~27, 2026, four same-host \textit{tsumogiri} (draw-discard baseline) processes were benchmarked in a private official room using \code{internal/timing} (JSONL microsecond-resolution trace recorder) and \code{internal/timingreport} (cross-seat latency analyzer joining client traces with official replays). That baseline uncovered a structural timing asymmetry: whereas \textit{Peng} response windows were woken immediately by Server-Sent Events (SSE) watermarks (172/174 windows; cross-seat P95 confirmation 94.207\,ms), \textit{Chi} windows open silently after the fixed 1\,s \textit{Peng} timeout without emitting a fresh SSE watermark. Under legacy periodic polling, all 58 \textit{Chi} windows were discovered passively, inflating discard-to-\textit{Chi}-confirmation P95 latency to \textbf{1{,}294.335\,ms}.
+
+On November~28, the \code{adaptive} scheduler introduced four upgrades: (1) scheduling a targeted boundary probe (\code{phase\_probe}) at \code{PengTimeoutSec} upon observing an exact $+1$ river increment entering \code{response\_peng}; (2) suppressing already-covered in-flight SSE watermarks (263 suppressed in flight on Nov.~28); (3) monotonic \code{(round, seq, seat)} snapshot guards; and (4) relaxing room-list polling to 2\,s once all $M$ tables attach. As reported in Table~\ref{tab:latency_nov}, \code{phase\_probe} captured 53/55 \textit{Chi} windows, reducing \textbf{discard-to-\textit{Chi}-confirmation P95 latency by 15.2\% (1{,}294.335\,ms $\to$ 1{,}097.727\,ms, $-196.608$\,ms)}, cutting local pass wakeup-to-ACK P95 by 31.2\%, and reducing room-detail HTTP calls from 1{,}036 to 257. Read-only alternating route checks (\code{internal/routecheck}, 20 warm pairs on \code{GET /api/me}) showed only a 0.549\,ms median gap between \code{direct} (36.980\,ms) and \code{env} (37.529\,ms), below the 5\,ms/15\% switch gate.
+
+\begin{table}[htbp]
+\centering
+\caption{Phase I (Nov.~27 vs.\ Nov.~28, 2026) live four-seat communication latency acceptance and route comparison (ms).}
+\label{tab:latency_nov}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabularx}{\textwidth}{@{}Yrrrrr@{}}
+\toprule
+\textbf{Live Metric (Same-Host 4-Seat Table, HTTP/2 Reuse)} & \textbf{Samples ($n_0/n_1$)} & \textbf{11/27 P50} & \textbf{11/28 P50} & \textbf{11/27 P95} & \textbf{11/28 P95 ($\Delta$)} \\
+\midrule
+Discard POST $\to$ Opponent \textit{Chi} window confirmed & 58 / 55 & 1{,}245.183 & \textbf{1{,}081.343} & 1{,}294.335 & \textbf{1{,}097.727} ($-15.2\%$) \\
+Discard POST $\to$ \textit{Chi} pass ACK received & 58 / 55 & 1{,}277.951 & \textbf{1{,}130.495} & 1{,}327.103 & \textbf{1{,}146.879} ($-13.6\%$) \\
+Discard POST $\to$ Opponent \textit{Peng} window confirmed & 174 / 165 & 77.823 & 77.823 & 94.207 & \textbf{86.015} ($-8.7\%$) \\
+Local pass: wakeup origin $\to$ ACK verified & 232 / 220 & 78.847 & 79.871 & 127.999 & \textbf{88.063} ($-31.2\%$) \\
+Pre-pass client rate-limit pacing wait & 232 / 220 & 0.000 & 0.000 & 27.391 & \textbf{1.071} \\
+Single \code{pass} HTTP round-trip & 232 / 220 & 38.399 & 39.935 & 44.543 & 43.519 \\
+\midrule
+\multicolumn{6}{@{}p{\textwidth}@{}}{\scriptsize Additional gates: 4-seat state reads per discard fell from 40.703 to 40.063 ($-1.6\%$); room polls dropped from 1{,}036 to 257; replay pass pairing 220/220 (0 server auto-plays). Alternating read-only route probe (\code{GET /api/me}, 20 warm pairs): \code{env} cold 136.102\,ms / warm P50 37.529\,ms / P95 42.663\,ms; \code{direct} cold 130.068\,ms / warm P50 36.980\,ms / P95 40.572\,ms.} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Code-Review Hardening, Four-Tier Priority-Aging \texorpdfstring{\code{readGate}}{readGate}, and \texorpdfstring{\code{chi\_recheck}}{chi\_recheck}}
+\label{subsec:readgate}
+
+On December~4, 2026 (PRs~\#2--\#3, commits \code{187bf10} and \code{d6c42ca}), a formal code review (\code{code-review.md}) and remediation sprint eliminated subtle concurrency hazards and introduced per-table conditional ETag snapshots (\code{snapshotCache} issuing \code{If-None-Match} for \code{HTTP 304 Not Modified}, initially default-off until promoted to default in V3, \code{3520017}): atomic log framing via \code{lockedWriter} for multi-table summaries, gating room-poll relaxation on total started tables (originally \code{seen >= tableM}, refined in \code{v0.2.0} to \code{started >= m} with zero unverified roster entries) so early table completion never degraded room polling back to 150\,ms, and resetting exponential SSE reconnect backoff (\code{250\,ms}$\to$\code{8\,s}) once a stream demonstrates health (advancing \code{seq} or remaining stable $\ge 30$\,s after its first frame).
+
+As 10-table public matchmaking scaled across V3--V8, two core scheduling primitives matured:
+\begin{enumerate}
+  \item \textbf{Four-Tier Priority-Aging Shared Read Gate (\code{internal/bot/read\_gate.go}):} All ten tables in a room share a single \code{readGate} pacing \code{/state} permits every $\Delta t_{\mathrm{pace}}=70\,\text{ms}$ ($\approx 14.29$\,req/s, safely beneath the 15--16\,req/s platform limit), applying slow-RTT holds when RTT $\ge 135\,\text{ms}$ and global cooldowns on \code{HTTP 429}. Permits arbitrate four queues---\code{readResponse(0)} (1\,s claim probes and discard SSE), \code{readUrgent(1)} (3\,s draw/resync/reconnect), \code{readBackground(2)} (idle watchdogs), and \code{readFinal(3)} (terminal score capture, never preempting live tables)---augmented with anti-starvation aging (promoting after 450\,ms / 850\,ms) and \textbf{in-place SSE priority upgrades} (for timer-origin waiters) that preserve original FIFO \code{ticket} ordering (Algorithm~\ref{alg:readgate}).
+  \item \textbf{Non-Hashed Exact-River Post-Pass Chi Rechecking (\code{internal/bot/chi\_recheck.go}):} When passing a \textit{Peng} window on the left opponent's discard while holding a legal \textit{Chi}, generic probes can miss the immediately following \textit{Chi} window. V8 introduced a strictly bounded single \code{chi\_recheck} obligation keyed by an exact (non-hashed) four-river \code{discardIdentity} (88-byte struct storing the serialized rivers built via a 140-byte stack buffer covering $\le 136$ tiles + 4 separators) with an absolute deadline and stale-reconnect cursor fences.
+\end{enumerate}
+
+\begin{algorithm}[htbp]
+\caption{Four-Tier Priority-Aging Shared Rate-Limited Read Gate (\code{readGate})}
+\label{alg:readgate}
+\small
+\begin{algorithmic}[1]
+\Require Priority wait queues $Q_0, Q_1, Q_2, Q_3$; monotonic clock $t_{\mathrm{now}}$; shared throttle deadlines $t_{\mathrm{pace}}, t_{\mathrm{cool}}$
+\Ensure Selected waiter $w^\star$ with exact per-waiter \code{cooldown}/\code{pace} attribution
+\State $w^\star \leftarrow \text{nil},\; p_{\mathrm{best}} \leftarrow 255$
+\For{$p \in \{0, 1, 2, 3\}$}
+  \ForAll{$w \in Q_p$}
+    \State $a \leftarrow t_{\mathrm{now}} - w.\text{enqueuedAt}$;\quad $p_{\mathrm{eff}} \leftarrow p$
+    \If{$w.\text{intent} \neq \text{nil}$}
+      \If{$w.\text{intent.upgraded}$}\Comment{In-place SSE upgrade preserving original \code{ticket}}
+        \State $p_{\mathrm{eff}} \leftarrow \min(p_{\mathrm{eff}}, w.\text{intent.sseTier})$
+      \EndIf
+      \If{$w.\text{intent.recheckAt} > 0 \land t_{\mathrm{now}} \ge w.\text{intent.recheckAt}$}
+        \State $p_{\mathrm{eff}} \leftarrow 0$\Comment{Targeted \code{chi\_recheck} deadline reached}
+      \EndIf
+    \EndIf
+    \If{$p_{\mathrm{eff}} = 1 \land a \ge 450\,\text{ms}$}
+      \State $p_{\mathrm{eff}} \leftarrow 0$
+    \ElsIf{$p_{\mathrm{eff}} = 2$}
+      \If{$a \ge 850\,\text{ms}$}
+        \State $p_{\mathrm{eff}} \leftarrow 0$
+      \ElsIf{$a \ge 450\,\text{ms}$}
+        \State $p_{\mathrm{eff}} \leftarrow 1$
+      \EndIf
+    \EndIf
+    \If{$w^\star = \text{nil} \lor p_{\mathrm{eff}} < p_{\mathrm{best}} \lor (p_{\mathrm{eff}} = p_{\mathrm{best}} \land w.\text{ticket} < w^\star.\text{ticket})$}
+      \State $w^\star \leftarrow w,\; p_{\mathrm{best}} \leftarrow p_{\mathrm{eff}}$
+    \EndIf
+  \EndFor
+\EndFor
+\State \textbf{wait until} $t_{\mathrm{now}} \ge \max(t_{\mathrm{pace}}, t_{\mathrm{cool}})$ (attributing wait strictly to leading candidate $w^\star$)
+\State Dequeue $w^\star$, set $t_{\mathrm{pace}} \leftarrow t_{\mathrm{now}} + 70\,\text{ms}$, grant permit, and return $w^\star$
+\end{algorithmic}
+\end{algorithm}
+
+At the room-lifecycle level, the runtime supports \textbf{two-stage \code{SIGINT} graceful draining} (first interrupt halts new room admissions while finishing all active tables, ELO settlement, and replay archiving; second interrupt cancels immediately with exit code 130), \textbf{bounded post-room ELO settlement polling} (up to 8 polls / 25\,s verifying incremented \code{games\_played} before admitting another room, with commit \code{e57c9b1} enabling unlimited matchmaking when \code{--target-elo} is given without \code{--rooms} or with \code{--rooms 0}, guarded by a 3-consecutive-room error circuit breaker), and automatic open-hand replay archival (\code{replay\_archive.go}, 450\,ms inter-request pause, $\sim$2\,req/s including RTT). Fig.~\ref{fig:sys_arch} depicts the complete \code{v0.2.0} dual-engine system architecture.
+
+% --- Figure 2: End-to-End Dual-Engine System Architecture ---
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  box/.style={
+    rectangle, rounded corners=3pt, draw=#1!75!black, fill=#1!8,
+    line width=0.8pt, align=center, font=\scriptsize, inner sep=4pt, minimum height=0.78cm
+  },
+  group/.style={
+    rectangle, rounded corners=5pt, draw=#1!60!black, dashed, fill=#1!3,
+    line width=0.7pt, inner sep=6pt
+  },
+  arr/.style={-{Stealth[length=5pt,width=3.5pt]}, semithick, color=hmGray},
+  biarr/.style={{Stealth[length=5pt,width=3.5pt]}-{Stealth[length=5pt,width=3.5pt]}, semithick, color=hmTeal!80!black}
+]
+  % Top layer: 3 subsystems
+  \node[box=hmNavy, text width=4.55cm] (online) {\textbf{Online Match Runtime (\code{cmd/hachimitsu})}\\HTTP/2 $\cdot$ SSE $\cdot$ ETag $\cdot$ 4-Tier \code{readGate}\\\code{chi\_recheck} $\cdot$ ELO Gate $\cdot$ Replay Archive};
+  \node[box=hmBlue, text width=4.55cm, right=0.50cm of online] (bench) {\textbf{Offline Sim \& Duplicate Benchmarks}\\\code{cmd/mathbench} (CPU 2v2/1v3 + GPU)\\\code{cmd/gpueval} (10-Table GPU Evaluator)};
+  \node[box=hmTeal, text width=4.55cm, right=0.50cm of bench] (rlgo) {\textbf{Offline RL Data \& Env Servers}\\\code{cmd/rldata} (V8 Gen / Replay Audit)\\\code{cmd/rlenv} (Multi-Core LPT VecEnv)};
+
+  % Middle layer: Shared Go Core
+  \node[box=hmAmber, text width=4.55cm, below=0.72cm of online] (ort) {\textbf{Dynamic ONNX Engine (\code{rlinfer})}\\Win Zero-CGO \code{LazyDLL} / Linux \code{dlopen}\\CPU $\cdot$ Intel OpenVINO GPU $\cdot$ CUDA};
+  \node[box=hmBlue, text width=4.55cm, below=0.72cm of bench] (math) {\textbf{Frozen Pure-Math V8 Core (\code{mathai})}\\$5^9/5^6$ $O(1)$ DP $\cdot$ Bayes Belief $\cdot$ Depth-2\\Single-Source Dual-GPU (CUDA + SYCL)};
+  \node[box=hmTeal, text width=4.55cm, below=0.72cm of rlgo] (feat) {\textbf{Unified Encoder \& Zero-Copy SHM}\\\code{rlfeat}: Schema \code{v3} (\code{96$\times$34/4$\times$24/152})\\\code{rlshm}: Win32 FileMap / POSIX \code{/dev/shm}};
+
+  % Bottom layer: PyTorch Training & Export Stack
+  \node[box=hmPurple, text width=14.85cm, below=1.42cm of math] (py) {\textbf{Cross-Backend PyTorch Offline RL Training Stack (\code{rl/*.py} --- NVIDIA CUDA / Intel XPU BF16)}\\
+  \code{HangzhouActor} (3.28M folded) + Asymmetric Privileged \code{OracleCritic} (HL-Gauss 101-bin) $\cdot$ Stage-1 V8 Soft-EV Distill $\cdot$ \code{LiveV6} Opponents\\
+  Bucketed \code{CUDAGraphPolicyRunner} $\cdot$ Dual-Teacher 9-Class Routed League PPO $\cdot$ Lossless Folding \code{export\_onnx.py} ($\max\Delta < 10^{-4}$)};
+
+  \begin{scope}[on background layer]
+    \node[group=hmNavy, fit=(online)(bench)(rlgo)(ort)(math)(feat), inner ysep=10pt, label={[font=\scriptsize\bfseries\color{hmNavy},anchor=north west]north west:Zero-Third-Party-Dependency Go Codebase (78 files / 26,960 LOC)}] (goframe) {};
+  \end{scope}
+
+  \draw[arr] (online) -- (ort);
+  \draw[arr] (online.south east) -- (math.north west);
+  \draw[arr] (bench) -- (math);
+  \draw[arr] (bench.south west) -- (ort.north east);
+  \draw[arr] (bench.south east) -- (feat.north west);
+  \draw[arr] (rlgo) -- (feat);
+  \draw[arr] (rlgo.south west) -- (math.north east);
+  \draw[arr] (ort.south east) -- ++(0,-0.20) -| (feat.south west);
+  \draw[arr] (feat) -- (math);
+
+  \draw[biarr] (feat.south) -- node[pos=0.72, left, font=\tiny\color{hmTeal!80!black}, fill=white, inner sep=1.5pt]{64B-aligned Zero-Copy SHM + TCP Control} (py.north -| feat.south);
+  \draw[arr, color=hmPurple, thick] (py.north -| ort.south) -- node[pos=0.28, right, font=\tiny\color{hmPurple}, fill=white, inner sep=1.5pt]{\code{rl\_champion.onnx} + Parity Fixture} (ort.south);
+\end{tikzpicture}%
+}
+\caption{End-to-end dual-engine architecture of \code{Hachimitsu Mahjong v0.2.0}. Live serving, offline evaluation, and RL training share identical Go rule (\code{internal/mathai}) and Schema \code{v3} feature (\code{internal/rlfeat}) implementations, preventing train--serve drift by construction.}
+\label{fig:sys_arch}
+\end{figure}
+
+% ==============================================================================
+% SECTION 4: PURE-MATHEMATICAL SOLVER (V1 -> V8) & SINGLE-SOURCE DUAL-GPU ENGINE
+% ==============================================================================
+\section{Pure-Mathematical Solver Evolution (\texorpdfstring{V1$\to$V8}{V1->V8}) and Single-Source Dual-GPU Simulation}
+\label{sec:mathai}
+
+With the online transport foundation stabilized, Phase~II (December~5--10, 2026; PRs~\#4--\#11, culminating in milestone release \code{v0.1.0}) focused on constructing a zero-weight pure-mathematical decision engine (\code{internal/mathai}) grounded in probabilistic belief modeling, Bellman dynamic programming~\cite{bellman1957dp}, and optimal stopping. Iterated across seven generations (V2$\to$V8) and bit-frozen in \code{v0.1.0}, V8 continues in \code{v0.2.0} as the Stage-1 soft-EV distillation teacher, deterministic rule core, and strong benchmark baseline.
+
+\subsection{64-Bit Packed \texorpdfstring{$O(1)$}{O(1)} Wildcard Shanten DP and Complement Convolution}
+\label{subsec:suit_dp}
+
+Because \code{TileBai} can substitute for any tile (even a fifth virtual copy when four natural copies are already held, verified against the official \code{aihangma.com} fan calculator), every hand must simultaneously track four structural routes: Standard (\code{StdShanten}), Standard \textit{Baotou} (\code{StdBTShanten}), closed Seven Pairs (\code{QiduiShanten}), and Seven-Pairs \textit{Baotou} (\code{QiduiBTShan}). To eliminate recursive search overhead inside depth-2 Bellman lookahead, \code{suit\_dp.go} precomputes exact finite-state deficit tables across all $5^9 = 1{,}953{,}125$ single-suit configurations and all $5^6 = 15{,}625$ non-wildcard honor configurations.
+
+For each state key, we store the minimum tiles required to form $k \in \{0,1,2,3,4\}$ complete melds without a pair ($D_0[k]$) and with one pair ($D_1[k]$), bit-packed into a single \code{uint64} (ten 5-bit fields plus bit~63 as a populated sentinel):
+\begin{equation}
+  \operatorname{Pack}(D_0, D_1) = 2^{63} \;\Big|\; \sum_{k=0}^{4} (D_0[k] \bmod 32)\, 2^{5k} \;\Big|\; \sum_{k=0}^{4} (D_1[k] \bmod 32)\, 2^{25+5k}.
+  \label{eq:pack_suit}
+\end{equation}
+The complete numbered-suit table occupies $1{,}953{,}125 \times 8\,\text{B} \approx 15.625\,\text{MB}$ and the honor table $125\,\text{KB}$ (\textbf{15.75\,MB} total), fitting comfortably in GPU memory / L2 cache for $\sim$1\,ns lookups. Given four non-wildcard group vectors $d^{(0..3)}$, open meld count $m$, target melds $K=4-m$, and held wildcards $j$, hand shanten reduces to $(\min,+)$ semiring convolution:
+\begin{align}
+  \operatorname{Deficit}_1(K) &= \min_{k_0+k_1+k_2+k_3=K} \min_{u \in \{0,1,2,3\}} \left( D_1^{(u)}[k_u] + \sum_{v \neq u} D_0^{(v)}[k_v] \right), \nonumber \\
+  \operatorname{StdShanten} &= \max\big(1,\, \operatorname{Deficit}_1(K) - j\big) - 1 = \max\big(0,\, \operatorname{Deficit}_1(K) - j - 1\big).
+  \label{eq:suit_conv}
+\end{align}
+In V5 (\code{20d0584}), we introduced \textbf{complement-convolution contexts (\code{HandSuitCtx})} precomputing the 3-group merged convolution $C^{(-u)}$ for each suit $u \in \{0..3\}$. Evaluating any hypothetical single-tile draw or discard modifies exactly one base-5 index ($\pm 5^{8-r}$ for numbered suits, $\pm 5^{5-r}$ for honors), yielding all four exact shanten branches and \textit{Baotou} indicators via one $O(1)$ lookup and a 5-element inner product---achieving a \textbf{lossless 3$\times$ solver speedup}.
+
+\subsection{Bayesian Wall Posteriors, Ordered Competing Risks, and Meld-Denial Defense}
+\label{subsec:belief}
+
+\code{belief.go} builds \code{TableBelief} strictly from single-seat public and private information:
+\begin{enumerate}
+  \item \textbf{Wildcard Wall-Survival Posterior:} Under the structural prior that skilled opponents never voluntarily discard non-\textit{Piao} wildcards, let $W$ denote remaining wall tiles and $N_{\mathrm{seen}} = N_{\mathrm{hand}} + N_{\mathrm{disc}}$ the sum of concealed opponent hand tiles and visible opponent discards (\code{totalOppDiscards}). The posterior probability that an unseen wildcard remains in the wall and the expected total opponent wildcards are:
+  \begin{equation}
+    q_{\mathrm{bai}} = \frac{W}{W + N_{\mathrm{seen}}}, \qquad
+    \E[J_{\mathrm{opp}}] = \text{Rem}[\text{Bai}] \cdot (1 - q_{\mathrm{bai}}).
+    \label{eq:joker_post}
+  \end{equation}
+  Ordinary tile weights incorporate turn progress and discard-river cues before normalization into \code{WallProb[34]}.
+  \item \textbf{Seat-Ordered Competing Risks:} Proceeding in turn order $o_1,o_2,o_3 = (i+1)\bmod 4, (i+2)\bmod 4, (i+3)\bmod 4$, opponent progression combines river length $d_o$, open melds $m_o$, and expected wildcards $\bar{J}_o$ via $z_o = d_o + 2.75\,m_o + 1.1\,\bar{J}_o$, mapped through a live-calibrated logistic curve (center $\mu=10.2$, temperature $T=2.7$) to ready probability $p_{\mathrm{tenpai}}(o)$, with explicit floors for 3-meld/4-meld hands and active \textit{Piao} ($\lambda_o = 0.85$). V7 replaced additive approximations with exact mass-conserving ordered competing risks:
+  \begin{equation}
+    \text{OppLossTurn} = \sum_{k=1}^{3} \left(\prod_{j < k} (1 - \lambda_{o_j})\right) \lambda_{o_k} L_{o_k},
+    \qquad
+    \text{SurvTurn} = \prod_{k=1}^{3} (1 - \lambda_{o_k}).
+    \label{eq:competing_risk}
+  \end{equation}
+  \item \textbf{Dynamic \textit{CatchPlay} Attenuation and D1 Correction:} During our own \textit{CatchPlay} freeze circle, opponent hazards contract dynamically via $\lambda_o^{\mathrm{frozen}} = \lambda_o \cdot \operatorname{clamp}(0.68 + 0.32 \times 0.65\,p_{\mathrm{tenpai}}(o),\, 0.68,\, 0.94)$. V8's \textbf{D1} pillar removed a legacy permanent historical-kong fan surcharge ($1+0.45g$) on ordinary draws while preserving \code{oppFrozenFanDelta} exclusively for \textit{CatchPlay} cost estimation.
+  \item \textbf{Zero-Mean Suit-River Activity and Hypergeometric Feeding Defense:} For each candidate discard $d$, hypergeometric claim probabilities for three-opponent \textit{Peng}/\textit{MingGang} (\code{feedPengScale=0.014}) and left-opponent \textit{Chi} (\code{feedChiScale=0.009}) are modulated by zero-mean per-opponent suit river activity (\code{riverSuitFeedWeight=\allowbreak 0.35}) and a turn-scaled 0-wildcard defense multiplier (\code{defenseFeedScale=\allowbreak 1.8}). Late-match trailing risk boosts (1.25/1.12) are retained while leading risk aversion is disabled.
+\end{enumerate}
+
+\subsection{Multi-Depth Bellman DP, Optimal Stopping, and the \texorpdfstring{V2$\to$V8}{V2->V8} Ladder}
+\label{subsec:bellman}
+
+\code{solver.go} layers exact Bellman backup operators $V_0 \to V_1 = \mathcal{T}(V_0) \to V_2 = \mathcal{T}(V_1)$:
+\begin{itemize}
+  \item \textbf{Analytical Base Value $V_0(H_{13}, w)$:} \textit{Baotou} hands use $O(1)$ closed-form \code{evalBaotouFast} and depth-2 recursive optimal stopping \code{evalBaotou13} (with V7's recursive unseen-wildcard stock depletion); 0-shanten hands solve finite-wall absorbing Markov chains (\code{evalTenpai13}) incorporating S2 meld-to-\textit{Baotou} (\code{tenpaiMeldBTScale=0.65}) and S6 narrow-wait upgrades; $s\ge 1$ hands evaluate absorbing Markov chains over all four branches (\code{Std}, \code{StdBT}, \code{Qidui}, \code{QiduiBT}).
+  \item \textbf{Depth-1 ($V_1$) and Depth-2 ($V_2$) Lookahead:} Up to 3-shanten hands run exact 1-step draw and S1 opponent-meld backups (\code{v1MeldScale=0.55}) accelerated by lossless $V_1$ dominance pruning; competitive 2-shanten discards (\code{bestMinSh == 2}) undergo exact 2-step Bellman contraction (\code{evalExactV2Sh2}).
+  \item \textbf{Optimal Stopping and Response Pillars:} \textit{Piao} vs.\ immediate \textit{Zimo} uses smooth margins (base 1.04, late wall 1.16, $\ge 8$-fan tax $+0.14$, trailing 0.99); claiming requires net EV hurdles of 0.15 (\textit{Peng}/\textit{MingGang}) and 0.20 (\textit{Chi}). V8 adds four zero-heuristic pillars verified over 29.2M cumulative GPU sweep rounds: \textbf{A1} (branch-wise draw improvement so lower \textit{Qidui} shanten never masks Standard progress), \textbf{E} (depth-matching 2-shanten Pass with $V_1$ meld continuations), \textbf{W3} (same-belief post-meld ready/\textit{Baotou} self-kong lookahead), and \textbf{D1} (historical-kong tax removal).
+\end{itemize}
+
+Table~\ref{tab:math_evolution} chronicles the complete V2$\to$V8 pure-math lineage across 71.6M cumulative RTX~5080 multi-stage sweep rounds, and Table~\ref{tab:v8_constants} lists the frozen V8 calibration constants shared bit-for-bit across Go CPU and GPU kernels.
+
+\begin{table}[htbp]
+\centering
+\caption{Chronological pure-mathematical solver evolution (V2$\to$V8), validation scale, and key quantitative gains.}
+\label{tab:math_evolution}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}p{1.65cm}Y>{\raggedright\arraybackslash}p{2.95cm}Y@{}}
+\toprule
+\textbf{Ver.} & \textbf{Date / Commit} & \textbf{Core Algorithmic \& System Advances} & \textbf{Validation Scale \& Latency} & \textbf{Headline Benchmark \& Live Results} \\
+\midrule
+V1/V2 & Dec 5 \code{da3d249} & $5^9/5^6$ shanten DP, exact rules, Bayes posterior, $V_0/V_1$ Bellman, \textit{Piao} stopping & 20 live rooms (1{,}600 rds), 0 errors/fallbacks & Live 1572 ELO (peak 1612 / 2-Dan, \#15/47) \\
+V3 & Dec 5 \code{3520017} & S1--S9 meld/tenpai/free-kong/sh=3 $V_1$ upgrades, smooth \textit{Piao}, priority gate, replay archive & Offline dup.\ bench + default ETag & Addressed high-ELO aggression lag; automated open-hand archival \\
+V4 & Dec 6 \code{4c99459} & Meld-to-\textit{Piao}, live hazard calibration (10.2/2.75), 0-joker denial, 3-tier gate & 100k unseen rds + 20 live rooms (200/200 replays) & $+1.080$ pts/m vs V3 ($t=+2.19, p=0.029$); live 1590$\to$\textbf{1652 ELO} (\#6/48, 8/4/4/4, $+958$) \\
+V5 & Dec 6 \code{20d0584} & \code{HandSuitCtx} lossless 3$\times$ DP speedup, exact sh=2 $V_2$, Suji/Kabe defense, aging gate & 3$\times$ faster CPU hot path & Unlocked depth-2 budget; eliminated gate starvation \\
+V6 & Dec 7 \code{c62a61f} & Winner-takes-dealer bonus, sh=2 post-meld $V_1$, \textbf{RTX 5080 CUDA Warp engine}, sim P0 fixes & Multi-million GPU sims; 99.66\% GPU/CPU parity & 2-order-of-magnitude eval speedup; 43 archived live rooms (3{,}431 wins) \\
+V7 & Dec 8 \code{39a8903} & Clean-core 5 exact fixes (post-meld kong, finite wall, ordered risk, circle feed, \textit{Piao} stock); 10-table stats & \textbf{42.4M} RTX 5080 rds + 400k CPU rds; P99 19.3--20.0 / 16.5--17.0\,ms & \code{RoomDiff}: CPU 400k $+1.921$ vs V6, $+20.787$ vs \code{live\_top}; GPU 1v3 $+19.065\pm 2.223$ (RPW 53.52\%) \\
+\textbf{V8} & Dec 9 \code{7fc9603} & 4 zero-heuristic pillars (A1 branch-wise imp., E sh=2 Pass $V_1$, W3 post-meld kong, D1 tax fix); \code{chi\_recheck} & \textbf{29.2M} RTX 5080 rds + 400k CPU rds; P99 \textbf{19.09 / 16.01\,ms} & 2M GPU vs V7: \code{RoomDiff} $\mathbf{+4.760\pm 0.966}$ ($t=+4.94$); vs \code{live\_top} $\mathbf{+28.607}$ ($t=+16.31$); 18{,}529 frames 0 non-tie diff \\
+\code{v0.1.0} & Dec 10 \code{56389a5} & Fold all V8 constants to \code{constexpr}, prune V2--V7 legacy paths, Go/CUDA ABI assertions & CUDA shmem $-368$\,B (3{,}064/1{,}840\,B) & Froze pure-math V8 teacher \& offline RL foundation \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Frozen pure-mathematical V8 calibration constants (identical across \code{belief.go}, \code{solver.go}, and \code{kernel.cu}).}
+\label{tab:v8_constants}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{5.1cm}rY@{}}
+\toprule
+\textbf{Constant Identifier} & \textbf{Value} & \textbf{Mathematical Role} \\
+\midrule
+\code{piaoBaseMargin / Late / Trail / Fan8Tax} & 1.04 / 1.16 / 0.99 / 0.14 & Smooth \textit{Piao} stopping margin vs.\ immediate \textit{Zimo} (base / late / trailing) and $\ge 8$-fan tax \\
+\code{frozenHazardRatio} & 0.68 & Base hazard freeze ratio for opponents under our \textit{CatchPlay} circle (clamped $\le 0.94$) \\
+\code{dealerKeepBonusBase} & 3.50 & Winner-takes-dealer Markov continuation value base (scaled by base score \& rounds left) \\
+\code{oppFanBase / oppFanPerJoker} & 1.25 / 0.65 & Baseline expected opponent winning fan and incremental fan per expected wildcard \\
+\code{liveHazProgShift} / inline meld wt & 10.2 / 2.75 & Live-calibrated opponent ready logistic midpoint (temp.\ 2.7) and per-meld progress weight (inlined post-\code{v0.1.0}) \\
+\code{feedPengScale / feedChiScale / riverSuitFeedWeight} & 0.014 / 0.009 / 0.35 & Hypergeometric \textit{Peng}/\textit{Chi} feeding scales and zero-mean suit-river activity weight \\
+\code{pengCallMargin / chiCallMargin} & 0.15 / 0.20 & Minimum net EV gain thresholds for accepting \textit{Peng}/\textit{MingGang} and \textit{Chi} \\
+\code{v1MeldScale / tenpaiMeldBTScale / qiduiRateScale} & 0.55 / 0.65 / 0.65 & S1 meld scale in $V_1/V_2$, S2 0-shanten meld-to-\textit{Baotou} scale, and $J\ge 1$ \textit{Qidui} rate calibration \\
+\code{defenseFeedScale} & 1.80 & Turn-scaled feeding defense multiplier for 0-wildcard high-shanten hands \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Single-Source Dual-GPU 32-Thread Warp / Sub-Group Simulation Engine}
+\label{subsec:dual_gpu}
+
+To eliminate CPU throughput bottlenecks during multi-million-round hypothesis testing, \code{internal/\allowbreak mathai/\allowbreak gpubench} maps \textbf{1 GPU Warp / Sub-group (32 threads) = 1 Table / 1 Decision}: lanes 0--31 evaluate all 34 candidate tiles in parallel (lanes 0--1 handling tiles 32--33), performing register-level shuffle reductions (\code{warpSum}) into shared memory while reading the resident 15.75\,MB packed shanten tables.
+
+\begin{enumerate}
+  \item \textbf{Windows Zero-CGO NVRTC and Compile-Time ABI Assertions:} On Windows, \code{cuda\_\allowbreak windows.go} loads \code{nvcuda.dll} and \code{nvrtc64\_*.dll} dynamically via \code{syscall.NewLazyDLL}, JIT-compiling and hash-caching \code{kernel.cu} with zero external Go dependencies. Compile-time Go array assertions (\code{types.go}) and C++ \code{static\_assert} lock all five cross-ABI struct layouts (\code{GpuRuleConfig=\allowbreak 16\,B}, \code{GpuMeld=8\,B}, \code{GpuView=\allowbreak 412\,B}, \code{GpuAction=\allowbreak 16\,B}, \code{GpuMatchOut=\allowbreak 488\,B}). On RTX~5080 (\code{sm\_120}), \code{sim\_matches\_kernel} and \code{eval\_views\_kernel} compile cleanly to \textbf{96 registers, 0\,B driver-reported local memory, 3{,}064\,B / 1{,}840\,B shared memory}, and 640 max threads/SM.
+  \item \textbf{Cross-Precision FP64/FP32 Parity:} Across 18{,}529 deterministic frames spanning V2--V8, GPU (FP32) and Go CPU (FP64) matched on \textbf{18{,}482/18{,}529 raw actions (99.75\%)} and \textbf{3{,}466/3{,}466 response windows (100\%)}; all 47 discard differences were exact value ties with maximum CPU final-tier $|\Delta\text{EV}| = 3.553\times 10^{-15}$ (zero non-tie divergence; \code{v0.1.0} folded 1{,}559-frame check: 99.62\%, max tie gap $8.9\times 10^{-16}$).
+  \item \textbf{Single-Source Linux Intel Arc oneAPI SYCL / Level-Zero Backend (\code{f9a94b6}, \code{0da0277}):} A compact wrapper (\code{sycl\_bridge.sycl}, 276 non-blank / 307 total lines) maps CUDA primitives directly to SYCL~2020 (\code{\_\_syncwarp()} $\mapsto$ \code{sycl::\allowbreak group\_barrier(\allowbreak sub\_group)}, \code{warpSum} $\mapsto$ \code{sycl::\allowbreak reduce\_over\_group}, \code{\_\_umul64hi} $\mapsto$ \code{sycl::mul\_hi}) and compiles the exact same \code{\#include "kernel.cu"} source. To guard against aggressive Intel Graphics Compiler (IGC) floating-point reassociation and register spilling, \code{gpu\_linux.go} and \code{train-rl.sh} bake strict flags: \code{-O3 -ffp-model=precise -fno-fast-math -fsycl -std=c++20 -Xs "-ze-opt-\allowbreak disable -ze-opt-\allowbreak large-register-file"}.
+\end{enumerate}
+
+% ==============================================================================
+% SECTION 5: OFFLINE REINFORCEMENT LEARNING (RL v1 -> v5.1)
+% ==============================================================================
+\section{Offline Reinforcement Learning Stack (\texorpdfstring{RL \code{v1}$\to$\code{v5.1}}{RL v1->v5.1})}
+\label{sec:rl}
+
+Although pure-math V8 approaches the ceiling of hand-crafted probabilistic heuristics, it faces two fundamental limits: (1)~low-dimensional parametric opponent curves cannot capture nuanced human/AI styles, early discard tells, or high-order river correlations; and (2)~depth-2 CPU Bellman search incurs 16--19\,ms P99 latency, constraining deeper lookahead. Starting December~10, 2026, the project built a full offline RL stack (RL \code{v1}$\to$\code{v5.1}) using frozen V8 as its Stage-1 teacher and simulation substrate.
+
+\subsection{Single-Source Go Feature Encoding (\texorpdfstring{Schema \code{v1}$\to$\code{v3}}{Schema v1->v3}) and Zero-Copy SHM IPC}
+\label{subsec:rlfeat_shm}
+
+Re-implementing feature extraction separately in Python and production serving is a notorious source of silent deployment drift. \code{Hachimitsu Mahjong} enforces a strict invariant: live ONNX inference (\code{internal/rlinfer}), Stage-1 dataset generation and replay export (\code{cmd/rldata}), PPO vectorized environments (\code{cmd/rlenv}), and GPU duplicate evaluation (\code{cmd/gpueval}) \textbf{all invoke the exact same Go encoder \code{internal/rlfeat}} over \code{PublicView()}-redacted states.
+
+Feature representations evolved backward-compatibly across three schemas (Table~\ref{tab:schema_params}):
+\begin{itemize}
+  \item \textbf{Schema \code{v1} (\code{72$\times$34} tile, \code{4$\times$24} river, \code{96} global):} Private hand counts, wildcard/draw/pending focus planes, four-seat melds and rivers, visible remaining counts, four-branch shanten deltas, and global match state.
+  \item \textbf{Schema \code{v2} (\code{80$\times$34}, \code{4$\times$24}, \code{96}):} Added 8 fine-grained acceptance and self-kong safety channels (e.g., channel~73 flagging whether post-kong min-shanten equals 0).
+  \item \textbf{Schema \code{v3} (Production: \code{96$\times$34}, \code{4$\times$24}, \code{152}):} Motivated by the Section~\ref{sec:audit} forensic audit, Schema \code{v3} preserves the exact semantics of \code{tile[0:80]} and \code{glob[0:96]} while appending 16 tile channels (unclipped Standard$\cup$\textit{Qidui} min-shanten-improving union acceptance $U/136$ and $U/R$, \textit{Qidui}-only acceptance $Q/R$, \textit{Baotou} acceptance $B/R$, soft-normalized same-shanten acceptance regret $\Delta U/(4+\Delta U)$, normalized expected ready fan $Z=F/(R+F)$ and $F/(F+U)$, and self-kong conditionals) plus 56 globals (five 8-wide action-conditioned response slots for \textit{Peng}/\textit{MingGang}/\textit{ChiLow}/\textit{ChiMid}/\textit{ChiHigh}, immediate take-now Hu score, and candidate maxima). Via loop fusion and pre-filtering, Go encoding runs in \textbf{10.03--10.12\,$\mu$s mean / 22.1--24.0\,$\mu$s P99 with 0 heap allocations (\code{0 allocs/op})} on 43{,}820 replay frames (measured on the Dec.~13 \code{96ch/144g} audit benchmark).
+\end{itemize}
+
+To eliminate serialization overhead between Go simulation workers and PyTorch GPU learners, \code{internal/rlshm} and \code{rl/shm\_bridge.py} expose 64-byte-aligned \textbf{zero-copy named shared memory} (Win32 \code{CreateFileMappingW} on Windows; POSIX \code{/dev/shm} \code{mmap} on Linux) synchronized over a minimal loopback TCP control channel (\code{START/STEP/NEXT/RESET/QUIT}). Go's \code{cmd/rlenv} steps 512--1{,}024 parallel 8-round environments via multi-core Longest-Processing-Time (LPT) work-stealing, while PyTorch's \code{CUDAGraphPolicyRunner} (\code{rl/v6\_rollout.py}) lazily captures bucketed fixed-shape CUDA Graphs (\code{16, 32, ..., 768}) sharing a single memory pool---executing one H2D copy and one D2H action scatter per step, cutting PPO rollout wall-time $\sim$6.4--6.9$\times$ (38.7--41.5\,s eager $\to$ 6.0--6.1\,s) and raising steady-state full-PPO throughput from 1{,}176 median sps to \textbf{3{,}779--3{,}866 non-forced steps/s} (up to 7{,}961\,nf/s during critic-only warmup).
+
+\subsection{Neural Architecture: \texorpdfstring{\code{HangzhouActor}}{HangzhouActor} and Asymmetric \texorpdfstring{\code{OracleCritic}}{OracleCritic}}
+\label{subsec:network}
+
+Fig.~\ref{fig:nn_arch} illustrates our domain-specialized policy and value architectures (\code{rl/model.py}):
+
+% --- Figure 3: Neural Architecture Diagram ---
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  block/.style={
+    rectangle, rounded corners=3pt, draw=#1!75!black, fill=#1!10,
+    line width=0.8pt, align=center, font=\scriptsize, inner sep=4pt
+  },
+  smallb/.style={
+    rectangle, rounded corners=2pt, draw=#1!75!black, fill=#1!12,
+    line width=0.7pt, align=center, font=\tiny, inner sep=3pt
+  },
+  arr/.style={-{Stealth[length=4.5pt,width=3pt]}, semithick, color=hmGray},
+  dasharr/.style={-{Stealth[length=4.5pt,width=3pt]}, semithick, dashed, color=hmAmber!90!black}
+]
+  % === Left: HangzhouActor ===
+  \node[font=\footnotesize\bfseries\color{hmNavy}] at (4.95, 6.80) {(a) \code{HangzhouActor} (3.40M Train / 3.28M ONNX-Folded)};
+
+  \node[block=hmBlue, text width=2.75cm] (tilein) at (1.55, 5.75) {\code{tile} $[B, 96, 34]$\\(v2: 80 + v3: 16)};
+  \node[block=hmTeal, text width=2.35cm] (seqin) at (4.85, 5.75) {\code{seq} $[B, 4, 24]$\\4-Seat Rivers};
+  \node[block=hmTeal, text width=2.75cm] (globin) at (8.15, 5.75) {\code{glob} $[B, 152]$\\(v2: 96 + v3: 56)};
+
+  \node[block=hmBlue, text width=2.75cm] (stem) at (1.55, 4.15) {\textbf{Suit-Aware Stem}\\3$\times$9 Conv1d($k$=3)\\+ 7 Honors Conv1d($k$=1)};
+  \node[smallb=hmAmber, text width=1.95cm] (stemv3) at (4.40, 4.15) {\code{stem\_v3}\\Zero-Init Adapter\\(Folded at Export)};
+  \node[block=hmTeal, text width=3.55cm] (rivctx) at (7.65, 4.15) {\textbf{Per-Seat River Enc}\\2$\times$ Conv1d + Masked Pool\\$\to$ \code{[glob, riv]} + \code{ctx\_v3} $\to$ \code{ctx}};
+
+  \node[block=hmNavy, text width=5.65cm] (res) at (3.10, 2.55) {\textbf{6$\times$ Suit-FiLM-SE ResBlocks ($d=192$)}\\GroupNorm $\to$ SuitConv $\to$ \textbf{FiLM}($\gamma,\beta$) $\to$ SuitConv $\to$ SE};
+  \node[block=hmPurple, text width=5.65cm] (attn) at (3.10, 1.10) {\textbf{2$\times$ 4-Head Tile Self-Attention ($34\times 192$)}\\Global Cross-Suit Interaction (\textit{Qidui} / Complex Shapes)};
+  \node[smallb=hmAmber, text width=2.85cm] (aux) at (8.00, 1.10) {\textbf{Train-Only Aux Heads}\\(Stripped at Export)\\Opp Ready/BT/Joker/Hand};
+
+  \node[block=hmBlue, text width=3.10cm] (thead) at (1.85, -0.45) {\textbf{Tile Head} + \code{tile\_shortcut}\\Discard $[0..33]$ \& Kong $[41..73]$};
+  \node[block=hmTeal, text width=3.55cm] (rhead) at (5.85, -0.45) {\textbf{Resp Head} + \code{resp\_shortcut}\\MeanPool $\oplus$ Focus $\oplus$ \code{ctx} $\to$ 7};
+
+  \node[block=hmNavy, text width=7.20cm] (out) at (3.85, -1.75) {Concat 74 Logits + Legal Mask $(1-m)\cdot(-10^9)$ $\to$ $\pi_\theta(a \mid o)$};
+
+  \draw[arr] (tilein) -- (stem);
+  \draw[dasharr] (tilein.south east) -- (stemv3.north);
+  \draw[arr] (seqin.south) -- (rivctx.north west);
+  \draw[arr] (globin.south) -- (rivctx.north east);
+  \draw[arr] (stem) -- (res.north -| stem);
+  \draw[dasharr] (stemv3.south) -- (res.north -| stemv3);
+  \draw[arr] (rivctx.south) |- node[pos=0.72,above,font=\tiny]{\code{ctx} FiLM} (res.east);
+  \draw[arr] (res) -- (attn);
+  \draw[arr] (attn.south -| thead) -- (thead.north);
+  \draw[arr] (attn.south -| rhead) -- (rhead.north);
+  \draw[dasharr] (attn.east) -- (aux.west);
+  \draw[arr] (thead.south) -- (out.north -| thead);
+  \draw[arr] (rhead.south) -- (out.north -| rhead);
+
+  % === Right: OracleCritic ===
+  \node[font=\footnotesize\bfseries\color{hmRed}] at (13.30, 6.80) {(b) Asymmetric \code{OracleCritic} (Train-Only)};
+
+  \node[block=hmRed, text width=4.80cm] (oin) at (13.30, 5.45) {Public Features + \textbf{Privileged State}\\\code{o\_tile}$[B,16,34]$ (3 Opp Hands + True Wall)\\\code{o\_glob}$[B,24]$ (Opp Ready / BT / Jokers)};
+  \node[block=hmRed, text width=4.80cm] (oback) at (13.30, 3.55) {\textbf{Privileged Backbone}\\Suit-Aware Stem ($96+16\to d$)\\4--6$\times$ Suit-FiLM-SE + 1$\times$ 4-Head Attn};
+  \node[block=hmAmber, text width=4.80cm] (role) at (13.30, 1.75) {\textbf{Role-Conditioned Heads}\\\code{round\_head\_\{dlr,non\}}\\\code{match\_head\_\{dlr,non\}}};
+  \node[block=hmRed, text width=4.80cm] (hlg) at (13.30, -0.35) {\textbf{HL-Gauss SymLog 101-Bin Head}\\Support $[-25, +25]$, $\sigma = 0.75\Delta z$\\Cross-Entropy + Linear EV Decoding\\$\hat{V} = \sum_{k=1}^{101} p_k \symexp(z_k)$};
+
+  \draw[arr] (oin) -- (oback);
+  \draw[arr] (oback) -- (role);
+  \draw[arr] (role) -- (hlg);
+
+  \draw[dashed, color=hmGray!50] (10.15, 7.05) -- (10.15, -2.15);
+\end{tikzpicture}%
+}
+\caption{Neural architecture of \code{HangzhouActor} and asymmetric privileged \code{OracleCritic}. Schema \code{v3} adapters fold algebraically into the trunk at ONNX export (zero runtime FLOPs overhead), and auxiliary belief heads are stripped.}
+\label{fig:nn_arch}
+\end{figure}
+
+\begin{enumerate}
+  \item \textbf{Suit-Isolated Convolutions and FiLM-SE Conditioning:} Naive 1D convolutions across 34 tiles leak illegal sequence kernels across suit boundaries (e.g., \code{9w}--\code{1b}). \code{SuitAwareConv1d} reshapes the three numbered suits into $[3B, C, 9]$ with kernel width 3 while applying pointwise ($k=1$) convolutions to the 7 honor/wildcard slots. Six \code{SuitFiLMResBlock} layers~\cite{he2016resnet} ($d=192$, theoretical receptive field spanning all 9 suit ranks) inject context \code{ctx} (combining \code{glob} with a 2-layer masked mean/max-pooled \code{PerSeatRiverEncoder}) via FiLM modulation~\cite{perez2018film} $\tilde{h} = \operatorname{GN}(h)\odot(1+\gamma(\text{ctx}))+\beta(\text{ctx})$ and Squeeze-and-Excitation~\cite{hu2018senet}.
+  \item \textbf{Tile Self-Attention, Equivariant Dual Heads, and Auxiliary Belief Supervision:} Two 4-head \code{TileSelfAttentionBlock} layers~\cite{vaswani2017attention} perform global cross-suit reasoning over all 34 tile tokens. \code{tile\_head} outputs equivariant discard (34) and self-kong (33) logits; \code{resp\_head} fuses global average pooling, focus-tile embedding (drawn tile ch.~4 or pending discard ch.~5), and \code{ctx} to produce the 7 response logits. During training, auxiliary heads (96{,}504 params) predict each opponent's ready/\textit{Baotou} status, wildcard count, and tile presence ($\mathcal{L}_{\mathrm{aux}} = \mathcal{L}_{\mathrm{tb}} + 0.5\mathcal{L}_{\mathrm{jk}} + 1.5\mathcal{L}_{\mathrm{tiles}}$), then are stripped on export.
+  \item \textbf{Zero-Initialized Algebraically Foldable Adapters:} Appended Schema \code{v3} inputs enter through bias-free zero-initialized branches (\code{stem\_v3}, \code{ctx\_v3}) and zero-output residual shortcuts (\code{tile\_shortcut}, \code{resp\_shortcut}), guaranteeing exact step-0 behavior preservation during schema upgrades. At ONNX export, \code{fold\_adapters\_()} folds \code{stem\_v3}/\code{ctx\_v3} weights directly into \code{stem} and \code{ctx\_mlp[0]}, yielding \textbf{3{,}281{,}764 deployed parameters ($\sim$13.3\,MB FP32)} with zero extra inference FLOPs.
+  \item \textbf{Asymmetric Privileged HL-Gauss SymLog \code{OracleCritic}:} Combining asymmetric actor-critic~\cite{pinto2018asymmetric} with distributional classification~\cite{bellemare2017distributional,imani2018distributional,farebrother2024stop} and symlog scaling~\cite{hafner2025dreamerv3}, \code{OracleCritic} receives exact opponent hands and wall counts (\code{o\_tile[16,34]}, \code{o\_glob[24]}) and splits dealer/non-dealer heads (\code{role\_conditioned=True}). To tame heavy-tailed 16--64 fan payoffs without MSE gradient explosions, targets $\tilde{y}\in[-25,+25]$ are transformed via $\symlog(x)=\operatorname{sign}(x)\ln(1+|x|)$ onto $K=101$ uniform histogram bins ($\sigma=0.75\Delta z$, renormalized over $[e_0, e_K]$) trained with cross-entropy, while expectations are decoded \textbf{linearly} to eliminate Jensen's inequality bias:
+  \begin{align}
+    \tilde{p}_k(y) &= \Phi\!\left(\frac{e_k - \symlog(\tilde{y})}{\sigma}\right) - \Phi\!\left(\frac{e_{k-1} - \symlog(\tilde{y})}{\sigma}\right),
+    & p_k(y) &= \frac{\tilde{p}_k(y)}{\sum_{j=1}^{101}\tilde{p}_j(y)}, \nonumber \\
+    \hat{V}(s) &= \sum_{k=1}^{101} \operatorname{softmax}(u)_k \cdot \symexp(z_k).
+    \label{eq:hl_gauss}
+  \end{align}
+\end{enumerate}
+
+\begin{table}[htbp]
+\centering
+\caption{Feature schema progression, verified exact PyTorch parameter counts, and \code{LiveV6} opponent fidelity.}
+\label{tab:schema_params}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}p{3.4cm}rrY@{}}
+\toprule
+\textbf{Module / Schema} & \textbf{Input Shape (\code{tile} / \code{seq} / \code{glob})} & \textbf{Total Params} & \textbf{Deployed / Delta} & \textbf{Incremental Features or Measured Fidelity} \\
+\midrule
+Schema \code{v1} Actor & \code{72$\times$34} / \code{4$\times$24} / \code{96} & $\sim$3.31M & -- & Hand, melds, rivers, unseen counts, 4-branch shanten, globals \\
+Schema \code{v2} Actor & \code{80$\times$34} / \code{4$\times$24} / \code{96} & 3{,}352{,}977 & -- & +8 acceptance \& self-kong tenpai-safety channels (ch.~73) \\
+\textbf{Schema \code{v3} Actor} & \textbf{\code{96$\times$34} / \code{4$\times$24} / \code{152}} & \textbf{3{,}401{,}308} & \textbf{3{,}281{,}764} (ONNX) & Strips 96{,}504 aux \& folds 23{,}040 adapters; Go encode 10.03--10.12\,$\mu$s (144g audit, 0 alloc) \\
+\code{OracleCritic} (192/6) & \code{(96+16)$\times$34} / \code{4$\times$24} / \code{152+24} & 3{,}215{,}268 & 3{,}028{,}442 (shared) & Role-conditioned HL-Gauss 101-bin distributional critic (train-only) \\
+\code{OracleCritic} (160/4) & \code{(96+16)$\times$34} / \code{4$\times$24} / \code{152+24} & 1{,}732{,}996 & 1{,}597{,}754 (Run 14) & High-throughput critic configuration for Run 14 \& RL v6 \\
+\textbf{\code{LiveV6} Shared BC} & Schema \code{v3} + \code{(spec\_id, era\_id)} & 3{,}409{,}964 & \textbf{+8{,}656} (+0.25\%) & 18 specs $\times$ 5 eras in one GPU pass; dev NLL 0.3634$\to$\textbf{0.2904}, Top-1 88.24\%$\to$\textbf{89.30\%}, resp Top-1 91.43\%$\to$\textbf{92.74\%}; folded ONNX $\max\Delta=6.29\times 10^{-5}$; \code{gada} 8-fold LORO NLL 1.1974$\to$\textbf{0.7477} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Two-Stage Pipeline, Live Opponent Modeling, and \texorpdfstring{RL \code{v5.1}}{RL v5.1} Dual-Teacher Routed PPO}
+\label{subsec:rl_pipeline}
+
+Our offline RL training pipeline executes four disciplined stages:
+\begin{enumerate}
+  \item \textbf{Stage-1 V8 Soft-EV Distillation (\code{train\_distill.py}):} \code{cmd/rldata -mode generate} collects 15{,}000 matches (120k rounds) of V8 soft-EV action margins (\code{EVDiffCenti}) under mild Boltzmann exploration, distilling~\cite{hinton2015distilling} V8's policy into \code{HangzhouActor} while pre-training \code{OracleCritic} and belief heads.
+  \item \textbf{Real-World Opponent Behavioral Cloning (\code{LiveV5} \& \code{LiveV6}):} From archived live replays partitioned by SHA-256 era and strict UID quarantine (\code{cmd/rldata -mode export-replays}), \code{LiveV5} fits five specialist clones (\code{ajin}, \code{fan}, \code{control}, \code{youmiya}, \code{field}). \code{LiveV6} (\code{rl/live\_v6\_model.py}) unifies 18 specialist IDs $\times$ 5 eras onto a single Schema \code{v3} trunk via foldable low-rank bias projections into \code{ctx\_mlp[0]}, \code{resp\_head[2]}, and \code{tile\_head[2]} (+8{,}656 params total), regularized on the \emph{effective projected offsets} to yield exact Bayesian MAP shrinkage toward the pooled baseline while executing all opponents in one CUDA-Graph forward pass.
+  \item \textbf{Stage-2 Complete-Match League Asymmetric PPO (\code{train\_ppo.py}):} Training applies PPO-Clip~\cite{schulman2017ppo} and GAE~\cite{schulman2016gae} with zero-truncation \code{-complete-match} 8-round rollouts across a 10-category league (self-play EMA, PFSP~\cite{vinyals2019alphastar} historical snapshots, frozen incumbent, exact native V8, live BC specialists, and V8-biased presets), using category importance reweighting (\code{--cat-reweight}) to equalize gradient mass between native and neural tables. Cross-round dealer continuation supports both Rao-Blackwellized recursion $K(0)=0,\; K(k)=m+\gamma\rho K(k-1)$ ($\rho=(4p-1)/3$, terminal bonus $K(8-r)(\I[i=d']-0.25)$) and Exact 8-Round Linked Return (\code{--no-rb-round}, supervising \code{round\_head} via HL-Gauss CE and \code{match\_head} via scaled MSE on linearly decoded expectations).
+  \item \textbf{RL \code{v5.1} Dual-Teacher Forward-KL Initialization and 9-Class Priority Routing (\code{v5\_\allowbreak routing.py}, \code{v51\_\allowbreak dual\_init.py}):} Uniform KL regularization creates an unavoidable trade-off: strong KL freezes suboptimal early-turn tile efficiency, whereas weak KL erodes high-leverage tactical discipline (\textit{Hu/Piao}, non-tenpai \textit{BuGang}, dealer defense). RL \code{v5.1} partitions every state strictly from \textbf{pre-action legal observables} into nine priority-ordered mutually exclusive classes:
+  {\scriptsize
+  \begin{align*}
+    \text{Incumbent-Protected (}\pi_{\mathrm{v4}}\text{)}:\; &
+      \text{1.\,Hu/Piao}\to\text{2.\,NT-BuGang}\to\text{3.\,An/Ming/TP-Gang}\to\text{4.\,Dealer}\to\text{5.\,}J\ge 2\to\text{6.\,Late/Qidui} \\
+    & \text{(cosine KL: Cls\,1 } 0.050\!\to\!0.014,\;\text{Cls\,3 } 0.025\!\to\!0.006,\;\text{Cls\,4 } 0.028\!\to\!0.008, \\
+    & \phantom{(}\text{Cls\,6 } 0.020\!\to\!0.006\text{;\; Cls\,9 Rest: } 0.016\!\to\!0.005\text{)} \\
+    \text{Efficiency-Free (}\pi_{\mathrm{eff}}\text{)}:\; &
+      \text{7.\,Non-Dlr Early } s\ge 3 \to \text{8.\,Non-Dlr Early } s=2 \text{ (50/50 logit mix in fwd-KL init)} \\
+    & \text{(\code{v5-dual-free}: linear } 0.002\to 0 \text{ over total iters } 0\text{--}100\text{, then 0)}
+  \end{align*}}
+  Forward-KL initialization (\code{v51\_dual\_init.py}) fuses incumbent \code{RL v4} with an efficiency teacher (Run~13 SWA, using a 50/50 geometric logit mixture on Class~8); 500-iteration Run~14 (27.96M steps) then optimizes under \code{v5-dual-free} reverse KL, followed by wide Stochastic Weight Averaging (SWA~\cite{izmailov2018swa} / Model Soup~\cite{wortsman2022soups}, \code{r14\_swa\_wide}) and lossless ONNX folding to produce production champion \code{models/rl\_champion.onnx} (Algorithm~\ref{alg:ppo}).
+\end{enumerate}
+
+\begin{algorithm}[htbp]
+\caption{Complete-Match League Asymmetric PPO with Dual-Teacher Routed KL (\code{RL v5.1})}
+\label{alg:ppo}
+\small
+\begin{algorithmic}[1]
+\Require Dual-teacher initialized policy $\pi_{\theta_0}$, frozen anchors $(\pi_{\mathrm{eff}}, \pi_{\mathrm{v4}})$, privileged critic $V_\phi$, league pool $\mathcal{P}_{\mathrm{league}}$ (\code{LiveV5/V6} + PFSP), Go vectorized env \code{cmd/rlenv} ($N=512\text{--}1024$ tables)
+\Ensure SWA/EMA champion policy $\pi_{\bar{\theta}}$ and folded \code{rl\_champion.onnx}
+\State Map 64\,B-aligned zero-copy SHM (\code{rlshm}) + TCP control; lazily capture bucketed \code{CUDAGraphPolicyRunner}
+\For{$\text{iter} = 1, 2, \dots, T$}
+  \State \textbf{Complete-Match Rollout:} Go multi-core LPT advances $N$ environments to horizon and finishes all in-flight 8-round matches, writing \code{(tile, seq, glob, mask, o\_tile, o\_glob)} and lossless per-round events into SHM
+  \State Run deferred large-batch critic evaluation $\hat{V}_t = \sum_k p_k(\phi)\symexp(z_k)$; compute isolated per-\code{(env,match,round,seat)} GAE advantages $\hat{A}_t$ and category reweighting factors $w_t$
+  \State Classify every frame into $c_t \in \{1..9\}$ via pre-action \code{classify\_v5\_dual}; compute detached FP32 routed target log-probs $\log\pi_{\mathrm{tgt}}(\cdot\mid o_t)$ and dynamic KL weights $\beta(c_t, \text{iter})$
+  \For{$e = 1, \dots, E_{\mathrm{ppo}}$}
+    \ForAll{minibatches $\mathcal{B}$ (\code{size = 2048--3072})}
+      \State Update $\phi$ by minimizing HL-Gauss cross-entropy $\mathcal{L}_{\mathrm{critic}}(\phi)$ via Eq.~\eqref{eq:hl_gauss}
+      \If{$\text{iter} > T_{\mathrm{warmup}}$}
+        \State Compute $\mathcal{L}_{\mathrm{clip}}(\theta) + \beta(c_t)\DKL(\pi_\theta\,\|\,\pi_{\mathrm{tgt}}) - \mathcal{H}_{\mathrm{draw/resp}}(\theta) + \lambda_{\mathrm{aux}}\mathcal{L}_{\mathrm{aux}}(\theta)$ over legal actions
+        \State Clip gradients and step AdamW (tiered LRs: \code{legacy / adapter / shortcut}); update EMA $\bar{\theta}$
+      \EndIf
+    \EndFor
+    \If{mean $\DKL(\pi_{\mathrm{old}}\,\|\,\pi_\theta) > 0.012$ or clip fraction exceeds cap}
+      \State \textbf{break} \Comment{Early-stop epoch to prevent policy collapse}
+    \EndIf
+  \EndFor
+  \State Push PFSP snapshots \& update dealer continuation $(m,p)$; upon completion, form SWA soup, call \code{fold\_adapters\_()}, and gate on PyTorch-vs-Go ORT parity ($\max\Delta < 10^{-4}$, 100\% argmax)
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+% ==============================================================================
+% SECTION 6: FORENSIC AUDIT & CLOSED-LOOP REMEDIATION (RL v3 -> v4)
+% ==============================================================================
+\section{Forensic Replay Audit and Closed-Loop Remediation: \texorpdfstring{RL \code{v3}$\to$\code{v4}}{RL v3->v4} Case Study}
+\label{sec:audit}
+
+A defining methodological turning point occurred on December~13, 2026 (\code{logs/\allowbreak rl\_v4\_audit\_\allowbreak 20261213/\allowbreak blueprint.md}). After \code{RL v1} surged from 1620 to 1737 ELO (3-Dan; 46.5\% first-place rate across 43 rooms) and \code{RL v2} reached a peak of 1762 ELO before settling at 1631 (54 rooms), \code{RL v3} (Schema \code{v2}, \code{rl\_champion\_v3\_\allowbreak grandsoup\_50\_50}) suffered an unexpected live regression across 50 rooms: average rank deteriorated to 2.540, fourth-place rate climbed to 28.0\%, and ELO fell from 1631 to 1580 (trough 1535).
+
+Rather than blindly scaling model capacity or hyperparameters, we halted training and conducted a byte-level forensic audit across all \textbf{147 archived live rooms (1{,}470 unique tables, 11{,}760 opening four-hand fingerprints)}. Using 20{,}000 room-level bootstrap resamples, we confirmed a statistically significant gap against the top-five Apex opponent cohort of $-0.916$ pts/round (95\% CI $[-1.815, -0.050]$), concentrated on starting zero-wildcard (\code{JS0}) dealer hands ($-2.678$ pts/round, 95\% CI $[-4.943, -0.294]$). Systematic inspection uncovered five root causes (Table~\ref{tab:forensic_audit}):
+
+\begin{enumerate}
+  \item \textbf{P0: Train--Serve \code{LastDiscardSeat} Observation Drift.} On draw turns, the offline simulator (\code{internal/rlenv/game.go}, \code{mathai/sim.go}) passed \code{LastDiscardSeat = -1}, whereas the replay exporter carried the prior discarder and the live policy adapter (\code{inferLastDiscardSeat}) fell back to left seat \code{(seat+3)\&3}. Because \code{glob[35:39]} was not phase-gated, replaying \code{RL v3} on 35{,}295 non-forced live draw decisions yielded \textbf{1{,}803 mismatches (94.892\% agreement)} under simulator contract \code{-1}, dropping to just \textbf{10 mismatches (99.972\% agreement)} under the left-seat proxy; directly comparing \code{-1} vs.\ left-seat produced 1{,}772 action flips---including \textbf{8.79\% flips (551/6{,}269)} on 3+-shanten hands and 12 \textit{Hu}/non-\textit{Hu} flips across 1{,}377 legal win frames. Freezing a single canonical cross-stack observation contract eliminated this silent divergence.
+  \item \textbf{P0: PPO Reward Attribution, Multi-Round Compression, and Self-Bootstrapping.} Code auditing revealed three interacting RL bugs: (a)~when a seat took zero actions during a round, its prior round's terminal \code{StepEntry} stayed open and absorbed the next round's score delta and dealer bonus; (b)~\code{advanceUntilNN} summed deltas across consecutive native-only round endings (and even match resets), corrupting next-dealer attribution; and (c)~non-acting seats self-bootstrapped from stale values at rollout horizons, yielding zero TD deltas. We resolved all three jointly via lossless per-round event buffers, strict \code{(env, match\_serial, round, seat)} trajectory isolation, and \code{-complete-match} 8-round flushing.
+  \item \textbf{P1: Replay Label Contamination and Concealed-Kong Leakage.} In 1{,}470 tables, the legacy exporter fabricated \textit{Chi} pass frames even when the same seat had already claimed \textit{Peng}/\textit{MingGang} (\textbf{685/60{,}351} frames), missed 329 discard timeout events (316 immediately after a same-seat discard), and during \code{v0.2.0} review we sealed a remaining \code{PublicView()} gap across all CPU/RL paths (\code{mathbench}/\code{rldata}/\code{rlenv}/\code{gpueval}) where offline generation had not redacted opponent concealed kongs (\code{MeldAnGang}).
+  \item \textbf{P1: High-Shanten Saturation Blindness and Step-Zero Parallel Residual Adapters.} Among 6{,}269 own 3+-shanten decisions, 3{,}826 had $\ge 2$ candidates simultaneously saturated at Schema \code{v2}'s 60-copy acceptance cap, accounting for \textbf{73.2\% (2{,}653/3{,}626)} of same-shanten lost acceptance copies. Upgrading to Schema \code{v3}'s unclipped features revealed a subtle numerical trap: algebraically zero-padding existing weight matrices altered FP32 GEMM tiling and drifted \textbf{198/216 legal logits} ($\max\Delta=1.53\times 10^{-5}$). Switching to zero-initialized parallel residual branches (\code{stem\_v3}, \code{ctx\_v3}; $+12{,}344$ params / $+0.37\%$ on the initial \code{96ch/144g} audit prototype, expanding to $+48{,}331$ total / $+23{,}040$ foldable adapter params in shipped \code{96ch/152g} Schema \code{v3}) achieved \textbf{0 / 3{,}242{,}680 masked Go ORT bit differences and 0 action flips} across 43{,}820 replay frames, with 10-table P99 latency rising negligibly from 2.787--2.800\,ms to 2.815--2.824\,ms.
+  \item \textbf{P1: Strict UID and Whole-Room Quarantine for Behavioral Cloning.} Opening-hand fingerprints exposed identity overlap between legacy \code{live\_v3\_unseen} and earlier training shards. From \code{v4} onward, all rooms containing held-out Unseen identities are quarantined across all ten tables and seats via deterministic FNV-1a32 room hashing (salt \code{v4:547:}; 96 dev rooms / 51 sealed rooms).
+\end{enumerate}
+
+\begin{table}[htbp]
+\centering
+\caption{Summary of the Dec.~13, 2026 forensic replay audit (\code{RL v3}$\to$\code{v4}), quantitative evidence, and verified fixes.}
+\label{tab:forensic_audit}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.25cm}YYY@{}}
+\toprule
+\textbf{Severity \& Area} & \textbf{Forensic Evidence} & \textbf{Root Cause} & \textbf{Remediation \& Verification} \\
+\midrule
+P0 Train/Serve Drift & 35{,}295 draws: 1{,}803 mismatches under \code{-1} (94.89\%) vs.\ 10 under left-seat proxy (99.97\%) & Draw-phase \code{LastDiscardSeat} differed across sim/exporter/live while \code{glob[35:39]} was ungated & Froze single canonical input contract across simulation, export, and live serving \\
+P0 PPO Attribution & Zero-action rounds double-credited; native stepping merged multiple rounds; horizon zero-TD & Uncleared seat lists; summed deltas across native round ends; fixed-step truncation & Lossless per-round event stream + \code{(env,match,round,seat)} ledger + \code{-complete-match} \\
+P1 Labels \& Redaction & 685/60{,}351 same-seat \textit{Chi} conflicts; 329 unindexed timeouts; offline \code{MeldAnGang} visible & Emitted \textit{Chi} pass after own \textit{Peng}/\textit{MingGang}; forward scan missed timeouts; raw state read & Unified event reducer dropping conflicts/timeouts; enforced \code{PublicView()} across CPU/RL \\
+P1 GEMM Drift \& Cap & Naive zero-padding drifted 198/216 logits; 73.2\% of Sh3+ lost width hit 60-copy cap & Changed matrix geometry perturbed FP32 accumulation; Schema \code{v2} acceptance clipped at 60 & Unclipped Schema \code{v3} + parallel zero-init adapters (\textbf{0/3{,}242{,}680 bit diffs}) \\
+P1 BC Eval Leakage & Legacy Unseen fingerprints overlapped earlier training shards across rooms & Name/frame filtering without immutable UID whole-room quarantine & SHA-256 era split + FNV-1a32 whole-room quarantine (96 dev / 51 sealed rooms) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Deploying \code{RL v4} after these five fixes immediately reversed the live regression across the next 50 rated rooms: average rank improved from 2.540 to \textbf{2.260}, fourth-place rate halved from 28.0\% to \textbf{14.0\%}, net placement points surged from $-2$ to $\mathbf{+62}$, and live ELO rebounded by $+71$ points (1580$\to$1651, peaking at 1691).
+
+% ==============================================================================
+% SECTION 7: COMPREHENSIVE EXPERIMENTAL EVALUATION
+% ==============================================================================
+\section{Comprehensive Experimental Evaluation}
+\label{sec:eval}
+
+We evaluate \code{Hachimitsu Mahjong} across three complementary axes: (1)~unseen-seed offline duplicate blind release gates ($>$1.9M CPU evaluation rounds), (2)~long-horizon live rated play on \code{aihangma.com} ($>$337 rooms / $>$27k rounds), and (3)~concurrent inference latency, cross-backend numerical parity, and GPU throughput.
+
+\subsection{Offline Blind Release Gates: Surpassing Pure-Math V8}
+\label{subsec:offline_gates}
+
+Table~\ref{tab:offline_gates} compiles the official blind release gates from \code{final\_blind\_\allowbreak gate\_20261399.log} (\code{RL v1}), \code{final\_\allowbreak blind\_gate\_v5\_20265299.log} (\code{RL v5} vs.\ \code{v4} and V8, 784k rounds), \code{r14\_phase\_b.log} (\code{RL v5.1} paired dev ladder, 76.8k rounds/model), and \code{final\_blind\_\allowbreak gate\_v51\_20268099.log} (\code{RL v5.1} untouched 864k-round release gate).
+
+\begin{table}[htbp]
+\centering
+\caption{Offline unseen-seed duplicate benchmark results (\code{cmd/mathbench}, 2v2 mirror and 1v3 rotated 10-table room stats). For paired \code{RL v5.1} vs.\ \code{v4} rows, \code{RmDiff} $= 10\times\text{Diff}$ and \code{RPW} reports paired $\Delta\text{RPW}$ in percentage points (pp).}
+\label{tab:offline_gates}
+\scriptsize
+\setlength{\tabcolsep}{2.2pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.65cm}>{\raggedright\arraybackslash}p{1.65cm}rrrrrY@{}}
+\toprule
+\textbf{Matchup / Track} & \textbf{Rounds / Seed} & \textbf{Diff (pts/m)} & \textbf{$t$ / $p$} & \textbf{RmDiff} & \textbf{RPW} & \textbf{R1st / R4th} & \textbf{Style / Notes} \\
+\midrule
+\multicolumn{8}{@{}l}{\textit{(A) Against Frozen Pure-Math V8 and Classic 1v3 Mixed Pool (\code{opp\_shiye, opp\_youmiya, opp\_aaa})}} \\
+\code{RL v1} vs.\ \code{V8} (2v2) & 200k / \code{20261399} & $\mathbf{+2.264 \pm 0.409}$ & $+5.53$ / $3.1\text{e-}8$ & $+22.64 \pm 4.25$ & 53.68\% & 27.3 / 22.8\% & BT 35.0\% / Fan 1.522 (V8: 32.3\%/1.477) \\
+\code{RL v5} vs.\ \code{V8} (2v2) & 200k / \code{20265301} & $\mathbf{+3.088 \pm 0.433}$ & $\mathbf{+7.13}$ / $\mathbf{9.7\text{e-}13}$ & $\mathbf{+30.88 \pm 4.37}$ & \textbf{54.99\%} & \textbf{28.5 / 22.7\%} & BT 35.7\% / Fan 1.561 (V8: 32.6\%/1.483) \\
+\code{V8} vs.\ Classic 1v3 & 48k / \code{20261399} & $+1.606 \pm 1.053$ & $+1.52$ / $0.127$ & $+16.06 \pm 10.55$ & 54.06\% & 28.1 / 22.2\% & BT 32.2\% / Fan 1.47 \\
+\code{RL v1} vs.\ Classic 1v3 & 48k / \code{20261399} & $+4.178 \pm 1.164$ & $+3.59$ / $3.3\text{e-}4$ & $+41.78 \pm 11.71$ & 57.39\% & 31.7 / 18.2\% & BT 34.5\% / Fan 1.51 \\
+\code{RL v4} vs.\ Classic 1v3 & 48k / \code{20265303} & $+2.334 \pm 1.126$ & $+2.07$ / $0.038$ & $+23.34 \pm 11.48$ & 53.03\% & 27.9 / 22.4\% & BT 36.1\% / Fan 1.55 \\
+\code{RL v5} vs.\ Classic 1v3 & 48k / \code{20265303} & $+3.060 \pm 1.130$ & $+2.71$ / $0.0068$ & $+30.60 \pm 11.16$ & 56.50\% & 29.5 / 19.7\% & BT 35.9\% / Fan 1.55 \\
+\midrule
+\multicolumn{8}{@{}l}{\textit{(B) LiveV5 Behavioral-Cloning Ladders and Head-to-Head vs.\ Incumbent \code{RL v4}}} \\
+\code{RL v5} vs.\ \code{v4} (2v2 H2H) & 200k / \code{20265299} & $-0.539 \pm 0.405$ & $-1.33$ / $0.183$ & $-5.39 \pm 4.09$ & 49.26\% & 25.2 / 26.0\% & BT 35.9\% / 1.556 (v4: 35.9\%/1.560) \\
+\code{RL v5} vs.\ LiveV5-A (1v3) & 48k / \code{20265307} & $+1.023 \pm 1.116$ & $+0.92$ / $0.360$ & $+10.23 \pm 11.66$ & 50.83\% & 26.5 / 24.0\% & v4 same seed: $+0.128$ (RPW 49.94\%) \\
+\code{RL v5.1} vs.\ \code{v4} (Dev) & 76.8k/m (24b) & $\mathbf{+1.305 \pm 0.753}$ & $+1.73$ / -- & $+13.05$ & \textbf{+3.23\,pp} & $\Delta$R4th \textbf{-3.39\,pp} & vs.\ dual-init: $+1.966\pm 0.688$ ($t=+2.86$) \\
+\code{RL v5.1} vs.\ \code{v4} (4-Track) & 768k (48b) & $+0.252 \pm 0.357$ & $+0.71$ / -- & $+2.52$ & $+0.06$\,pp & 27.6 / \textbf{21.8\%} & LiveA track: $+1.350\pm 0.710$ ($t=+1.90$) \\
+\code{RL v5.1} vs.\ \code{v4} (1v3 Inv.) & 96k (6$\times$2$\times$8k) & $I=+0.640\pm 0.512$ & $+1.25$ / -- & -- & -- & -- & A(v51 in 3v4)$+0.582$; B(v4 in 3v51)$-0.697$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Three empirical findings stand out:
+\begin{enumerate}
+  \item \textbf{Decisive Breakthrough Over Pure-Math V8:} On 200k unseen duplicate rounds, \code{RL v1} outperformed frozen V8 by $+2.264\pm 0.409$ pts/match ($t=+5.53$, $p=3.13\times 10^{-8}$, \code{RoomPairW = 53.68\%}), and \code{RL v5} widened the margin to $\mathbf{+3.088\pm 0.433}$ pts/match ($\mathbf{t=+7.13}$, $\mathbf{p=9.71\times 10^{-13}}$, \code{RoomDiff = +30.88}, \code{RoomPairW = 54.99\%}). Stratified breakdowns show that RL achieves similar win frequency (25.06\% vs.\ 24.83\%) while converting hands into substantially higher expected value: higher \textit{Baotou} share (35.7\% vs.\ 32.6\%), more decisive \textit{Piao} and self-kongs (3{,}271/187 vs.\ 2{,}184/97 \textit{Piao}; 3{,}769 vs.\ 1{,}858 kongs), stronger $J\ge 2$ conversion ($+16.643$ vs.\ $+15.127$ pts/round) and dealer surplus ($+0.841$ vs.\ $+0.235$), raising mean fan from 1.483 to 1.561 while cutting catastrophic $\le -60$ losses from 2{,}358 to 2{,}038.
+  \item \textbf{Dual-Teacher Routing (\code{RL v5.1}) Resolves \code{RL v5}'s H2H Trade-off:} While early \code{RL v5} beat \code{RL v4} on LiveV5-A, it trailed slightly in direct 2v2 H2H ($-0.539\pm 0.405$). Adding 9-class dual-teacher routing and \code{v5-dual-free} PPO enabled \code{RL v5.1} (\code{r14\_swa\_wide}) to beat \code{RL v4} by $+1.305\pm 0.753$ pts/match, $+3.23\pm 1.39$\,pp \code{RPW}, and $-3.39\pm 1.34$\,pp \code{R4th} across 76.8k permutation-balanced dev rounds ($+1.966\pm 0.688$, $t=+2.86$ over its own dual-teacher initialization).
+  \item \textbf{Transparent Reporting on the 864k Untouched Blind Gate:} Across 48 paired 8k blocks (768k rounds) plus 96k symmetric invasion rounds, \code{RL v5.1} outperformed \code{RL v4} on pooled mean ($+2.098$ vs.\ $+1.846$; $\Delta\text{Score}=+0.252\pm 0.357$), passed both \code{RPW} (Bar~2) and \code{R4th} (Bar~3; 21.75\% vs.\ 22.00\%) safety gates, led strongly on LiveV5-A ($+1.350\pm 0.710$, $t=+1.90$; $\Delta\text{R4th}=-1.71\pm 0.82$\,pp), and won symmetric invasion in both directions ($I=+0.640\pm 0.512$), yet fell short of the strict one-sided Bar~1 threshold ($\Delta - 1.282\,\text{SE} = -0.206 < 0$). Reporting both dev and untouched blind outcomes highlights the shrinking signal-to-noise ratio near the policy Pareto frontier.
+\end{enumerate}
+
+\subsection{Long-Horizon Live Evaluation on \texorpdfstring{\code{aihangma.com} ($>$337 Rooms / $>$27k Rounds)}{aihangma.com (>337 Rooms / >27k Rounds)}}
+\label{subsec:live_elo}
+
+Table~\ref{tab:live_production} and Fig.~\ref{fig:elo_and_bars} trace real-world rated performance on \code{aihangma.com} from pure-math V2/V4 through all five production RL eras. The five archived RL runs form a continuous, gap-free ledger spanning account games \code{games\_played} $= 236 \to 533$: \textbf{297 ten-table rooms, 2{,}970 matches, 23{,}760 live rounds, 100\% replay archival (2{,}970/2{,}970)}, cumulative net score $\mathbf{+6{,}701}$ ($+22.56$/room), cumulative placement points $\mathbf{+280}$, and a peak rating of \textbf{1762 ELO (3-Dan)}. The initial 9 rooms of \code{RL v1} (\code{gp} $= 236 \to 245$, ranks 5/0/2/2, net $+333$) ran without \code{--target-elo} polling, while the subsequent \textbf{288 ELO-polled rooms} (\code{gp} $= 245 \to 533$) provide a gap-free per-room ELO trajectory (Fig.~\ref{fig:elo_and_bars}a).
+
+\begin{table}[htbp]
+\centering
+\caption{Full live rated performance on \code{aihangma.com} across pure-math and continuous 297-room RL deployments (\code{gp} $=236\to 533$; $^\dagger$\code{RL v1} ELO polling begins at \code{gp} $=245$ after room~9).}
+\label{tab:live_production}
+\scriptsize
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabularx}{\textwidth}{@{}llrrrrrrY@{}}
+\toprule
+\textbf{Policy} & \textbf{Engine} & \textbf{Rooms (Tbls)} & \textbf{Ranks} & \textbf{AvgRk} & \textbf{1st/4th\%} & \textbf{Net (Avg)} & \textbf{ELO (Peak)} & \textbf{Key Milestones} \\
+\midrule
+Math \code{V1/V2} & DP & 20 (200) & -- & -- & -- & -- & $\to$1572 (1612) & Peak 2-Dan, \#15/47; 0 errors \\
+Math \code{V4} & DP & 20 (200) & 8/4/4/4 & 2.200 & 40.0/20.0 & $+958$ ($+47.9$) & 1590$\to$\textbf{1652} & \#6/48; 200/200 replays \\
+\midrule
+\code{RL v1} & Sch.\ \code{v1} & 43 (430) & 20/7/11/5 & \textbf{2.023} & \textbf{46.5/11.6} & $\mathbf{+2{,}678}$ ($+62.3$) & 1620$^\dagger\!\to$\textbf{1737} (1737) & \textbf{3-Dan} (34 polled rm); pts $+80$ \\
+\code{RL v2} & Sch.\ \code{v2} & 54 (540) & 13/20/11/10 & 2.333 & 24.1/18.5 & $+1{,}738$ ($+32.2$) & 1737$\to$1631 (\textbf{1762}) & All-time \textbf{1762} peak; pts $+84$ \\
+\code{RL v3} & Sch.\ \code{v2} & 50 (500) & 13/11/12/14 & 2.540 & 26.0/28.0 & $+286$ ($+5.7$) & 1631$\to$1580 (low 1535) & Triggered Dec.~13 audit \\
+\code{RL v4} & Sch.\ \code{v3} & 50 (500) & 15/14/14/7 & \textbf{2.260} & 30.0/\textbf{14.0} & $+929$ ($+18.6$) & 1580$\to$\textbf{1651} (1691) & 4th\% halved; ELO $+71$ \\
+\code{RL v5.1} & Sch.\ \code{v3} & \textbf{100 (1{,}000)} & 33/15/26/26 & 2.450 & 33.0/26.0 & $+1{,}070$ ($+10.7$) & 1651$\to$1622 (1674) & 100-rm run (low 1529); pts $+56$ \\
+\midrule
+\textbf{RL Total} & \code{v1}$\to$\code{v5.1} & \textbf{297 (2{,}970)} & \textbf{94/67/74/62} & \textbf{2.350} & \textbf{31.6/20.9} & $\mathbf{+6{,}701}$ ($\mathbf{+22.6}$) & \textbf{Peak 1762 (3-Dan)} & 100\% replays; pts $+280$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% --- Figure 4: Live ELO Trajectory + Offline RoomDiff Bar Chart ---
+\begin{figure}[htbp]
+\centering
+\begin{subfigure}[b]{0.59\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.95\linewidth,
+  height=5.2cm,
+  xlabel={\scriptsize Cumulative Rated Rooms (\code{games\_played})},
+  ylabel={\scriptsize Official Ladder ELO Rating},
+  xmin=242, xmax=538,
+  ymin=1510, ymax=1810,
+  xtick={250,300,350,400,450,500},
+  ytick={1550,1600,1650,1700,1750},
+  tick label style={font=\tiny},
+  grid=major,
+  grid style={dashed, gray!25},
+  legend style={font=\tiny, at={(0.5,1.03)}, anchor=south, fill=white, draw=gray!40, legend columns=3, /tikz/every even column/.append style={column sep=0.22cm}},
+  clip=false
+]
+  % Shaded era backgrounds
+  \fill[hmBlue!8] (axis cs:245,1510) rectangle (axis cs:279,1810);
+  \fill[hmTeal!8] (axis cs:279,1510) rectangle (axis cs:333,1810);
+  \fill[hmRed!7] (axis cs:333,1510) rectangle (axis cs:383,1810);
+  \fill[hmAmber!9] (axis cs:383,1510) rectangle (axis cs:433,1810);
+  \fill[hmPurple!7] (axis cs:433,1510) rectangle (axis cs:533,1810);
+
+  % 3-Dan reference line
+  \addplot[dashed, gray!60, thin, forget plot] coordinates {(242,1700) (538,1700)};
+  \node[anchor=south east, font=\tiny, color=gray!80] at (axis cs:535,1703) {3-Dan (1700)};
+
+  % RL v1
+  \addplot[color=hmBlue, line width=1.2pt, mark=*, mark size=1.0pt] coordinates {
+    (245,1620) (248,1597) (251,1604) (254,1614) (257,1590) (260,1645) (263,1671)
+    (266,1656) (269,1700) (272,1714) (275,1723) (278,1724) (279,1737)
+  };
+  \addlegendentry{RL v1 (34/43)}
+
+  % RL v2
+  \addplot[color=hmTeal, line width=1.2pt, mark=square*, mark size=0.9pt] coordinates {
+    (279,1737) (282,1748) (283,1762) (285,1737) (288,1724) (291,1712) (294,1687)
+    (297,1653) (300,1640) (303,1636) (306,1621) (309,1648) (312,1686) (315,1655)
+    (318,1649) (321,1648) (324,1589) (327,1618) (330,1637) (333,1631)
+  };
+  \addlegendentry{RL v2 (54)}
+
+  % RL v3
+  \addplot[color=hmRed, line width=1.2pt, mark=triangle*, mark size=1.1pt] coordinates {
+    (333,1631) (334,1649) (336,1617) (339,1581) (342,1578) (345,1580) (348,1576)
+    (351,1582) (354,1598) (357,1565) (360,1575) (363,1535) (366,1558) (369,1573)
+    (372,1572) (375,1591) (378,1608) (381,1625) (383,1580)
+  };
+  \addlegendentry{RL v3 (50)}
+
+  % RL v4
+  \addplot[color=hmAmber, line width=1.2pt, mark=diamond*, mark size=1.1pt] coordinates {
+    (383,1580) (386,1571) (389,1594) (392,1604) (395,1622) (398,1582) (401,1577)
+    (402,1555) (404,1580) (407,1601) (410,1630) (413,1658) (416,1653) (419,1664)
+    (422,1665) (425,1687) (427,1691) (428,1667) (431,1610) (433,1651)
+  };
+  \addlegendentry{RL v4 (50)}
+
+  % RL v5.1
+  \addplot[color=hmPurple, line width=1.2pt] coordinates {
+    (433,1651) (436,1674) (439,1650) (442,1610) (445,1549) (448,1555) (451,1582)
+    (454,1553) (457,1557) (460,1568) (463,1582) (466,1579) (469,1560) (472,1559)
+    (475,1579) (478,1621) (481,1635) (484,1625) (487,1626) (490,1624) (493,1602)
+    (496,1604) (499,1633) (502,1633) (505,1605) (508,1572) (511,1529) (514,1567)
+    (517,1578) (520,1574) (523,1593) (526,1624) (529,1602) (532,1604) (533,1622)
+  };
+  \addlegendentry{RL v5.1 (100)}
+
+  % Key annotations (zero overlap with exterior legend)
+  \node[font=\tiny\bfseries, color=hmTeal!80!black, pin={[pin distance=0.28cm, pin edge={hmTeal,thin}]5:Peak 1762 (3-Dan)}] at (axis cs:283,1762) {};
+  \node[font=\tiny\bfseries, color=hmRed!90!black, pin={[pin distance=0.22cm, pin edge={hmRed,thin}]-85:Dec 13 Audit}] at (axis cs:383,1580) {};
+  \node[font=\tiny\bfseries, color=hmAmber!85!black, pin={[pin distance=0.24cm, pin edge={hmAmber,thin}]108:v4 Rebound 1691}] at (axis cs:427,1691) {};
+\end{axis}
+\end{tikzpicture}
+\subcaption{288 ELO-polled RL rooms (\code{gp} $=245..533$)}
+\end{subfigure}
+\hfill
+\begin{subfigure}[b]{0.39\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.94\linewidth,
+  height=5.2cm,
+  ybar,
+  bar width=10.5pt,
+  enlarge x limits=0.22,
+  ylabel={\scriptsize 10-Table \code{RoomDiff} (pts/room)},
+  symbolic x coords={V8vsV7, RLv1vsV8, RLv5vsV8, V8-1v3, RLv5-1v3},
+  xtick=data,
+  xticklabels={\tiny V8\\vs V7, \tiny RLv1\\vs V8, \tiny RLv5\\vs V8, \tiny V8\\(1v3), \tiny RLv5\\(1v3)},
+  x tick label style={align=center},
+  ymin=0, ymax=50,
+  ytick={0,10,20,30,40},
+  tick label style={font=\tiny},
+  grid=major,
+  grid style={dashed, gray!25},
+  nodes near coords,
+  nodes near coords style={font=\tiny, anchor=south west, xshift=1pt, yshift=0.5pt},
+  every node near coord/.append style={/pgf/number format/fixed, /pgf/number format/precision=1}
+]
+  \addplot[
+    fill=hmBlue!65, draw=hmNavy,
+    error bars/.cd, y dir=both, y explicit
+  ] coordinates {
+    (V8vsV7, 4.76) +- (0, 0.97)
+    (RLv1vsV8, 22.64) +- (0, 4.25)
+    (RLv5vsV8, 30.88) +- (0, 4.37)
+    (V8-1v3, 16.06) +- (0, 10.55)
+    (RLv5-1v3, 30.60) +- (0, 11.16)
+  };
+\end{axis}
+\end{tikzpicture}
+\subcaption{Offline duplicate \code{RoomDiff} ($\pm 1\,\text{SE}$)}
+\end{subfigure}
+\caption{(a)~Exact live ELO trajectory extracted from production logs across 288 continuous ELO-polled RL rooms (\code{gp} $=245..533$; 297 archived rooms / 23{,}760 rounds including 9 unpolled opening \code{RL v1} rooms) on \code{aihangma.com}; (b)~generational leap in offline 10-table duplicate \code{RoomDiff} from pure-math V8 to offline RL.}
+\label{fig:elo_and_bars}
+\end{figure}
+
+Longitudinal analysis of the live ladder reveals a classic multi-agent \textbf{Red Queen Effect}: during early December~11 (\code{RL v1}), competing ladder agents were predominantly heuristic or early mathematical bots, allowing \code{RL v1} to sweep 46.5\% first places up to 1737 ELO. By mid-to-late December (\code{RL v4/v5.1}), rival agents on the active leaderboard had co-evolved markedly, shifting the absolute ladder distribution rightward. Consequently, even as \code{RL v5} crushed frozen V8 by $+30.88$ pts/room ($t=+7.13$) offline and \code{RL v5.1} posted $+1{,}070$ net score / 33.0\% first-place rate over 100 live rooms, \code{RL v5.1}'s ELO fluctuated across 1529--1674 before finishing at 1622. This demonstrates that \textbf{fixed-opponent offline duplicate benchmarks and dynamic live ELO must be monitored jointly} to separate true policy progress from population drift.
+
+\subsection{Concurrent Inference Latency, Numerical Parity, and Throughput}
+\label{subsec:latency_throughput}
+
+On our production testbench (AMD Ryzen~7 9800X3D + NVIDIA RTX~5080, Windows/amd64):
+\begin{itemize}
+  \item \textbf{$\sim$6--7$\times$ Reduction in Decision Tail Latency:} Pure-math V8 CPU non-race P99 latency stood at \textbf{19.09\,ms} (draw) and \textbf{16.01\,ms} (response), nearing the 25/20\,ms budget. With folded Schema \code{v3} ONNX weights served via Go zero-CGO ORT (\code{onnxruntime.dll} 1.32.0, single shared session, \code{sync.Pool} zero-alloc buffers across 10 concurrent tables), \code{BenchmarkRLDecisionLatency} on \code{RL v5} (identical folded architecture to \code{RL v5.1}) measured \textbf{1.544 / 2.136 / 2.625\,ms} (draw P50/P95/P99) and \textbf{1.545 / 2.116 / 2.587\,ms} (response P50/P95/P99; Dec.~13 10-table audit end-to-end incl.\ \code{96ch/144g} encode P99: \textbf{2.815--2.824\,ms}), consuming $<0.3\%$ of the 1\,s live response window.
+  \item \textbf{Bitwise Export Parity Gate:} Every candidate must pass \code{TestGoORTParityWithPyTorch} ($\max\Delta < 10^{-4}$, 100\% argmax); on the official blind gate, \code{RL v5} verified \textbf{32/32 (100\%) exact argmax match} with maximum logit discrepancy $\mathbf{2.86\times 10^{-5} \ll 10^{-4}}$.
+  \item \textbf{Order-of-Magnitude Rollout and Evaluation Speedups:} Combining \code{LiveV6} single-pass opponents with bucketed \code{CUDAGraphPolicyRunner} cut PPO rollout wall-time \textbf{6.4--6.9$\times$} (from 38.7\,s median / 41.5\,s late in Run~14 eager to \textbf{6.0--6.1\,s} in RL \code{v6}), reducing total iteration wall-time (\code{roll + opt}) 2.7$\times$ (47.6\,s $\to$ 17.4--17.5\,s/iter) and raising steady-state full-PPO throughput from 1{,}176 median sps (1{,}089\,sps at iter~491) to \textbf{3{,}779--3{,}866\,nf/s} (peaking at 7{,}958--7{,}961\,nf/s during critic-only warmup). On evaluation, \code{cmd/gpueval} + \code{eval\_v6\_gpu.py} achieved \textbf{1{,}442--1{,}492 rounds/s} across 2{,}048 concurrent tables (1.536M rounds in 17.2\,min at 1{,}491 rounds/s), an \textbf{11--15$\times$} speedup over 16-core CPU \code{mathbench} (98--131 rounds/s on v5 gates; up to 148 rounds/s on v1).
+\end{itemize}
+
+% ==============================================================================
+% SECTION 8: CONTROLLED ABLATIONS & SCIENTIFIC FALSIFICATION (RL v6)
+% ==============================================================================
+\section{Controlled Ablations and Scientific Falsification: \texorpdfstring{RL \code{v6}}{RL v6} Negative Results}
+\label{sec:falsification}
+
+Following \code{RL v5.1} (December~17--18, 2026), we leveraged \code{cmd/gpueval} and \code{LiveV6} to test \textbf{five high-intuition post-\code{v5.1} hypotheses} over \textbf{17.28M controlled outer rounds} (12.48M candidate-only outer rounds plus 39.89M inner PIMC rollouts and 2.05M CRN permutations) using exact CRN room-block pairing and simultaneous Studentized $\max\text{-}t$ error control. Rigorously documenting these falsified hypotheses was instrumental to our \code{v0.2.0} cleanup (\code{1a04718}) and offers cautionary lessons for imperfect-information game AI. Table~\ref{tab:v6_falsification} and Fig.~\ref{fig:forest_v6} summarize all five experimental tracks (nine evaluated arms plus V6.1 validation).
+
+\begin{table}[htbp]
+\centering
+\caption{Large-scale controlled falsification results in RL \code{v6} against frozen champion \code{RL v5.1} (exact CRN room-block pairing; $^\ddagger$V6.1 reports single-state per-round counterfactual EV gain and call-flip rate rather than 8-round match score / RPW).}
+\label{tab:v6_falsification}
+\scriptsize
+\setlength{\tabcolsep}{2.3pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{1.90cm}>{\raggedright\arraybackslash}p{2.55cm}>{\raggedright\arraybackslash}p{1.90cm}rrrrY@{}}
+\toprule
+\textbf{Track / Arm} & \textbf{Tested Hypothesis} & \textbf{Scale ($G$/Rds)} & \textbf{$\Delta\text{Score}\pm\text{SE}$} & \textbf{$t$} & \textbf{$\Delta\text{RPW}$ (pp)} & \textbf{$\Delta\text{R4th}$ (pp)} & \textbf{Verdict \& Action} \\
+\midrule
+\textbf{C7} \code{J10 vs J00} ($E$) & 2$\times$2 factorial early $s\ge 2$ transplant & 4{,}800 / 1.536M/arm & $+0.047 \pm 0.067$ & $+0.69$ & $+0.094 \pm 0.196$ & $-0.094 \pm 0.266$ & Below $\max\text{-}t=2.046$; falsified \\
+\textbf{C7} \code{J01 vs J00} ($L$) & 2$\times$2 factorial late/call/Hu transplant & 4{,}800 / 1.536M/arm & $+0.032 \pm 0.073$ & $+0.44$ & $+0.066 \pm 0.204$ & $+0.161 \pm 0.261$ & Non-significant; falsified \\
+\textbf{C7} \code{J11 vs J00} (Full) & Full transplant + Schema \code{v4-lite} & 4{,}800 / 1.536M/arm & $+0.048 \pm 0.095$ & $+0.51$ & $+0.279 \pm 0.255$ & $-0.107 \pm 0.324$ & Interaction $I=-0.030\pm 0.039$; pruned \code{v4-lite} \\
+\midrule
+\textbf{C8} \code{Arm A vs J0} & Round-RB continuation PPO (248 iters) & 4{,}800 / 1.536M/arm & $+0.040 \pm 0.121$ & $+0.33$ & $+0.203 \pm 0.307$ & $-0.297 \pm 0.372$ & Statistically tied with \code{v5.1} \\
+\textbf{C8} \code{Arm B vs J0} & Exact 8-round linked return PPO & 4{,}800 / 1.536M/arm & $+0.107 \pm 0.117$ & $+0.91$ & $+0.459 \pm 0.303$ & $-0.388 \pm 0.371$ & Directionally ahead (\code{B-A} $+0.067$); retained infra \\
+\midrule
+\textbf{C9} \code{C1 vs J0} & Screened PPO candidate C1 & 4{,}800 / 1.536M/arm & $+0.061 \pm 0.133$ & $+0.46$ & $+0.247 \pm 0.339$ & $-0.638 \pm 0.395$ & Non-significant; rejected \\
+\textbf{C9} \code{C2 vs J0} & Early/late policy recombination C2 & 4{,}800 / 1.536M/arm & $-0.078 \pm 0.129$ & $-0.60$ & $-0.294 \pm 0.327$ & $-0.109 \pm 0.386$ & Degraded; pruned \code{c9\_recomb} \\
+\textbf{C9} \code{C2U vs J0} & Strict unique early recomb.\ C2U & 4{,}800 / 1.536M/arm & $-0.020 \pm 0.083$ & $-0.24$ & $-0.416 \pm 0.227$ & $+0.076 \pm 0.297$ & Negative RPW ($t=-1.83$); pruned \\
+\midrule
+\textbf{V6.1} CRN Residual$^\ddagger$ & 64k states $\times$ 32 wall-perm call head & 4{,}000 val ($\alpha=4$) & $+0.0020 \pm 0.0014^\ddagger$ & $+1.40$ & 0.525\% flips$^\ddagger$ & -- & Only 21/4{,}000 flips; pruned \code{crngen/audit} \\
+\textbf{C11a} Belief-PIMC & 32-world online search (M3 belief) & 600 / 192k outer (\textbf{39.9M inner}) & $\mathbf{-0.316 \pm 0.386}$ & $-0.82$ & $\mathbf{-1.035 \pm 0.929}$ & $+0.333 \pm 1.148$ & \textbf{\code{c11a\_pass=false}}; degraded efficiency; pruned \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% --- Figure 5: RL v6 Forest Plot (95% Confidence Intervals) ---
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.66\textwidth,
+  height=6.0cm,
+  xlabel={\scriptsize Paired $\Delta\text{Score}$ vs.\ Frozen Champion \code{RL v5.1} (pts/match, 95\% CI $\pm 1.96\,\text{SE}$)},
+  xmin=-1.25, xmax=0.55,
+  ymin=0.3, ymax=10.35,
+  ytick={1,2,3,4,5,6,7,8,9},
+  yticklabels={
+    {\scriptsize C11a: 32-World Belief-PIMC ($G=600$)},
+    {\scriptsize C9-C2U: Strict Early Recomb.\ ($G=4800$)},
+    {\scriptsize C9-C2: Early/Late Recomb.\ ($G=4800$)},
+    {\scriptsize C9-C1: Screened Cand.\ C1 ($G=4800$)},
+    {\scriptsize C8-ArmB: Exact 8-Rd Linked ($G=4800$)},
+    {\scriptsize C8-ArmA: Round-RB PPO ($G=4800$)},
+    {\scriptsize C7-Full: Full Transplant J11 ($G=4800$)},
+    {\scriptsize C7-L: Late/Call Transplant J01 ($G=4800$)},
+    {\scriptsize C7-E: Early $s\ge 2$ Transplant J10 ($G=4800$)}
+  },
+  tick label style={font=\scriptsize},
+  grid=major,
+  grid style={dashed, gray!25},
+  legend style={font=\tiny, at={(0.5,1.03)}, anchor=south, legend columns=2, fill=white, draw=gray!40, /tikz/every even column/.append style={column sep=0.3cm}}
+]
+  % Zero reference line
+  \addplot[color=hmNavy, dashed, line width=1.0pt, forget plot] coordinates {(0,0.3) (0,10.35)};
+  \node[font=\tiny\bfseries, color=hmNavy, anchor=south, fill=white, inner sep=1pt] at (axis cs:0,9.50) {Frozen \code{RL v5.1} Baseline ($\Delta=0$)};
+
+  % Positive / neutral points (all crossing 0)
+  \addplot[
+    only marks, mark=*, mark size=2.2pt, color=hmBlue,
+    error bars/error bar style={line width=1.0pt},
+    error bars/.cd, x dir=both, x explicit
+  ] coordinates {
+    (0.047, 9) +- (0.132, 0)
+    (0.032, 8) +- (0.143, 0)
+    (0.048, 7) +- (0.186, 0)
+    (0.040, 6) +- (0.238, 0)
+    (0.107, 5) +- (0.229, 0)
+    (0.061, 4) +- (0.261, 0)
+  };
+  \addlegendentry{Positive point est., 95\% CI crosses 0}
+
+  % Negative points (falsified / degraded)
+  \addplot[
+    only marks, mark=square*, mark size=2.3pt, color=hmRed,
+    error bars/error bar style={line width=1.1pt},
+    error bars/.cd, x dir=both, x explicit
+  ] coordinates {
+    (-0.078, 3) +- (0.253, 0)
+    (-0.020, 2) +- (0.163, 0)
+    (-0.316, 1) +- (0.757, 0)
+  };
+  \addlegendentry{Negative point est.\ (recomb.\ / PIMC fusion)}
+\end{axis}
+\end{tikzpicture}
+\caption{Forest plot of 95\% confidence intervals across RL \code{v6} controlled ablations against frozen \code{RL v5.1}. All $G=4{,}800$ room-block (1.536M rounds/arm) variants cluster tightly around zero, while online 32-world Belief-PIMC exhibits negative drift driven by strategy fusion.}
+\label{fig:forest_v6}
+\end{figure}
+
+Three mechanistic insights emerge from these negative results:
+\begin{enumerate}
+  \item \textbf{Empirical Confirmation of PIMC Strategy Fusion in Hangzhou Mahjong (C11a):} Running 5.89 GPU-hours across 192{,}000 outer rounds, C11a invoked 504{,}193 online searches totaling \textbf{39{,}885{,}728 inner 32-world rollouts} and flipped 112{,}822 actions, yet lost $-0.316\pm 0.386$ pts/match and $-1.035\pm 0.929$\,pp \code{RPW}. Per-bucket optimal-efficiency diagnostics pinpointed the cause: on flipped decisions, PIMC degraded \code{RL v5.1}'s tile efficiency across every single shanten bucket---\textbf{Sh0: 3{,}606 improved vs.\ 4{,}352 degraded; Sh1: 10{,}484 vs.\ 11{,}343; Sh2: 20{,}151 vs.\ 21{,}909; Sh3+: 36{,}780 vs.\ 41{,}684}. This directly validates the \emph{strategy fusion} and determinized rollout-bias pathologies analyzed by Frank and Basin~\cite{frank1998bridge} and Long et al.~\cite{long2010pimc}: searching 32 fixed determinized worlds overvalues narrow lines that fail under true hidden-information uncertainty, underperforming an end-to-end policy that internalized public-belief expectations during asymmetric PPO.
+  \item \textbf{Feature \& 1-Step Residual Saturation (C7 \& V6.1):} At high statistical power ($G=4{,}800$, $\text{SE}=0.067\text{--}0.095$), Schema \code{v4-lite} (112ch/192g) and factorial transplantation yielded no significant lift across any primary metric ($|t|\le 1.09 < 2.046$ across $\Delta\text{Score}$, $\Delta\text{RPW}$, $\Delta\text{R4th}$), while 1-step CRN counterfactual response supervision (64k states $\times$ 32 permutations) flipped just 0.525\% of validation calls. Schema \code{v3}'s unclipped acceptance and 5-slot conditioned response summaries already capture nearly all single-step signal available to this backbone family.
+  \item \textbf{Discipline of Infrastructure Retention and Complexity Pruning:} Guided by these results, \code{v0.2.0} (\code{1a04718}) deleted all falsified one-off experiments (\code{v4-lite}, \code{cmd/crngen}, \code{cmd/crnaudit}, \code{cmd/pimceval}, \code{SeatTileBeliefModule}, \code{c9\_recomb}), locked production deployment on clean \textbf{\code{RL v5.1} (Schema \code{v3})}, and permanently retained the high-leverage infrastructure (\code{cmd/gpueval}, \code{CUDAGraphPolicyRunner}, \code{LiveV6}, and exact linked-return support).
+\end{enumerate}
+
+% ==============================================================================
+% SECTION 9: CROSS-PLATFORM HETEROGENEOUS DEPLOYMENT & LESSONS
+% ==============================================================================
+\section{Cross-Platform Heterogeneous Deployment and Engineering Lessons}
+\label{sec:cross_platform}
+
+\subsection{Unified Windows/NVIDIA CUDA and Linux/Intel Arc GPU Stack}
+\label{subsec:dual_arch}
+
+On December~19, 2026 (commits \code{f9a94b6}, \code{0da0277}, and \code{46cc55a}), the entire training, inference, IPC, and GPU simulation stack was adapted to support both \textbf{Windows + NVIDIA RTX GPUs} and \textbf{Linux + Intel Arc GPUs} (e.g., Arc Pro B50) from a single zero-third-party-Go codebase (Table~\ref{tab:cross_platform}).
+
+\begin{table}[htbp]
+\centering
+\caption{Cross-platform heterogeneous dual-architecture matrix in \code{Hachimitsu Mahjong v0.2.0}.}
+\label{tab:cross_platform}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.0cm}YY@{}}
+\toprule
+\textbf{System Layer} & \textbf{Windows + NVIDIA GPU Stack} & \textbf{Linux + Intel Arc GPU Stack} \\
+\midrule
+Go Dynamic ONNX Inference (\code{internal/rlinfer}) & Zero-CGO \code{syscall.NewLazyDLL("onnxruntime.dll")} calling append-only \code{OrtApi} vtable (276 slots); CPU / CUDA EP; \code{sync.Pool} zero-alloc buffers & \code{dlopen("libonnxruntime.so*")} (zero link-time 3rd-party dep); single CGO crossing per batch; CPU / \textbf{OpenVINO GPU EP} (exact FP32 + compile cache) / CUDA EP \\
+Go$\leftrightarrow$Python Zero-Copy IPC (\code{internal/rlshm}) & Win32 \code{CreateFileMappingW} / \code{MapViewOfFile} 64\,B-aligned SHM + loopback TCP control & POSIX \code{/dev/shm} \code{mmap} (fallback to \code{os.TempDir()}) + identical TCP control protocol \\
+PyTorch RL Training \& Eval (\code{rl/*.py}) & \code{device\_utils.py} auto-selects \code{cuda}, native BF16 autocast, bucketed \code{CUDAGraphPolicyRunner} (3{,}779--3{,}866\,nf/s steady; 6.0\,s roll) & \code{device\_utils.py} auto-detects \code{torch.xpu}, native XPU BF16 autocast, unified RNG/cache management; \code{scripts/train-rl.sh} \\
+Pure-Math V8 GPU Sim (\code{internal/\allowbreak mathai/\allowbreak gpubench}) & Zero-CGO \code{nvcuda.dll} / \code{nvrtc64\_*.dll} JIT compiling \code{kernel.cu}; 1 Warp (32 lanes) = 1 table, 96 regs, 0\,B driver local & \code{sycl\_bridge.sycl} (276 non-blank LOC) directly \code{\#include "kernel.cu"}, compiled via \code{icpx -O3 -fsycl -std=c++20 -ffp-model=precise -fno-fast-math -Xs "-ze-opt-disable -ze-opt-large-register-file"} to Level-Zero with hash cache \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Five Distilled Systems and Game-AI Engineering Principles}
+\label{subsec:lessons}
+
+Looking back over the 23-day trajectory from empty repository to cross-platform production agent, five transferable principles stand out:
+\begin{enumerate}
+  \item \textbf{Single-Source-of-Truth Invariant:} Rules (\code{internal/mathai}), feature encoding (\code{internal/rlfeat}), concealed-kong redaction (\code{PublicView()}), and input contracts must live in exactly one canonical codebase. As Section~\ref{sec:audit} proved, a single mismatched \code{LastDiscardSeat} field can trigger 5.1\% overall (8.8\% early-turn) decision drift and collapse live performance.
+  \item \textbf{Zero-Dependency Dynamic ABI Binding with Compile-Time Layout Guards:} Loading vendor runtimes (\code{OrtApi}, CUDA Driver/NVRTC, SYCL C Bridge) dynamically via \code{LazyDLL}/\code{dlopen} eliminates fragile dependency trees while compile-time byte-size assertions (\code{unsafe.Sizeof}/\code{static\_assert}) and ONNX custom metadata checks strictly enforce cross-language binary contracts.
+  \item \textbf{Forensic Replay Auditing Before Model Scaling:} When live ratings regress, 100\% automated open-hand archival enables room-bootstrap diagnostics, exact replay counterfactuals, and zero-step bitwise parity tests (0/3{,}242{,}680 logit bit diffs) that pinpoint silent bugs far faster than scaling networks.
+  \item \textbf{Match-Faithful High-Power Statistical Gating:} Under heavy-tailed exponential Mahjong payoffs, evaluation must mirror production tournament structure (10-table room blocks, mirror/rotated seat-shuffled duplicates, Exact CRN pairing, and FWER correction) while decoupling fixed offline benchmarks from co-evolving live ELO ladders.
+  \item \textbf{Architectural Minimalism via Principled Pruning:} Mature AI engineering is defined as much by what is deleted after falsification as by what is added. Pruning \code{v4-lite}, CRN residuals, and Belief-PIMC kept \code{v0.2.0} lean, auditable, and sub-3\,ms fast.
+\end{enumerate}
+
+% ==============================================================================
+% SECTION 10: CONCLUSION & FUTURE WORK
+% ==============================================================================
+\section{Conclusion and Future Work}
+\label{sec:conclusion}
+
+We presented the complete 23-day evolution of \code{Hachimitsu Mahjong} from initial commit to the \code{v0.2.0+} cross-platform dual-engine Hangzhou Mahjong agent. Across the online transport layer, we engineered a zero-third-party-dependency Go runtime with 4-tier priority-aging rate limiting and exact-river \textit{Chi} rechecking, cutting live chi-window discovery P95 latency by 15.2\% and achieving 100\% replay archival. Across the pure-mathematical layer, we developed 64-bit packed $O(1)$ wildcard shanten DP, Bayesian ordered competing risks, depth-2 Bellman optimal stopping, and a single-source CUDA/SYCL 32-thread Warp/Sub-group simulator validated over 71.6M cumulative RTX~5080 sweep rounds to freeze V8. Across the offline RL layer, we unified Schema \code{v3} Go encoding, zero-init foldable adapters in \code{HangzhouActor}, asymmetric HL-Gauss \code{OracleCritic}, zero-copy SHM IPC, and dual-teacher 9-class routed League PPO---augmented by a 1{,}470-game forensic audit---enabling \code{RL v5} to beat frozen V8 by $+3.088\pm 0.433$ pts/match ($t=+7.13$) at 2.6\,ms P99 latency and deploying dual-teacher routed \code{RL v5.1} as production champion, while accumulating $+6{,}701$ net score and a 1762 ELO (3-Dan) peak across 297 continuously archived live rooms. Finally, we falsified and pruned five RL \code{v6} complexity proposals over 17.28M controlled outer rounds and delivered full NVIDIA CUDA and Linux Intel Arc support.
+
+Guided directly by these findings, four promising research directions remain open: (1)~\textbf{Public-Belief-State (PBS) Search} in the spirit of ReBeL~\cite{brown2020rebel} to replace determinized PIMC without strategy fusion; (2)~\textbf{Room-Level Portfolio Utility Optimization} explicitly modeling 10-table rank and 4th-place avoidance nonlinearities; (3)~\textbf{Online Latent Opponent Adaptation} updating \code{LiveV6}'s 32-dimensional \code{spec\_emb} via Bayesian filtering over intra-match discard/meld evidence; and (4)~\textbf{Cross-Variant Regional Mahjong Generalization} porting the packed wildcard DP tables and dual-GPU Warp engine to Guangdong, Sichuan, and Riichi rulesets.
+
+% ==============================================================================
+% APPENDIX A: REPOSITORY INVENTORY
+% ==============================================================================
+\appendix
+\section{Codebase Module and Scale Inventory (\texorpdfstring{\code{v0.2.0+}, Commit \code{e57c9b1}}{v0.2.0+, Commit e57c9b1})}
+\label{app:inventory}
+
+As of December~19, 2026 (commit \code{e57c9b1}), the production repository (excluding gitignored logs, checkpoints, datasets, and ONNX weights; all LOC counts denote non-blank lines) comprises \textbf{78 Go files (26{,}960 non-blank / 28{,}708 total LOC, zero external modules in \code{go.mod})}, \textbf{14 Python RL scripts (6{,}072 non-blank / 6{,}734 total LOC)}, \textbf{1 single-source GPU kernel \code{kernel.cu} (3{,}927 non-blank / 4{,}175 total lines)}, \textbf{1 Intel SYCL bridge \code{sycl\_bridge.sycl} (276 non-blank / 307 total lines)}, cross-platform pipeline scripts (\code{train-rl.ps1} 122, \code{train-rl.sh} 131 non-blank LOC), and 5 documentation files (584 non-blank / 737 total lines). Table~\ref{tab:repo_inventory} summarizes each core binary and package.
+
+\begin{table}[H]
+\centering
+\caption{Inventory of \code{Hachimitsu Mahjong v0.2.0+} production binaries and core internal packages.}
+\label{tab:repo_inventory}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.2cm}lY@{}}
+\toprule
+\textbf{Path / Component} & \textbf{Role} & \textbf{Primary Responsibilities} \\
+\midrule
+\code{cmd/hachimitsu} & Online CLI & \code{check}, \code{test-room}, \code{match-once} (incl.\ unlimited \code{--target-elo}), \code{timing-report}; supports \code{math/rl/tsumogiri} and \code{--ort-provider} \\
+\code{cmd/mathbench} & Offline Bench CLI & CPU 2v2/1v3 (with \code{-shuffle-seats} \& mixed ONNX) and CUDA/SYCL GPU duplicate simulation with 10-table room statistics \\
+\code{cmd/rldata} & Offline Data CLI & Stage-1 V8 soft-EV generation, live replay analysis (\code{analyze-replays}), slice auditing, UID-quarantined export, SHM shard server \\
+\code{cmd/rlenv} / \code{cmd/gpueval} & VecEnv / GPU Eval & Multi-core LPT 8-round League vectorized PPO env server and 10-table GPU duplicate evaluation server (SHM + TCP) \\
+\code{internal/mathai} (+ \code{gpubench}) & Frozen Math \& GPU & Exact Hangzhou rules, $5^9/5^6$ $O(1)$ shanten DP, Bayesian belief, V8 solver, PCG64 simulator, single-source CUDA/SYCL engines \\
+\code{internal/rlfeat} & Unified Encoder & Schema \code{v1..v3} \code{PublicView()} encoder (\code{96$\times$34 / 4$\times$24 / 152 $\to$ 74}) and train-only privileged Oracle tensor encoder \\
+\code{internal/rlinfer} & Dynamic ORT Engine & Windows zero-CGO \code{LazyDLL} / Linux \code{dlopen}; multi-schema coexistence, metadata guards, CPU/OpenVINO/CUDA EP, \code{sync.Pool} \\
+\code{internal/rlshm} & Zero-Copy IPC & Cross-platform 64\,B-aligned shared memory (Win32 \code{CreateFileMappingW} / POSIX \code{/dev/shm} \code{mmap}) \\
+\code{internal/bot} / \code{platform} & Online Runtime & HTTP/2 pool, SSE stream, ETag cache, 4-tier \code{readGate}, \code{chi\_recheck}, two-stage drain, ELO settlement, replay archival \\
+\code{internal/timing*} / \code{routecheck} & Diagnostics & Microsecond JSONL trace recorder, cross-seat response \& window-budget CSV reporter, read-only \code{env/direct} route probe \\
+\code{rl/*.py} & PyTorch RL Stack & \code{device\_utils} (CUDA/XPU), \code{model}, \code{live\_v6\_model}, \code{v5/v6\_routing}, \code{v6\_rollout}, distill/BC/PPO, lossless ONNX export \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ==================== Bibliography ====================
+\bibliographystyle{unsrt}
+\bibliography{references}
+
+\end{document}
