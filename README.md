@@ -114,20 +114,20 @@ go test -v ./internal/rlinfer -run TestGoORTParityWithPyTorch
 
 ```text
 cmd/
-  hachimitsu/            在线对战 CLI（math / rl / tsumogiri）与离线 timing-report 入口
-  mathbench/             离线 CPU/CUDA 仿真与 RL ONNX 2v2 / 1v3 复式评测 CLI
+  hachimitsu/            在线对战 CLI（math / rl / tsumogiri，支持 --ort-provider）与离线 timing-report 入口
+  mathbench/             离线 CPU/CUDA/SYCL 仿真与 RL ONNX 2v2 / 1v3 复式评测 CLI
   rldata/                Stage-1 数据生成、实盘牌谱分析/切片审计/导出与 SHM 分片服务端
-  rlenv/                 面向 PPO 的多核 Go 向量化对局环境（Windows SHM + TCP 控制面）
-  gpueval/               面向 CUDA GPU 批推理的 10 桌复式评测环境服务端
+  rlenv/                 面向 PPO 的多核 Go 向量化对局环境（跨平台 SHM + TCP 控制面）
+  gpueval/               面向 CUDA/XPU GPU 批推理的 10 桌复式评测环境服务端
 internal/
   version/               统一版本号（0.2.0）与客户端标识（hachimitsu-go/0.2.0）
   mathai/                冻结纯数学 V8 规则、向听 DP、贝叶斯信念、求解器与 CPU 模拟器
-    gpubench/            Windows CUDA/NVRTC Warp 引擎、EvalViews 与 10 桌统计
+    gpubench/            Windows CUDA/NVRTC 与 Linux Intel SYCL 双后端 Warp/Sub-group 引擎、EvalViews 与 10 桌统计
   rlfeat/                Schema v3（96×34 / 4×24 / 152 → 74）特征编码与特权 Oracle 编码
-  rlinfer/               Windows 零 CGO ONNX Runtime 推理引擎（支持 Schema v1..v3 共存）
+  rlinfer/               跨平台动态加载 ONNX Runtime 推理引擎（Windows 零 CGO / Linux dlopen，支持 CPU / OpenVINO / CUDA EP 与 Schema v1..v3 共存）
   rldata/                紧凑二进制帧格式（RawFrame）、实盘牌谱解析/切片审计/分片导出
   rlenv/                 高性能 8 圈对局状态机与多联盟向量化环境（League v1..v6）
-  rlshm/                 Windows 命名共享内存（CreateFileMappingW）零拷贝通道
+  rlshm/                 跨平台命名共享内存（Windows CreateFileMappingW / Linux /dev/shm mmap）零拷贝通道
   benchpreset/           基于 V8 EV 偏置的多风格确定性基线对手（shiye / youmiya / aaa 等）
   bot/                   房间调度、游戏循环、math/rl/tsumogiri 策略适配器、四级读闸与复盘归档
   platform/              HTTP/2 平台客户端、SSE 通知流与 wire 协议类型

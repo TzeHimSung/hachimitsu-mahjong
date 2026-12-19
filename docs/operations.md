@@ -115,14 +115,15 @@ Remove-Item Env:HACHIMITSU_TEST_ONNX
 | `-opponent` / `-baseline` | CPU:`greedy` / GPU:`tsumogiri` | `2v2` 对手：`greedy`（仅 CPU）、`tsumogiri`、`v8`、`opp_shiye`、`opp_youmiya`、`opp_aaa` |
 | `-candidate-onnx` | `""` | 候选 RL ONNX 模型路径（CPU `2v2` / `1v3`） |
 | `-baseline-onnx` | `""` | 对照基线 RL ONNX 模型路径（CPU `2v2` ONNX-vs-ONNX） |
+| `-ort-provider` | `cpu` | ONNX Runtime 执行提供程序（`cpu` / `openvino` / `openvino-gpu` / `openvino-cpu` / `cuda` / `auto`，默认读取 `HACHIMITSU_ORT_PROVIDER`） |
 | `-opps` | `opp_shiye,opp_youmiya,opp_aaa` | CPU `1v3` 模式的 3 个对手（逗号分隔，支持内置预设名或 `.onnx` 路径混排） |
 | `-shuffle-seats` | `true` | 在 `1v3` 的 10 桌赛室内部按桌确定性打乱对手相对顺序与候选席位 |
 | `-rounds` | `16000` | 目标总小局数（自动换算为 8 圈整数场） |
 | `-seed` | `2026120501` | 确定性起始种子（CPU 与 GPU 同源） |
 | `-workers` | `GOMAXPROCS` | CPU 并发协程数 |
 | `-youcaibikao` | `false` | 启用“有财必考”规则变体 |
-| `-gpu` | `false` | 启用 Windows CUDA/NVRTC GPU 加速后端（纯数学 V8，与 `-candidate-onnx` 互斥） |
-| `-gpu-device` / `-gpu-batch` | `0` / `0` | CUDA 设备序号与单批种子数（`0` 为自动 WDDM 安全分块） |
+| `-gpu` | `false` | 启用 GPU 加速后端（Windows CUDA/NVRTC 或 Linux Intel SYCL，纯数学 V8，与 `-candidate-onnx` 互斥） |
+| `-gpu-device` / `-gpu-batch` | `0` / `0` | GPU 设备序号与单批种子数（`0` 为自动安全分块） |
 
 ### 4.2 常用评测命令
 

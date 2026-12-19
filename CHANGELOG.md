@@ -2,22 +2,26 @@
 
 All notable changes to this project are documented in this file.
 
-## [0.2.0] - Offline RL Platform & Repository Cleanup
+## [0.2.0] - Offline RL Platform, Cross-Platform GPU (NVIDIA & Intel) & Repository Cleanup
 
-建立完整的端到端离线强化学习训练、零 CGO ONNX 推理与高吞吐复式评测体系，将线上主力策略升级至 **`RL v5.1`（Schema `v3`）**，并在完成 RL v6 专题消融收官后全面清理退役实验代码、修复代码缺陷并同步项目文档。
+建立完整的端到端离线强化学习训练、跨平台 ONNX 推理与高吞吐复式评测体系，将线上主力策略升级至 **`RL v5.1`（Schema `v3`）**；全面适配 **Windows + NVIDIA GPU（CUDA / NVRTC / CUDA Graph）** 与 **Linux + Intel GPU（PyTorch XPU / OpenVINO EP / oneAPI SYCL）** 双架构，并在完成 RL v6 专题消融收官后清理退役实验代码、修复代码缺陷并同步项目文档。
 
 ### Added
-- **离线 RL Go 工具链与运行时**：
+- **离线 RL Go 工具链与跨平台运行时**：
   - `internal/rlfeat`：统一 Schema `v1 → v2 → v3`（`96×34` 牌面张量 + `4×24` 四家牌河序列 + `152` 全局标量 → `74` 离散动作）及特权 `OracleCritic` 编码。
-  - `internal/rlinfer`：零 CGO Windows ONNX Runtime 引擎（`syscall.NewLazyDLL`），支持 Schema `v1..v3` 多版本模型共存、元数据强校验、10 桌并发 `sync.Pool` 推理与 `BenchmarkRLDecisionLatencyMatrix` 并发压测。
-  - `internal/rlshm`、`cmd/rldata`、`internal/rldata`：Windows 命名共享内存零拷贝通道、Stage-1 V8 软 EV 数据生成、实盘牌谱分析（`analyze-replays`）、切片审计（`slice-audit`）与确定性分片导出（`export-replays`，含 `v5-strict` / `v6` 切分）。
+  - `internal/rlinfer`：跨平台动态加载 ONNX Runtime 引擎——Windows 零 CGO（`syscall.NewLazyDLL`）与 Linux `dlopen`（`ort_linux.go`，单次 CGO 调用完成批推理），支持 Schema `v1..v3` 多版本模型共存、元数据强校验、10 桌并发 `sync.Pool` 推理与 `BenchmarkRLDecisionLatencyMatrix` 并发压测；支持 `--ort-provider` / `HACHIMITSU_ORT_PROVIDER` 切换 `cpu`、Intel `openvino` / `openvino-gpu`（FP32 精确模式 + 编译缓存）/ `openvino-cpu`、`cuda` 与 `auto` 执行提供程序。
+  - `internal/rlshm`、`cmd/rldata`、`internal/rldata`：跨平台命名共享内存零拷贝通道（Windows `CreateFileMappingW` + Linux `/dev/shm` POSIX `mmap`）、Stage-1 V8 软 EV 数据生成、实盘牌谱分析（`analyze-replays`）、切片审计（`slice-audit`）与确定性分片导出（`export-replays`，含 `v5-strict` / `v6` 切分）。
   - `cmd/rlenv`、`internal/rlenv`、`internal/benchpreset`：多核 8 圈向量化对局环境（`League v1..v6`、`-complete-match` 零截断完整局与逐小局事件缓冲）与 V8 偏置风格基线对手。
-  - `cmd/gpueval` 与 `rl/eval_v6_gpu.py`：高吞吐 GPU 10 桌 × 4 席位复式评测引擎（支持 `compare` / `ab` / `factorial` 成对差分统计）。
-  - `cmd/hachimitsu` 新增 `--strategy rl --model <onnx>` 线上推理支持；`cmd/mathbench` 新增 CPU `1v3` 模式、`-candidate-onnx`、`-baseline-onnx`、`-opps` 与 `-shuffle-seats` 10 桌席位洗牌。
-- **PyTorch 离线 RL 训练栈（`rl/` 与 `scripts/train-rl.ps1`）**：
+  - `cmd/gpueval` 与 `rl/eval_v6_gpu.py`：高吞吐 GPU 10 桌 × 4 席位复式评测引擎（支持 `compare` / `ab` / `factorial` 成对差分统计，兼容 NVIDIA CUDA 与 Intel XPU）。
+  - `cmd/hachimitsu` 新增 `--strategy rl --model <onnx>` 与 `--ort-provider` 线上推理支持；`cmd/mathbench` 新增 CPU `1v3` 模式、`-candidate-onnx`、`-baseline-onnx`、`-ort-provider`、`-opps` 与 `-shuffle-seats` 10 桌席位洗牌。
+- **单源码双 GPU V8 仿真后端（`internal/mathai/gpubench`）**：
+  - 在保留 Windows NVIDIA CUDA/NVRTC 后端的同时，新增 Linux Intel Arc oneAPI SYCL / Level-Zero 后端（`sycl_bridge.sycl`、`gpu_linux.go`、`tables.go`），与 `kernel.cu` 共享单源码 32 线程 Warp/Sub-group V8 内核，支持自动编译缓存、精准浮点模式与 IGC 编译保护选项。
+- **PyTorch 离线 RL 双架构训练栈（`rl/`、`scripts/train-rl.ps1` 与 `scripts/train-rl.sh`）**：
+  - `rl/device_utils.py`：统一设备抽象，全训练与评测脚本支持 `--device auto|cuda|xpu|cpu` 自动探测、原生 BF16 混合精度及 Windows/Linux 跨平台二进制与共享内存桥接。
   - `HangzhouActor`（Suit-Aware ResNet-1D + River Encoder + 4-Head Tile Self-Attention + 可折叠 Schema v3 适配器）与非对称 `OracleCritic`（HL-Gauss SymLog 分布价值头，支持庄/闲分头）。
-  - Stage-1 蒸馏（`train_distill.py`）、LiveV5/LiveV6 实盘对手行为克隆（`train_live_bc.py`、`live_v6_model.py`、`train_live_v6_bc.py`）、RL v5.1 双教师前向 KL 路由（`v5_routing.py`、`v51_dual_init.py`）、分桶 CUDA Graph 采样（`v6_rollout.py`）、完整 8 圈联结回报 League PPO（`train_ppo.py`）及 ONNX 导出与一致性夹具生成（`export_onnx.py`）。
-- **测试覆盖**：为 `cmd/mathbench`、`internal/bot`（RL 策略与 409 降级）、`internal/rldata`、`internal/rlenv`、`internal/rlfeat`、`internal/rlinfer`（Go-vs-PyTorch ORT 逐位一致性与 10 桌竞态测试）、`internal/rlshm` 建立完整单元测试。
+  - Stage-1 蒸馏（`train_distill.py`）、LiveV5/LiveV6 实盘对手行为克隆（`train_live_bc.py`、`live_v6_model.py`、`train_live_v6_bc.py`）、RL v5.1 双教师前向 KL 路由（`v5_routing.py`、`v51_dual_init.py`）、分桶推理执行器（`v6_rollout.py`，NVIDIA CUDA Graph / Intel XPU BF16）、完整 8 圈联结回报 League PPO（`train_ppo.py`）及 ONNX 导出与一致性夹具生成（`export_onnx.py`）。
+  - 新增 Linux / Intel GPU 端到端构建与训练脚本 `scripts/train-rl.sh`（支持 `build-go`、`sycl`、`build-all` 与全阶段流水线）。
+- **测试覆盖**：为 `cmd/mathbench`、`internal/bot`（RL 策略与 409 降级）、`internal/rldata`、`internal/rlenv`、`internal/rlfeat`、`internal/rlinfer`（Go-vs-PyTorch ORT 逐位一致性与 10 桌竞态测试，覆盖 Windows CPU 与 Linux CPU / OpenVINO GPU EP）、`internal/rlshm` 建立完整单元测试。
 
 ### Changed
 - `internal/version` 升级至 `0.2.0`（客户端标识 `hachimitsu-go/0.2.0`）。

@@ -11,11 +11,11 @@
 ```mermaid
 flowchart TD
     HCLI["cmd/hachimitsu (在线对战 / timing-report)"]
-    MCLI["cmd/mathbench (CPU/CUDA 仿真与 ONNX 评测)"]
+    MCLI["cmd/mathbench (CPU/CUDA/SYCL 仿真与 ONNX 评测)"]
     DCLI["cmd/rldata (数据生成 / 牌谱导出 / SHM 分片)"]
     ECLI["cmd/rlenv (PPO 向量化环境服务端)"]
     GCLI["cmd/gpueval (GPU 10 桌复式评测服务端)"]
-    PY["rl/*.py (PyTorch 训练 / CUDA Graph / ONNX 导出)"]
+    PY["rl/*.py (PyTorch CUDA/XPU 训练 / ONNX 导出)"]
 
     VER["internal/version (0.2.0)"]
     BOT["internal/bot (调度 / 读闸 / math & rl 策略)"]
@@ -60,9 +60,9 @@ flowchart TD
     GCLI --> FEAT
     GCLI --> SHM
 
-    PY -. "Windows SHM + TCP" .-> DCLI
-    PY -. "Windows SHM + TCP" .-> ECLI
-    PY -. "Windows SHM + TCP" .-> GCLI
+    PY -. "跨平台 SHM + TCP" .-> DCLI
+    PY -. "跨平台 SHM + TCP" .-> ECLI
+    PY -. "跨平台 SHM + TCP" .-> GCLI
     PY -. "导出 .onnx" .-> INF
 
     BOT --> PLAT
@@ -145,12 +145,12 @@ Go 侧在 Windows 下使用 Win32 `CreateFileMappingW` / `MapViewOfFile`、在 L
 - **`cmd/rlenv` ↔ `VecEnvClient`**：Go 多核 LPT 动态窃取调度 `N` 场并行 8 圈对局（支持 `League v1..v6`、`-complete-match` 零截断完整局与逐小局事件缓冲），PyTorch 侧配合 `CUDAGraphPolicyRunner` 实现单次 H2D/D2H 与延迟大批量 Critic 评估。
 - **`cmd/gpueval` ↔ `rl/eval_v6_gpu.py`**：基于共享内存的 10 桌 × 4 席位复式 GPU 评测引擎，支持相同外生洗牌/对手阵容下的成对差分统计（`compare` / `ab` / `factorial`）。
 
-## 4. 冻结纯数学核心与 CUDA Warp 引擎（`internal/mathai` + `gpubench`）
+## 4. 冻结纯数学核心与双后端 GPU 引擎（`internal/mathai` + `gpubench`）
 
 1. **确定性规则与环境核（`internal/mathai`）**：
    - `tiles.go` / `suit_dp.go` / `rules.go`：34 种牌编码（`0..33`，`33 = 白板`）、精确 1,953,125 项花色表 + 15,625 项字牌表（支持 `ExportPackedSuitTable` / `ExportPackedHonorTable` 导出 64-bit 紧缩表供 GPU 与训练环境复用）。
    - `belief.go` / `solver.go` / `adapter.go`：无状态 `GameView` 输入与纯 V8 `MathSolver`（含 `DecideWithEV` 供 Stage-1 软 EV 蒸馏与 `benchpreset` 风格偏置对手复用）。
    - `sim.go` / `baselines.go`：PCG64 DXSM 确定性 4 人 8 圈模拟器（与 GPU 端同构）及 `GreedyShantenBot` / `TsumogiriBot`。
-2. **CUDA Warp 批量推理与自博弈引擎（`internal/mathai/gpubench`）**：
-   - 15.75 MB 紧缩 DP 查找表常驻 GPU L2 缓存；`eval_views_kernel` 与 `sim_matches_kernel` 以 32 线程 Warp 为单位实现 1 Warp = 1 决策 / 1 局（`local=0B`，`regs=96`）。
-   - Go `types.go` 与 CUDA `kernel.cu` 内置编译期 ABI 字节对齐断言（`GpuRuleConfig=16B`、`GpuMeld=8B`、`GpuView=412B`、`GpuAction=16B`、`GpuMatchOut=488B`）。
+2. **CUDA / Intel SYCL 批量推理与自博弈引擎（`internal/mathai/gpubench`）**：
+   - 15.75 MB 紧缩 DP 查找表常驻 GPU 显存/缓存；`eval_views_kernel` 与 `sim_matches_kernel` 以 32 线程 Warp / Sub-group 为单位实现 1 组 = 1 决策 / 1 局（Windows NVIDIA CUDA/NVRTC `local=0B`, `regs=96`；Linux Intel Arc 通过 `sycl_bridge.sycl` 复用同一 `kernel.cu` 源码编译至 Level-Zero 后端）。
+   - Go `types.go` 与 GPU `kernel.cu` 内置编译期 ABI 字节对齐断言（`GpuRuleConfig=16B`、`GpuMeld=8B`、`GpuView=412B`、`GpuAction=16B`、`GpuMatchOut=488B`）。
