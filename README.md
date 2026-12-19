@@ -75,10 +75,11 @@ $env:MAJIANG_TOKEN = "<your-token>"
   --strategy rl --model models\rl_champion.onnx `
   --trace-dir logs\trace --replay-dir logs\replays
 
-# 3. 使用 RL 冠军模型进行公开自动匹配（需全局 Token；支持局数与目标 ELO 自动停机）
+# 3. 使用 RL 冠军模型进行公开自动匹配（需全局 Token）
+# 仅指定 --target-elo 时不限房数，打到达标分数或 Ctrl+C 优雅排空为止；也可配合 --rooms N 设上限（--rooms 0 同样为不限房数）
 .\bin\hachimitsu.exe match-once `
   --strategy rl --model models\rl_champion.onnx `
-  --rooms 10 --target-elo 1750 `
+  --target-elo 1750 `
   --trace-dir logs\trace --replay-dir logs\replays
 
 # 4. 使用冻结纯数学 V8 策略进行在线对局

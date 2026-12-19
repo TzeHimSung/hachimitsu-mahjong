@@ -135,10 +135,20 @@ func (r *Runner) Run(ctx context.Context, mode string) (result error) {
 	return err
 }
 
-// RunMatches joins and completes `rooms` sequential public auto-match rooms using a global token.
+// roomsLogValue formats the configured room budget for structured logs.
+func roomsLogValue(rooms int) any {
+	if rooms == 0 {
+		return "unlimited"
+	}
+	return rooms
+}
+
+// RunMatches joins and completes sequential public auto-match rooms using a global token.
+// When rooms > 0, at most `rooms` rooms are played; when rooms == 0, matchmaking continues
+// until target-elo is reached, graceful drain is requested, or the context is canceled.
 func (r *Runner) RunMatches(ctx context.Context, rooms int) error {
-	if rooms < 1 {
-		return errors.New("rooms must be >= 1")
+	if rooms < 0 {
+		return errors.New("rooms must be >= 0")
 	}
 	if r.strategy == StrategyRL && r.rlEngine == nil {
 		return errors.New("strategy rl requires an ONNX model loaded via SetRLModel")
@@ -180,7 +190,7 @@ func (r *Runner) RunMatches(ctx context.Context, rooms int) error {
 		consecutiveFailures int
 	)
 
-	for roomNo := 1; roomNo <= rooms; roomNo++ {
+	for roomNo := 1; rooms == 0 || roomNo <= rooms; roomNo++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -194,7 +204,7 @@ func (r *Runner) RunMatches(ctx context.Context, rooms int) error {
 			}
 			return err
 		}
-		r.log.Info("following room", "room_no", roomNo, "rooms", rooms, "room", id, "strategy", r.strategy)
+		r.log.Info("following room", "room_no", roomNo, "rooms", roomsLogValue(rooms), "room", id, "strategy", r.strategy)
 		summary, followErr := r.followRoom(ctx, id, false, platform.Config{}, me.UserID)
 
 		if summary.Status == "finished" || summary.TablesFinished > 0 || summary.HasOfficialRank {
@@ -238,7 +248,7 @@ func (r *Runner) RunMatches(ctx context.Context, rooms int) error {
 			avgTableRank = sumTableRank / float64(sumScoredTables)
 		}
 		r.log.Info("batch progress",
-			"room_no", roomNo, "rooms", rooms, "room", id, "status", summary.Status,
+			"room_no", roomNo, "rooms", roomsLogValue(rooms), "room", id, "status", summary.Status,
 			"official_rank", summary.OfficialRank, "official_score", summary.OfficialScore,
 			"tables_ok", summary.TablesFinished, "tables_err", summary.TablesFailed,
 			"cum_rooms", completedRooms, "cum_ranked", rankedRooms,
@@ -253,6 +263,7 @@ func (r *Runner) RunMatches(ctx context.Context, rooms int) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		hasMoreRooms := rooms == 0 || roomNo < rooms
 		if r.targetELO > 0 {
 			var elo *platform.ELOInfo
 			var settleErr error
@@ -268,7 +279,7 @@ func (r *Runner) RunMatches(ctx context.Context, rooms int) error {
 			// Stopping only needs a verified rating. Starting another room also
 			// needs a confirmed settlement; an unchanged count cannot admit it.
 			stop = r.targetReached(elo)
-			if settleErr != nil && (fatalRoomError(settleErr) || !stop && roomNo < rooms && r.drainCtx.Err() == nil) {
+			if settleErr != nil && (fatalRoomError(settleErr) || !stop && hasMoreRooms && r.drainCtx.Err() == nil) {
 				return errors.Join(followErr, fmt.Errorf("elo settlement unconfirmed; refusing another match: %w", settleErr))
 			}
 			if fatalRoomError(followErr) {
@@ -300,7 +311,7 @@ func (r *Runner) RunMatches(ctx context.Context, rooms int) error {
 		if stop || r.drainCtx.Err() != nil {
 			break
 		}
-		if roomNo < rooms {
+		if hasMoreRooms {
 			pause := r.roomPause
 			if pause > 0 {
 				r.log.Info("pausing before next match room", "next_room", roomNo+1, "pause_s", pause.Seconds())
@@ -314,7 +325,7 @@ func (r *Runner) RunMatches(ctx context.Context, rooms int) error {
 		}
 	}
 
-	if rooms > 1 {
+	if rooms == 0 || rooms > 1 {
 		avgOfficialRank := 0.0
 		if rankedRooms > 0 {
 			avgOfficialRank = float64(sumOfficialRank) / float64(rankedRooms)
@@ -325,7 +336,7 @@ func (r *Runner) RunMatches(ctx context.Context, rooms int) error {
 		}
 		r.log.Info("match batch completed",
 			"strategy", r.strategy,
-			"target_rooms", rooms, "completed_rooms", completedRooms, "ranked_rooms", rankedRooms,
+			"target_rooms", roomsLogValue(rooms), "completed_rooms", completedRooms, "ranked_rooms", rankedRooms,
 			"avg_official_rank", fmt.Sprintf("%.3f", avgOfficialRank),
 			"ranks_1_4", fmt.Sprintf("%d/%d/%d/%d", rankCounts[0], rankCounts[1], rankCounts[2], rankCounts[3]),
 			"total_official_score", sumOfficialScore,

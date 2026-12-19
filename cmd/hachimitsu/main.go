@@ -21,7 +21,7 @@ import (
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/version"
 )
 
-const usage = "Usage: hachimitsu check [--route env|direct | --compare-routes] [--trace-dir DIR]\n       hachimitsu test-room [--strategy math|rl|tsumogiri] [--model FILE] [--ort-provider cpu|auto|openvino|openvino-gpu|openvino-cpu|cuda] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu match-once [--strategy math|rl|tsumogiri] [--model FILE] [--ort-provider cpu|auto|openvino|openvino-gpu|openvino-cpu|cuda] [--rooms N] [--target-elo N] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu timing-report --trace-dir DIR [--replay FILE | --replay-dir DIR] [--budget-config FILE] [--budget-csv FILE]\n       hachimitsu version | --version\nDefaults: strategy=" + bot.DefaultStrategy + ", rooms=1, target-elo=0 (off), route=env, ort-provider=cpu (or HACHIMITSU_ORT_PROVIDER). Set MAJIANG_TOKEN for player commands only. Only match-once enters public matchmaking. For either room command, Ctrl+C finishes the admitted room and archives configured replays; press twice to cancel."
+const usage = "Usage: hachimitsu check [--route env|direct | --compare-routes] [--trace-dir DIR]\n       hachimitsu test-room [--strategy math|rl|tsumogiri] [--model FILE] [--ort-provider cpu|auto|openvino|openvino-gpu|openvino-cpu|cuda] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu match-once [--strategy math|rl|tsumogiri] [--model FILE] [--ort-provider cpu|auto|openvino|openvino-gpu|openvino-cpu|cuda] [--rooms N] [--target-elo N] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu timing-report --trace-dir DIR [--replay FILE | --replay-dir DIR] [--budget-config FILE] [--budget-csv FILE]\n       hachimitsu version | --version\nDefaults: strategy=" + bot.DefaultStrategy + ", rooms=1 (0=unlimited; auto-unlimited when --target-elo > 0 and --rooms is omitted), target-elo=0 (off), route=env, ort-provider=cpu (or HACHIMITSU_ORT_PROVIDER). Set MAJIANG_TOKEN for player commands only. Only match-once enters public matchmaking. For either room command, Ctrl+C finishes the admitted room and archives configured replays; press twice to cancel."
 
 const origin = "https://www.aihangma.com"
 
@@ -76,7 +76,7 @@ func runWithSignals(ctx context.Context, endpoint string, args []string, token s
 			fs.StringVar(&ortProvider, "ort-provider", "", "ONNX Runtime execution provider (cpu, auto, openvino, openvino-gpu, openvino-cpu, cuda)")
 			fs.StringVar(&replayDir, "replay-dir", "", "save post-room replay event logs into directory")
 			if args[0] == "match-once" {
-				fs.IntVar(&rooms, "rooms", 1, "number of sequential public match rooms to play")
+				fs.IntVar(&rooms, "rooms", 1, "number of sequential public match rooms to play (0 = unlimited; default unlimited when --target-elo > 0 and --rooms is omitted)")
 				fs.IntVar(&targetELO, "target-elo", 0, "stop matchmaking at this settled rating (0 disables)")
 			}
 		}
@@ -86,9 +86,13 @@ func runWithSignals(ctx context.Context, endpoint string, args []string, token s
 		return 2
 	}
 	routeSet := false
+	roomsSet := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "route" {
+		switch f.Name {
+		case "route":
 			routeSet = true
+		case "rooms":
+			roomsSet = true
 		}
 	})
 	if route != "env" && route != "direct" ||
@@ -96,9 +100,12 @@ func runWithSignals(ctx context.Context, endpoint string, args []string, token s
 		(roomCommand(args[0]) && strategy == bot.StrategyRL && strings.TrimSpace(modelPath) == "") ||
 		(roomCommand(args[0]) && strategy != bot.StrategyRL && strings.TrimSpace(modelPath) != "") ||
 		rlinfer.ValidateProvider(ortProvider) != nil ||
-		rooms < 1 || targetELO < 0 || compare && routeSet {
+		rooms < 0 || targetELO < 0 || compare && routeSet {
 		fmt.Fprintln(out, usage)
 		return 2
+	}
+	if args[0] == "match-once" {
+		rooms = resolveMatchRooms(rooms, roomsSet, targetELO)
 	}
 	if args[0] == "timing-report" {
 		if *dir == "" || report.ReplayPath != "" && report.ReplayDir != "" {
@@ -214,6 +221,15 @@ func runWithSignals(ctx context.Context, endpoint string, args []string, token s
 }
 
 func roomCommand(name string) bool { return name == "match-once" || name == "test-room" }
+
+// resolveMatchRooms resolves the effective room limit for match-once.
+// Omitting --rooms while setting --target-elo > 0 runs unlimited rooms (0) until target ELO is reached.
+func resolveMatchRooms(rooms int, roomsSet bool, targetELO int) int {
+	if !roomsSet && targetELO > 0 {
+		return 0
+	}
+	return rooms
+}
 
 func main() {
 	if len(os.Args) > 1 && roomCommand(os.Args[1]) {

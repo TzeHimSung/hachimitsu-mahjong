@@ -118,7 +118,7 @@ flowchart TD
 
 ### 2.4 房间生命周期、两阶段排空与复盘归档
 - **两阶段 `Ctrl+C` 排空（`RequestDrain`）**：首次中断仅取消后续新房间准入（`admissionContext`），允许已入局房间完成全部牌桌、ELO 结算校验与复盘归档；第二次中断取消主 `ctx` 立即退出（退出码 `130`）。
-- **目标 ELO 控制（`internal/bot/elo.go`）**：启用 `--target-elo` 时，开局前预检 `/api/me` 的 `rating` 与 `games_played`；每完成一房后轮询直至 `games_played` 递增确认结算，达标或结算超时即安全停机。
+- **目标 ELO 控制与无限续打（`internal/bot/elo.go`、`internal/bot/room.go`）**：启用 `--target-elo` 时，开局前预检 `/api/me` 的 `rating` 与 `games_played`；每完成一房后轮询直至 `games_played` 递增确认结算，达标或结算超时即安全停机。省略 `--rooms` 仅传 `--target-elo`（或显式传 `--rooms 0`）时进入不限房数模式（`rooms=unlimited`），持续匹配直至达标、收到两阶段排空信号或触发连续 3 房错误熔断。
 - **自动复盘归档（`internal/bot/replay_archive.go`）**：房间结束后以约 2 req/s 节奏下载所有完局牌桌的官方完整事件日志至 `--replay-dir`，直接兼容 `hachimitsu timing-report` 与 `rldata` 牌谱分析/导出工具。
 
 ## 3. 离线强化学习与推理架构

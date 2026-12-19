@@ -52,6 +52,16 @@
 ### 2.3 公开自动匹配（`match-once`）
 
 ```powershell
+# 仅指定 --target-elo：不限房数，达不到 1750 就一直打（直到达标或 Ctrl+C 优雅排空）
+.\bin\hachimitsu.exe match-once `
+  --strategy rl `
+  --model models\rl_champion.onnx `
+  --target-elo 1750 `
+  --route env `
+  --trace-dir logs\trace `
+  --replay-dir logs\replays
+
+# 同时指定 --rooms N：最多打 N 房，期间达标同样提前停机（--rooms 0 显式表示不限房数）
 .\bin\hachimitsu.exe match-once `
   --strategy rl `
   --model models\rl_champion.onnx `
@@ -62,7 +72,10 @@
   --replay-dir logs\replays
 ```
 
-- **`--rooms N`**：顺序参加 `N` 个公开匹配房间（默认 `1`），房与房之间暂停 `7s` 避开结算抖动；连续 3 房不可恢复错误自动中止批次。
+- **`--rooms N`**：顺序参加的公开匹配房间数上限，房与房之间暂停 `7s` 避开结算抖动；连续 3 房不可恢复错误自动中止批次：
+  - 未传 `--target-elo` 时默认为 `1`；
+  - 传入 `--rooms 0` 表示不限房数（持续匹配直至达标或 `Ctrl+C` 优雅排空）；
+  - 传入 `--target-elo > 0` 且**省略 `--rooms`** 时自动视为不限房数（等同 `--rooms 0`）；若同时显式指定 `--rooms N`（`N >= 1`），则同时受最大房数 `N` 与目标分数双重门限约束。
 - **`--target-elo N`**：启用目标分数停机（`0` 为关闭）：
   - 启动前检查 `/api/me` 的 `elo.rating` 与 `elo.games_played`，若已达标直接退出不入局。
   - 每房结束后轮询 `/api/me`（最多 8 次 / 25 秒），仅在确认 `games_played` 递增且仍低于目标分值时才准入下一房。
