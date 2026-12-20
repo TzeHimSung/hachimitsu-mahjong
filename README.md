@@ -86,11 +86,20 @@ $env:MAJIANG_TOKEN = "<your-token>"
 # 4. 使用冻结纯数学 V8 策略进行在线对局
 .\bin\hachimitsu.exe match-once --strategy math --rooms 1 --replay-dir logs\replays
 
-# 5. 离线生成通信时延与窗口预算报告（无需 Token）
+# 5. 后台自动匹配与优雅暂停脚本（不占用前台终端，默认使用 RL 冠军模型）
+# Windows PowerShell:
+.\scripts\start-match.ps1 -Rooms 10 -TargetElo 1750
+.\scripts\pause-match.ps1
+
+# Linux Bash:
+# ./scripts/start-match.sh --rooms 10 --target-elo 1750
+# ./scripts/pause-match.sh
+
+# 6. 离线生成通信时延与窗口预算报告（无需 Token）
 .\bin\hachimitsu.exe timing-report --trace-dir logs\trace --replay-dir logs\replays
 ```
 
-> 仅 `match-once` 会进入公开匹配队列。对 `test-room` 与 `match-once`，按一次 `Ctrl+C` 进入优雅排空（完成已入局房间与复盘归档后退出），连续按两次 `Ctrl+C` 立即取消。
+> 仅 `match-once` 会进入公开匹配队列。对 `test-room` 与 `match-once`，按一次 `Ctrl+C`（或发送 `SIGTERM` / 创建 `--drain-file`）进入优雅排空（完成已入局房间与复盘归档后退出），连续中断两次立即取消。
 
 ### 4. 离线评测与 RL 训练
 
@@ -152,6 +161,10 @@ rl/
   export_onnx.py         Actor 适配器折叠、ONNX 导出及 PyTorch-vs-ORT 夹具生成
   eval_v6_gpu.py         基于 cmd/gpueval 的高吞吐 10 桌 GPU 复式评测（compare / ab / factorial）
 scripts/
+  start-match.ps1        Windows 后台自动匹配启动脚本（支持局数、target-elo、脱离终端运行）
+  start-match.sh         Linux 后台自动匹配启动脚本（nohup/setsid 脱离终端运行）
+  pause-match.ps1        Windows 优雅排空暂停脚本（等待当前房间打完并归档后退出）
+  pause-match.sh         Linux 优雅排空暂停脚本（等待当前房间打完并归档后退出）
   train-rl.ps1           Windows + NVIDIA GPU 端到端编译、数据生成、训练与评测流水线脚本
   train-rl.sh            Linux + Intel GPU（XPU / OpenVINO / SYCL）端到端编译与训练脚本
 docs/

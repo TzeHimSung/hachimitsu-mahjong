@@ -11,6 +11,8 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/bot"
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/platform"
@@ -21,9 +23,11 @@ import (
 	"github.com/TzeHimSung/hachimitsu-mahjong/internal/version"
 )
 
-const usage = "Usage: hachimitsu check [--route env|direct | --compare-routes] [--trace-dir DIR]\n       hachimitsu test-room [--strategy math|rl|tsumogiri] [--model FILE] [--ort-provider cpu|auto|openvino|openvino-gpu|openvino-cpu|cuda] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu match-once [--strategy math|rl|tsumogiri] [--model FILE] [--ort-provider cpu|auto|openvino|openvino-gpu|openvino-cpu|cuda] [--rooms N] [--target-elo N] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR]\n       hachimitsu timing-report --trace-dir DIR [--replay FILE | --replay-dir DIR] [--budget-config FILE] [--budget-csv FILE]\n       hachimitsu version | --version\nDefaults: strategy=" + bot.DefaultStrategy + ", rooms=1 (0=unlimited; auto-unlimited when --target-elo > 0 and --rooms is omitted), target-elo=0 (off), route=env, ort-provider=cpu (or HACHIMITSU_ORT_PROVIDER). Set MAJIANG_TOKEN for player commands only. Only match-once enters public matchmaking. For either room command, Ctrl+C finishes the admitted room and archives configured replays; press twice to cancel."
+const usage = "Usage: hachimitsu check [--route env|direct | --compare-routes] [--trace-dir DIR]\n       hachimitsu test-room [--strategy math|rl|tsumogiri] [--model FILE] [--ort-provider cpu|auto|openvino|openvino-gpu|openvino-cpu|cuda] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR] [--drain-file FILE]\n       hachimitsu match-once [--strategy math|rl|tsumogiri] [--model FILE] [--ort-provider cpu|auto|openvino|openvino-gpu|openvino-cpu|cuda] [--rooms N] [--target-elo N] [--route env|direct] [--trace-dir DIR] [--replay-dir DIR] [--drain-file FILE]\n       hachimitsu timing-report --trace-dir DIR [--replay FILE | --replay-dir DIR] [--budget-config FILE] [--budget-csv FILE]\n       hachimitsu version | --version\nDefaults: strategy=" + bot.DefaultStrategy + ", rooms=1 (0=unlimited; auto-unlimited when --target-elo > 0 and --rooms is omitted), target-elo=0 (off), route=env, ort-provider=cpu (or HACHIMITSU_ORT_PROVIDER). Set MAJIANG_TOKEN for player commands only. Only match-once enters public matchmaking. For either room command, Ctrl+C/SIGTERM (or creating --drain-file) finishes the admitted room and archives configured replays; interrupt twice to cancel."
 
 const origin = "https://www.aihangma.com"
+
+var drainPollInterval = 250 * time.Millisecond
 
 type lockedWriter struct {
 	mu sync.Mutex
@@ -58,6 +62,7 @@ func runWithSignals(ctx context.Context, endpoint string, args []string, token s
 	modelPath := ""
 	ortProvider := ""
 	replayDir := ""
+	drainFile := ""
 	rooms := 1
 	targetELO := 0
 	compare := false
@@ -75,6 +80,7 @@ func runWithSignals(ctx context.Context, endpoint string, args []string, token s
 			fs.StringVar(&modelPath, "model", "", "path to Actor ONNX model (required when --strategy rl)")
 			fs.StringVar(&ortProvider, "ort-provider", "", "ONNX Runtime execution provider (cpu, auto, openvino, openvino-gpu, openvino-cpu, cuda)")
 			fs.StringVar(&replayDir, "replay-dir", "", "save post-room replay event logs into directory")
+			fs.StringVar(&drainFile, "drain-file", "", "path to control file whose existence triggers graceful drain")
 			if args[0] == "match-once" {
 				fs.IntVar(&rooms, "rooms", 1, "number of sequential public match rooms to play (0 = unlimited; default unlimited when --target-elo > 0 and --rooms is omitted)")
 				fs.IntVar(&targetELO, "target-elo", 0, "stop matchmaking at this settled rating (0 disables)")
@@ -167,31 +173,68 @@ func runWithSignals(ctx context.Context, endpoint string, args []string, token s
 	if err == nil && args[0] == "match-once" {
 		err = runner.SetTargetELO(targetELO)
 	}
-	if err == nil && roomCommand(args[0]) && interrupts != nil {
+	drainFile = strings.TrimSpace(drainFile)
+	if err == nil && roomCommand(args[0]) && (interrupts != nil || drainFile != "") {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithCancel(ctx)
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			for n := 1; ; n++ {
-				select {
-				case <-ctx.Done():
-					return
-				case _, ok := <-interrupts:
-					if !ok {
+		var drainOnce sync.Once
+		triggerDrain := func(msg string, attrs ...any) {
+			drainOnce.Do(func() {
+				runner.RequestDrain()
+				log.Warn(msg, attrs...)
+			})
+		}
+		var wg sync.WaitGroup
+		if interrupts != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for n := 1; ; n++ {
+					select {
+					case <-ctx.Done():
+						return
+					case _, ok := <-interrupts:
+						if !ok {
+							return
+						}
+					}
+					if n == 1 {
+						triggerDrain("draining: finishing the admitted room and its replay archive; interrupt again to cancel")
+					} else {
+						cancel()
 						return
 					}
 				}
-				if n == 1 {
-					runner.RequestDrain()
-					log.Warn("draining: finishing the admitted room and its replay archive; interrupt again to cancel")
-				} else {
-					cancel()
-					return
+			}()
+		}
+		if drainFile != "" {
+			if _, statErr := os.Stat(drainFile); statErr == nil {
+				triggerDrain("draining: drain file detected; finishing the admitted room and its replay archive", "drain_file", drainFile)
+			} else {
+				poll := drainPollInterval
+				if poll <= 0 {
+					poll = 250 * time.Millisecond
 				}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					t := time.NewTicker(poll)
+					defer t.Stop()
+					for {
+						select {
+						case <-ctx.Done():
+							return
+						case <-t.C:
+							if _, statErr := os.Stat(drainFile); statErr == nil {
+								triggerDrain("draining: drain file detected; finishing the admitted room and its replay archive", "drain_file", drainFile)
+								return
+							}
+						}
+					}
+				}()
 			}
-		}()
-		defer func() { cancel(); <-done }()
+		}
+		defer func() { cancel(); wg.Wait() }()
 	}
 	if err == nil {
 		runCtx := timing.WithRoute(ctx, route)
@@ -234,12 +277,12 @@ func resolveMatchRooms(rooms int, roomsSet bool, targetELO int) int {
 func main() {
 	if len(os.Args) > 1 && roomCommand(os.Args[1]) {
 		interrupts := make(chan os.Signal, 2)
-		signal.Notify(interrupts, os.Interrupt)
+		signal.Notify(interrupts, os.Interrupt, syscall.SIGTERM)
 		code := runWithSignals(context.Background(), origin, os.Args[1:], os.Getenv("MAJIANG_TOKEN"), os.Stdout, os.Stderr, interrupts)
 		signal.Stop(interrupts)
 		os.Exit(code)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	code := runWithSignals(ctx, origin, os.Args[1:], os.Getenv("MAJIANG_TOKEN"), os.Stdout, os.Stderr, nil)
 	stop()
 	os.Exit(code)
