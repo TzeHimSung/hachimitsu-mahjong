@@ -79,9 +79,52 @@
 - **`--target-elo N`**：启用目标分数停机（`0` 为关闭）：
   - 启动前检查 `/api/me` 的 `elo.rating` 与 `elo.games_played`，若已达标直接退出不入局。
   - 每房结束后轮询 `/api/me`（最多 8 次 / 25 秒），仅在确认 `games_played` 递增且仍低于目标分值时才准入下一房。
-- **两阶段优雅中断（`Ctrl+C`）**：
-  - **第 1 次 `Ctrl+C`**：触发排空（`draining`），停止后续新房准入，等待当前房间全部牌桌打完、ELO 结算校验及 `--replay-dir` 归档完毕后退出。
-  - **第 2 次 `Ctrl+C`**：立即取消所有在途请求并退出（退出码 `130`）。
+- **两阶段优雅中断（`Ctrl+C` / `SIGTERM` / `--drain-file`）**：
+  - **第 1 次 `Ctrl+C` / `SIGTERM`，或创建 `--drain-file` 指定文件**：触发排空（`draining`），停止后续新房准入，等待当前房间全部牌桌打完、ELO 结算校验及 `--replay-dir` 归档完毕后退出。`--drain-file` 触发完全幂等，不会误触发强退，适用于 Windows 与 Linux 后台无人值守进程。
+  - **第 2 次 `Ctrl+C` / `SIGTERM`**：立即取消所有在途请求并退出（退出码 `130`）。
+
+### 2.4 后台自动匹配启动与优雅暂停脚本（Windows / Linux）
+
+项目在 `scripts/` 下提供双平台后台对局管理脚本，默认使用 `--strategy rl --model models/rl_champion.onnx`、自动开启 `logs/trace` 与 `logs/replays`，并将合并日志写入 `logs/match/match-YYYYMMDD-HHMMSS.log`、运行时状态写入 `logs/match/state/current.state`（均已加入 `.gitignore`）。`MAJIANG_TOKEN` 优先读取当前环境变量，未设置时自动兜底读取仓库根目录 `.env` 中的 `MAJIANG_TOKEN` 并仅通过子进程环境变量传递。
+
+**Windows PowerShell：**
+
+```powershell
+# 仅设目标分数（不限房数，打到达标或手动暂停为止）
+.\scripts\start-match.ps1 -TargetElo 1750
+
+# 同时指定最大房数与目标分数（先满足者停机）
+.\scripts\start-match.ps1 -Rooms 20 -TargetElo 1800
+
+# 显式不限房数持续打，或切换纯数学 V8 策略
+.\scripts\start-match.ps1 -Rooms 0
+.\scripts\start-match.ps1 -Strategy math -Rooms 5
+
+# 优雅暂停：通知后台停止新匹配，默认前台阻塞等待当前房间打完、结算与复盘归档完成后退出
+.\scripts\pause-match.ps1
+
+# 发送排空指令后立即返回（不等待），或设置超时（超时返回 124，不强杀后台）
+.\scripts\pause-match.ps1 -NoWait
+.\scripts\pause-match.ps1 -TimeoutSec 600
+```
+
+**Linux Bash：**
+
+```bash
+# 仅设目标分数（不限房数）或同时设房数上限
+./scripts/start-match.sh --target-elo 1750
+./scripts/start-match.sh --rooms 20 --target-elo 1800
+
+# 显式不限房数持续打，或切换纯数学 V8 策略
+./scripts/start-match.sh --rooms 0
+./scripts/start-match.sh --strategy math --rooms 5
+
+# 优雅暂停（默认阻塞等待当前房间打完并退出；--no-wait 立即返回；--timeout 600 限时等待）
+./scripts/pause-match.sh
+./scripts/pause-match.sh --no-wait
+```
+
+> 暂停脚本等待期间按 `Ctrl+C` 仅退出前台等待视图，不会中断正在排空的后台对局进程；后续可随时再次执行暂停脚本继续等待。仅在进程异常卡死时使用 `-Force` / `--force` 强制终止。
 
 ## 3. 复盘归档与时延诊断（`timing-report`）
 
